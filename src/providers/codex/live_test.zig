@@ -1,6 +1,9 @@
 //! Hand checks against the installed codex CLI, skipped unless
 //! CODEX_LIVE=1. They print what they saw; run with
-//! `CODEX_LIVE=1 zig build test-codex -Dproviders=codex --summary all`.
+//! `CODEX_LIVE=1 zig build test-codex -Dproviders=codex --summary all`;
+//! CODEX_PATH picks the codex binary. "live codex checks" prints one
+//! "PASS", "FAIL", "OBSERVED", or "SKIP" line per check and fails when any
+//! check failed.
 const std = @import("std");
 const agent = @import("agent");
 const codex = @import("root.zig");
@@ -65,7 +68,7 @@ test "live codex" {
     std.Io.Dir.cwd().createDirPath(env.io, dir) catch {};
 
     const shared = std.testing.environ.getPosix("CODEX_SHARED") != null;
-    const provider = try codex.create(env, .{ .client_name = "agent-cli-connector-check", .shared_server = shared });
+    const provider = try codex.create(env, .{ .client_name = "agent-cli-connector-check", .shared_server = shared, .path = std.testing.environ.getPosix("CODEX_PATH") orelse "" });
     defer provider.deinit();
 
     const status = try provider.check(a, null);
@@ -185,4 +188,186 @@ test "live codex" {
     for (sessions) |summary| std.debug.print("session {s} title={s} updated={d}\n", .{ summary.id, summary.title, summary.updated_at_ms });
     const items = try provider.readHistory(a, id, .{ .limit = 6 }, null);
     for (items) |item| std.debug.print("history {t} {t} turn={s} time={d} text={s}\n", .{ item.kind, item.status, item.turn_id[0..@min(item.turn_id.len, 8)], item.started_at_ms, item.text[0..@min(item.text.len, 40)] });
+}
+
+// ---------------------------------------------------------------- checks
+
+const Report = struct {
+    failed: u32 = 0,
+
+    fn pass(_: *Report, name: []const u8, comptime fmt: []const u8, args: anytype) void {
+        std.debug.print("PASS {s}: " ++ fmt ++ "\n", .{name} ++ args);
+    }
+    fn fail(r: *Report, name: []const u8, comptime fmt: []const u8, args: anytype) void {
+        r.failed += 1;
+        std.debug.print("FAIL {s}: " ++ fmt ++ "\n", .{name} ++ args);
+    }
+    fn expect(r: *Report, ok: bool, name: []const u8, comptime fmt: []const u8, args: anytype) void {
+        if (ok) r.pass(name, fmt, args) else r.fail(name, fmt, args);
+    }
+    fn observed(_: *Report, name: []const u8, comptime fmt: []const u8, args: anytype) void {
+        std.debug.print("OBSERVED {s}: " ++ fmt ++ "\n", .{name} ++ args);
+    }
+    fn skip(_: *Report, name: []const u8, comptime fmt: []const u8, args: anytype) void {
+        std.debug.print("SKIP {s}: " ++ fmt ++ "\n", .{name} ++ args);
+    }
+};
+
+const check_dir = "/tmp/codex-live-checks";
+const short: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(300), .clock = .awake } };
+
+const Ctx = struct {
+    env: agent.Env,
+    a: std.mem.Allocator,
+    provider: agent.Provider,
+    session: *agent.Session = undefined,
+    r: Report = .{},
+    diag: agent.Diagnostics = .{},
+    /// Provider-stream rate_limit_updated events seen so far.
+    provider_limit_events: u32 = 0,
+    /// The first shell task seen while driving, and whether it stopped.
+    shell_task: []const u8 = "",
+    shell_task_ended: bool = false,
+
+    fn step(c: *Ctx, name: []const u8, f: *const fn (*Ctx, []const u8) anyerror!void) void {
+        c.diag = .{};
+        f(c, name) catch |e| c.r.fail(name, "{t} {s}", .{ e, agent.Diagnostics.of(&c.diag, e).message });
+    }
+
+    fn millis(c: *Ctx) i64 {
+        return std.Io.Clock.awake.now(c.env.io).toMilliseconds();
+    }
+
+    fn drainProvider(c: *Ctx) void {
+        while (c.provider.nextEvent(short)) |owned| {
+            defer owned.destroy();
+            if (owned.event.payload == .rate_limit_updated) c.provider_limit_events += 1;
+        } else |_| {}
+    }
+
+    /// Notes shell tasks from one event.
+    fn noteTask(c: *Ctx, event: types.Event) !void {
+        if (event.payload != .task_updated) return;
+        const task = event.payload.task_updated.task;
+        if (task.kind != .shell) return;
+        if (c.shell_task.len == 0) c.shell_task = try c.a.dupe(u8, task.id);
+        if (std.mem.eql(u8, c.shell_task, task.id) and task.status != .running) c.shell_task_ended = true;
+    }
+};
+
+/// Sends `in` and drains session events until its turn ends, allowing
+/// permission requests and interrupting on the first text delta when asked;
+/// provider events are drained along the way.
+fn driveTurn(c: *Ctx, in: types.Input, interrupt_on_delta: bool) !types.TurnResult {
+    const session = c.session;
+    var turn = try session.send(in, &c.diag);
+    var interrupted = false;
+    while (session.nextEvent(timeout)) |owned| {
+        defer owned.destroy();
+        try c.noteTask(owned.event);
+        switch (owned.event.payload) {
+            .permission_request => |request| try session.respond(request.id, .{ .permission = .{ .decision = .allow } }, &c.diag),
+            .text_delta => if (interrupt_on_delta and !interrupted) {
+                interrupted = true;
+                try session.interrupt("", &c.diag);
+            },
+            .turn_completed => break,
+            else => {},
+        }
+        c.drainProvider();
+    } else |_| {}
+    c.drainProvider();
+    return turn.wait(c.a, timeout, &c.diag);
+}
+
+fn checkRateLimits(c: *Ctx, name: []const u8) !void {
+    const began = c.millis();
+    const limits = try c.provider.rateLimits(c.a, .{}, &c.diag);
+    c.r.pass(name, "{d} limits in {d} ms", .{ limits.len, c.millis() - began });
+    for (limits) |limit| std.debug.print("  limit {s}/{s} {d:.1}% status={t}\n", .{ limit.limit_id, limit.name, limit.used_percent, limit.status });
+}
+
+fn checkTurnId(c: *Ctx, name: []const u8) !void {
+    const host_turn = try std.fmt.allocPrint(c.a, "host:turn/{d}.a_b", .{c.millis()});
+    const result = try driveTurn(c, .{ .text = "Reply with just OK.", .turn_id = host_turn }, false);
+    const id = try c.session.id(c.a);
+    const items = try c.provider.readHistory(c.a, id, .{ .limit = 20 }, &c.diag);
+    var found = false;
+    for (items) |item| if (item.kind == .user_message and std.mem.eql(u8, item.input_turn_id, host_turn)) {
+        found = true;
+    };
+    c.r.expect(result.status == .completed and found, name, "sent {s}; turn {t}; history input_turn_id found={}", .{ host_turn, result.status, found });
+}
+
+fn checkContinuation(c: *Ctx, name: []const u8) !void {
+    if (!c.session.capabilities.continue_turn) return c.r.skip(name, "capabilities.continue_turn is false", .{});
+    const cut = try driveTurn(c, .{ .text = "Count from 1 to 30 in words, comma separated." }, true);
+    c.diag = .{};
+    const continued = try driveTurn(c, .{ .continuation = true }, false);
+    c.r.expect(continued.status == .completed, name, "interrupted turn {t}, empty-input turn {t}: {s}", .{ cut.status, continued.status, continued.text[0..@min(continued.text.len, 60)] });
+}
+
+fn checkBackgroundTerminal(c: *Ctx, name: []const u8) !void {
+    const result = try driveTurn(c, .{ .text = "Start the shell command `sleep 60` as a background terminal session and do not wait for it to finish. Reply with just started." }, false);
+    if (c.shell_task.len == 0) return c.r.observed(name, "no shell task appeared (turn {t}); the model may not have backgrounded the command", .{result.status});
+    if (c.shell_task_ended) return c.r.observed(name, "shell task {s} ended before stopTask", .{c.shell_task});
+    c.diag = .{};
+    try c.session.stopTask(c.shell_task, &c.diag);
+    const deadline = c.millis() + 10_000;
+    while (!c.shell_task_ended and c.millis() < deadline) {
+        const owned = c.session.nextEvent(short) catch continue;
+        defer owned.destroy();
+        try c.noteTask(owned.event);
+    }
+    c.r.expect(c.shell_task_ended, name, "shell task {s} ended after stopTask={}", .{ c.shell_task, c.shell_task_ended });
+}
+
+fn checkGoal(c: *Ctx, name: []const u8) !void {
+    try c.session.setGoal(.{ .objective = "Say hi.", .status = "paused" }, &c.diag);
+    try c.session.setGoal(null, &c.diag);
+    var updates: u32 = 0;
+    var last_cleared = false;
+    while (c.session.nextEvent(.{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } })) |owned| {
+        defer owned.destroy();
+        if (owned.event.payload == .goal_updated) {
+            updates += 1;
+            last_cleared = owned.event.payload.goal_updated.goal == null;
+        }
+    } else |_| {}
+    c.r.pass(name, "set and clear accepted; goal_updated events={d}, last cleared={}", .{ updates, last_cleared });
+}
+
+test "live codex checks" {
+    if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (std.testing.environ.getPosix("CODEX_LIVE") == null) return error.SkipZigTest;
+    const gpa = std.heap.smp_allocator;
+    var threaded: std.Io.Threaded = .init(gpa, .{ .environ = std.testing.environ });
+    defer threaded.deinit();
+    const env: agent.Env = .{ .io = threaded.io(), .gpa = gpa, .environ = std.testing.environ };
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    std.Io.Dir.cwd().createDirPath(env.io, check_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(env.io, check_dir) catch {};
+
+    const provider = try codex.create(env, .{ .client_name = "agent-cli-connector-check", .path = std.testing.environ.getPosix("CODEX_PATH") orelse "" });
+    defer provider.deinit();
+    var c: Ctx = .{ .env = env, .a = a, .provider = provider };
+    const status = try provider.check(a, null);
+    std.debug.print("codex version={s}\n", .{status.version});
+
+    c.step("provider rateLimits", checkRateLimits);
+    c.session = try provider.start(.{ .config = .{ .cwd = check_dir, .effort = "low", .permission_mode = types.permission_mode.bypass } }, &c.diag);
+    const id = try c.session.id(a);
+    defer provider.deleteSession(id, .{ .cwd = check_dir }, null) catch |e| std.debug.print("  delete {s}: {t}\n", .{ id, e });
+    defer c.session.deinit();
+
+    c.step("D59 arbitrary Input.turn_id as clientUserMessageId", checkTurnId);
+    c.step("D20 empty-input turn after interrupt", checkContinuation);
+    c.step("background terminal as shell task, stopTask", checkBackgroundTerminal);
+    c.step("thread goal set/clear", checkGoal);
+    c.r.observed("provider stream rate limit updates", "{d} rate_limit_updated events on Provider.nextEvent during turns", .{c.provider_limit_events});
+    c.r.skip("legacy fork path", "not testable live", .{});
+    std.debug.print("codex live checks: {d} failed\n", .{c.r.failed});
+    try std.testing.expectEqual(@as(u32, 0), c.r.failed);
 }

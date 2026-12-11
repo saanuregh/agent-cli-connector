@@ -121,6 +121,7 @@ test {
     _ = @import("subagents.zig");
     _ = @import("control.zig");
     _ = @import("tests.zig");
+    _ = @import("live_test.zig");
     _ = provider;
 }
 
