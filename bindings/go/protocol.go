@@ -6,7 +6,7 @@ import "encoding/json"
 
 // LibraryVersion is the library version these bindings were generated
 // from; release files are downloaded for it.
-const LibraryVersion = "0.4.1"
+const LibraryVersion = "0.5.0"
 
 // JSON-RPC method names: client requests, notifications, and requests to the client.
 const (
