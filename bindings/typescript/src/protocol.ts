@@ -1250,7 +1250,7 @@ export interface CodexOptions {
   shared_server?: boolean;
   disable_experimental_api?: boolean;
   opt_out_notifications?: string[];
-  initialize_capabilities?: unknown;
+  extra_initialize_capabilities?: unknown;
 }
 
 export interface CodexSessionOptions {
@@ -1279,7 +1279,7 @@ export interface CodexTurnOptions {
   approvals_reviewer?: string;
   cwd?: string;
   additional_context?: unknown;
-  extra?: unknown;
+  extra_turn_params?: unknown;
 }
 
 export interface PiOptions {

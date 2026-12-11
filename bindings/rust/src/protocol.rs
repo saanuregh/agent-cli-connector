@@ -2273,7 +2273,7 @@ pub struct CodexOptions {
     #[serde(skip_serializing_if = "is_default")]
     pub opt_out_notifications: Vec<String>,
     #[serde(skip_serializing_if = "is_default")]
-    pub initialize_capabilities: Option<serde_json::Value>,
+    pub extra_initialize_capabilities: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -2329,7 +2329,7 @@ pub struct CodexTurnOptions {
     #[serde(skip_serializing_if = "is_default")]
     pub additional_context: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "is_default")]
-    pub extra: Option<serde_json::Value>,
+    pub extra_turn_params: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

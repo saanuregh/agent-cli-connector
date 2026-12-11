@@ -566,7 +566,7 @@ pub const CodexSession = struct {
             codex.context = bytes;
             codex.mutex.unlock(io);
         };
-        try params.merge(turn_options.extra);
+        try params.merge(turn_options.extra_turn_params);
         return params;
     }
 

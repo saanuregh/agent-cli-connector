@@ -11,7 +11,7 @@
 //! Mapping of `Config`:
 //!
 //!   - model ("provider/model" or a pattern), effort (thinking level),
-//!     system_prompt, append_system_prompt, resume_id, fork, session_id,
+//!     system_prompt, append_system_prompt, resume_id, fork, new_session_id,
 //!     ephemeral, title, and disallowed_tools map to CLI flags.
 //!   - permission_mode is enforced by the bridge: an empty mode keeps Pi's
 //!     default of running every tool, which the info reports as bypass;
@@ -53,8 +53,9 @@
 //!   - Rewind forks at the turn's prompt into a new session file in the
 //!     same process, so the session ID changes (`session_id_changed` with
 //!     reason `rewind`); the old file keeps the dropped turns. Live user
-//!     message items carry their Pi entry ID as the item ID, which rewind
-//!     and fork_at_turn accept.
+//!     message items carry their Pi entry ID as the item ID, which rewind,
+//!     `Config.fork.at_turn`, and `Session.fork`'s `at_turn` accept.
+//!   - Unsupported on Pi: `Input.continuation`, archive, and sign-in.
 //!   - Pi 0.99.0 or newer is required: the bridge registers MCP servers
 //!     with `pi.registerMcpServer`.
 //!   - Interrupt clears Pi's queued steering and follow-up messages before

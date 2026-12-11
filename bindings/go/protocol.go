@@ -1990,23 +1990,23 @@ type ClaudeTurnOptions struct {
 }
 
 type CodexOptions struct {
-	Path                   string            `json:"path,omitempty"`
-	Env                    map[string]string `json:"env,omitempty"`
-	UnsetEnv               []string          `json:"unset_env,omitempty"`
-	Config                 map[string]string `json:"config,omitempty"`
-	Enable                 []string          `json:"enable,omitempty"`
-	Disable                []string          `json:"disable,omitempty"`
-	ExtraArgs              []string          `json:"extra_args,omitempty"`
-	CommandPrefix          []string          `json:"command_prefix,omitempty"`
-	StartupTimeoutMs       int64             `json:"startup_timeout_ms,omitempty"`
-	ShutdownGraceMs        int64             `json:"shutdown_grace_ms,omitempty"`
-	ClientName             string            `json:"client_name,omitempty"`
-	ClientTitle            string            `json:"client_title,omitempty"`
-	ClientVersion          string            `json:"client_version,omitempty"`
-	SharedServer           bool              `json:"shared_server,omitempty"`
-	DisableExperimentalAPI bool              `json:"disable_experimental_api,omitempty"`
-	OptOutNotifications    []string          `json:"opt_out_notifications,omitempty"`
-	InitializeCapabilities json.RawMessage   `json:"initialize_capabilities,omitempty"`
+	Path                        string            `json:"path,omitempty"`
+	Env                         map[string]string `json:"env,omitempty"`
+	UnsetEnv                    []string          `json:"unset_env,omitempty"`
+	Config                      map[string]string `json:"config,omitempty"`
+	Enable                      []string          `json:"enable,omitempty"`
+	Disable                     []string          `json:"disable,omitempty"`
+	ExtraArgs                   []string          `json:"extra_args,omitempty"`
+	CommandPrefix               []string          `json:"command_prefix,omitempty"`
+	StartupTimeoutMs            int64             `json:"startup_timeout_ms,omitempty"`
+	ShutdownGraceMs             int64             `json:"shutdown_grace_ms,omitempty"`
+	ClientName                  string            `json:"client_name,omitempty"`
+	ClientTitle                 string            `json:"client_title,omitempty"`
+	ClientVersion               string            `json:"client_version,omitempty"`
+	SharedServer                bool              `json:"shared_server,omitempty"`
+	DisableExperimentalAPI      bool              `json:"disable_experimental_api,omitempty"`
+	OptOutNotifications         []string          `json:"opt_out_notifications,omitempty"`
+	ExtraInitializeCapabilities json.RawMessage   `json:"extra_initialize_capabilities,omitempty"`
 }
 
 type CodexSessionOptions struct {
@@ -2035,7 +2035,7 @@ type CodexTurnOptions struct {
 	ApprovalsReviewer string          `json:"approvals_reviewer,omitempty"`
 	Cwd               string          `json:"cwd,omitempty"`
 	AdditionalContext json.RawMessage `json:"additional_context,omitempty"`
-	Extra             json.RawMessage `json:"extra,omitempty"`
+	ExtraTurnParams   json.RawMessage `json:"extra_turn_params,omitempty"`
 }
 
 type PiOptions struct {

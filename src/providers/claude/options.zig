@@ -8,7 +8,7 @@ const RawJson = agent.json.RawJson;
 /// The Claude Agent SDK release whose wire protocol this package implements.
 /// It is sent as CLAUDE_AGENT_SDK_VERSION, which the CLI only reports in its
 /// User-Agent.
-pub const protocol_version = "0.3.308";
+pub const protocol_version = "0.3.341";
 
 /// Splits a block system prompt into a cacheable prefix and a
 /// session-specific suffix.

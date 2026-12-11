@@ -565,6 +565,11 @@ fn startSession(claude: *ClaudeSession, diag: ?*Diagnostics) errors.Error!void {
         .code = types.notice_code.permission_mode_fallback,
         .message = try std.fmt.allocPrint(scratch_allocator, "claude: permission mode {s} is unavailable; the session runs in {s}", .{ cfg.permission_mode, mode }),
     } } });
+    if (cfg.service_tier.len > 0) claude.emit(.{ .payload = .{ .notice = .{
+        .level = .warning,
+        .code = types.notice_code.config_ignored,
+        .message = "claude: service_tier is not a Claude Code setting and is ignored",
+    } } });
     var context_window: i64 = 0;
     if (!claude.skip_applied_effort) {
         // "summary" answers from local estimates, without token-count

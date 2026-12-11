@@ -9,8 +9,8 @@
 //! Mapping of `Config`:
 //!
 //!   - model, cwd, system_prompt (baseInstructions), append_system_prompt
-//!     (developerInstructions), resume_id, fork, fork_at_turn (lastTurnId),
-//!     ephemeral, title, mcp_servers, and additional_directories (runtime
+//!     (developerInstructions), resume_id, fork (thread/fork, with
+//!     `Fork.at_turn` as lastTurnId), ephemeral, title, mcp_servers, and additional_directories (runtime
 //!     workspace roots) map to thread parameters.
 //!   - effort is sent with each turn and stays in effect. Without one, the
 //!     catalog default of the model (or of the default model on a new
@@ -29,8 +29,8 @@
 //!     answer when the call accepts structured content.
 //!   - allowed_tools has no Codex equivalent and is ignored (a
 //!     "config_ignored" notice; `strict` refuses it). disallowed_tools is
-//!     refused, because a restriction is never ignored. session_id is not
-//!     supported (Codex assigns thread IDs).
+//!     refused, because a restriction is never ignored. new_session_id is
+//!     not supported (Codex assigns thread IDs).
 //!   - McpServer.enabled_tools maps to enabled_tools and approved_tools to
 //!     tools.<name>.approval_mode = "approve"; always_load is ignored.
 //!   - env, unset_env, and command_prefix apply to a dedicated app-server
@@ -63,8 +63,18 @@
 //!   - Closing a session on a shared server sends its turn an interrupt it
 //!     does not wait for and unsubscribes its thread; its pending requests
 //!     are withdrawn without an answer to Codex.
-//!   - Rewind reverts the thread in place; a thread without paginated
-//!     history cannot be rewound.
+//!   - Rewind first interrupts running subagent turns (failing with
+//!     `timeout` when they do not end in time), then reverts a thread with
+//!     paginated history in place with thread/revert. A legacy thread is
+//!     forked before the turn (thread/fork with beforeTurnId) and the
+//!     session continues on the fork under its new ID (`RewindResult.
+//!     forked`). Files are never restored.
+//!   - `Input.continuation` starts a turn with empty input.
+//!   - Commands that keep running after their turn (background terminals)
+//!     are tasks of native kind "background_terminal"; `stopTask`
+//!     terminates one.
+//!   - `setGoal` needs Codex 0.128 or later.
+//!   - The "flex" service tier is listed for every model from Codex 0.156.
 //!   - Turns ask for "detailed" reasoning summaries unless
 //!     `reasoning_summary` is set.
 //!   - The session's commands list the enabled skills and the custom
@@ -72,8 +82,17 @@
 //!   - Error codes: Codex's codexErrorInfo name, except "unauthorized",
 //!     which is "auth_required"; a resume refused because the thread runs
 //!     elsewhere is "thread_in_use". Spend limits are not retryable.
-//!   - `Provider.call` sends an app-server method without a thread, on the
-//!     shared server or a short-lived one.
+//!   - Resuming an archived thread unarchives it first.
+//!
+//! Provider-level operations: `Provider.call` sends an app-server method
+//! without a thread, on the shared server or a short-lived one.
+//! `archiveSession` uses thread/archive and thread/unarchive. `login` uses
+//! account/login/start with method "chatgpt" (a browser link),
+//! "chatgptDeviceCode" (a link and a user code), or "apiKey"; there is no
+//! code to paste back, so `paste_code` and `finishLogin` are unsupported.
+//! Notifications that name no thread reach the provider event stream:
+//! account updates and finished sign-ins as `auth_updated`, rate limits as
+//! `rate_limit_updated`, the rest as `native` events (login.zig).
 const std = @import("std");
 const agent = @import("agent");
 const options = @import("options.zig");

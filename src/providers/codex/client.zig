@@ -176,7 +176,7 @@ pub const Client = struct {
         if (opts.opt_out_notifications.len > 0) try capabilities.put("optOutNotificationMethods", try agent.json.stringArray(a, opts.opt_out_notifications));
         var extensions: ObjectBuilder = .init(a);
         try extensions.put("openai/form", .{ .object = .empty });
-        if (agent.json.valueOf(a, opts.initialize_capabilities)) |extra| if (extra == .object) {
+        if (agent.json.valueOf(a, opts.extra_initialize_capabilities)) |extra| if (extra == .object) {
             for (extra.object.keys(), extra.object.values()) |key, value| {
                 if (std.mem.eql(u8, key, "extensions") and value == .object) {
                     try extensions.putAll(value.object);

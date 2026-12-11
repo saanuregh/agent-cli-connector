@@ -48,7 +48,7 @@ pub const Options = struct {
     /// {"extensions": {...}}. The "openai/form" extension is declared by
     /// default; an "extensions" object here is merged with it, and
     /// "openai/form": null removes it.
-    initialize_capabilities: ?RawJson = null,
+    extra_initialize_capabilities: ?RawJson = null,
 };
 
 /// Codex thread settings.
@@ -107,6 +107,6 @@ pub const TurnOptions = struct {
     /// Keyed context fragments, each {"kind": "application"|"untrusted",
     /// "value": "..."}.
     additional_context: ?RawJson = null,
-    /// Added to turn/start.
-    extra: ?RawJson = null,
+    /// Added to this turn's turn/start, after `SessionOptions.extra_turn_params`.
+    extra_turn_params: ?RawJson = null,
 };

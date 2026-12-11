@@ -30,13 +30,16 @@ sess, _ := client.Start(ctx, "claude", agent.Config{Cwd: dir},
 	agent.WithHandlers(agent.Handlers{Permission: func(ctx context.Context, r *agent.PermissionRequest) agent.PermissionResponse {
 		return agent.PermissionResponse{Decision: agent.PermissionDecisionAllow}
 	}}))
-res, err := sess.Run(ctx, agent.Text("Add a test for parseConfig"))
+res, err := sess.Run(ctx, agent.Text("Add a test for parseConfig")) // err: the turn never ran
+if err == nil {
+	err = res.Err() // the turn ran but failed or was interrupted
+}
 ```
 
 ```rust
 let client = Client::open(Options::default()).await?;
 let session = client.start("claude", Config { cwd: dir.into(), ..Default::default() }).await?;
-let result = session.run("Add a test for parseConfig").await?;
+let result = session.run("Add a test for parseConfig", None).await?; // None: no timeout
 ```
 
 ```ts
@@ -51,8 +54,9 @@ Swap `"claude"` for `"codex"` or `"pi"` and nothing else changes.
 
 ## Build
 
-Zig 0.17.0, on Linux, macOS, or Windows (Windows is tested under Wine). The harness CLIs must be installed (`claude`, `codex`, `pi`); [REFERENCES.md](REFERENCES.md) lists the
-versions this library was verified against.
+Zig (the minimum is `minimum_zig_version` in `build.zig.zon`), on Linux, macOS, or Windows (Windows is tested under
+Wine). The harness CLIs must be installed (`claude`, `codex`, `pi`); [REFERENCES.md](REFERENCES.md) lists the versions
+this library was verified against.
 
 With Nix, `nix develop` gives a shell with Zig, Go, Rust, and Node at the versions CI uses, plus their language
 servers (`flake.nix`).
@@ -121,55 +125,152 @@ Releasing the Go binding at version `X.Y.Z`:
 
 | Concept | Zig | Purpose |
 | --- | --- | --- |
-| Provider | `agent.Provider` | Starts sessions for one harness; `check`, `listModels`, `listSessions`, `readHistory`, `deleteSession`, `listSubagents`, `call`. |
-| Session | `*agent.Session` | One live conversation: `send`, `run`, `wait`, `interrupt`, `interruptTurn`, `setModel`, `setEffort`, `setPermissionMode`, `setTitle`, `compact`, `rewind`, `fork`, `stopTask`, `rateLimits`, `call`, `state`, `respond`, `close`. |
-| Input | `types.Input` | Text and parts (images, files, skills, mentions), per-turn model/effort/output schema, delivery mode. |
-| Turn | `agent.Turn`, which `send` returns | `nextEvent` streams the turn's own events; `wait` returns a `TurnResult`: status, final text, structured output, usage, cost, items, error; `interrupt`. |
-| Events | `types.Event` | Typed stream: text/reasoning/tool deltas, transcript items, plans, tasks, usage, compaction, retries, notices, requests, session ID changes. |
-| State | `types.SessionState`, from `state` | A snapshot for a client that (re)connects: status, running and queued turns, unfinished tasks, pending requests, latest usage, info, and `background_work`. |
-| Requests | `permission_request`, `user_input_request`, `elicitation_request`, `dialog_request`, `native_request` events | Answered with `respond`, or by a `StartOptions.request_handler` callback instead of an event. The bindings add handler callbacks and `allow`/`deny`/`answer`/`accept`/`decline`/`complete`/`cancel`/`reply`/`fail` on the request itself; a request a callback answers is still delivered, marked handled. A failing callback answers with the safe choice: deny, cancel, or an error. |
+| Harness | `Session.harness()`, `SessionInfo.harness` | The CLI behind a provider: `claude`, `codex`, or `pi`. |
+| Provider | `agent.Provider` | One configured instance of a harness. Starts sessions and works without one: `check`, `listModels`, `listSessions`, `readHistory`, `deleteSession`, `archiveSession`, `unarchiveSession`, `listSubagents`, `call`, `rateLimits`, `login`, `finishLogin`, `cancelLogin`, `logout`, and its own event stream (`nextEvent`). |
+| Session | `*agent.Session` | One live conversation: `send`, `run`, `wait`, `interrupt`, `setModel`, `setEffort`, `setPermissionMode`, `setTitle`, `setGoal`, `compact`, `rewind`, `fork`, `stopTask`, `rateLimits`, `call`, `state`, `respond`, `close`. |
+| Input | `types.Input` | Text and parts (images, files, skills, mentions), an optional `turn_id`, `delivery`, `continuation`, and per-turn `model`, `effort`, `service_tier`, `output_schema`. |
+| Turn | `agent.Turn`, which `send` returns | `nextEvent` streams the turn's own events; `wait` returns a `TurnResult`: status, final text, structured output, usage, cost, timing (`first_token_ms`, `api_duration_ms`), items, error; `interrupt`. |
+| Events | `types.Event` | Typed stream: text, reasoning, and tool deltas, transcript items, plans, tasks, usage, compaction, retries, notices, requests, session ID changes. Every event has a `seq`. |
+| State | `types.SessionState`, from `state` | A snapshot for a client that (re)connects: status, running and queued turns, the running turn's `items`, unfinished tasks, pending requests, latest usage, info, `capabilities`, `background_work`, and `seq`. |
+| Requests | `permission_request`, `user_input_request`, `elicitation_request`, `native_request` events | Answered with `respond`, or by a `StartOptions.request_handler` callback. See [Answering requests](#answering-requests). |
 | Host tools | `Config.tools` + `StartOptions.tool_handler` | Functions of your program the model can call, on every harness. Interrupting a turn cancels its running calls (Go: the handler's `ctx`; TypeScript: an `AbortSignal`; Rust: the `CancelToken` passed to the `Tool::new` handler). |
-| Capabilities | `types.Capabilities` | One flag per feature; an unsupported call fails with `unsupported`. Behavior flags say how a feature works: `rewind_changes_session_id`, `background_turns`, `tool_output_stream`, `plan_stream`, `requests_from_subagents`, `steer_interrupts_tools`. |
+| Capabilities | `types.Capabilities` | What a provider or session supports. See [Capabilities](#capabilities). |
 | Transcript | bindings only | Folds events into the list of transcript items a UI renders: streamed text, reasoning and tool output assembled, removals and resets applied, grouped by turn; `load` starts it from `readHistory` items, so a reloaded thread has the same shape as a live one. |
 
-### Events in the bindings
+### Providers and harnesses
 
-- **Streams.** Each turn has its own stream (`turn.events()`). The session-wide stream (`events()`) keeps events
-  only from its first call on, so a program that never reads it holds no backlog; it starts with the session's
-  `session_started`. `subscribe(listener)` delivers every event to a callback in order and returns a way to stop.
-- **Handled requests.** A request answered by a callback is still delivered, marked handled: TypeScript `ev.handled`,
-  Go `sess.Handled(ev)`, Rust `ev.handled()`.
-- **Transcript.** `Transcript` (Go `agent.Transcript`, Rust `Transcript`, TypeScript `Transcript`) folds events with
-  `apply`, returns `items`, `item(id)`, and items grouped by turn (`byTurn` / `ByTurn` / `by_turn`), and starts from
-  stored history with `load(readHistory(...))`.
-- **Session info.** TypeScript `session.info` is the latest known `SessionInfo`; `fetchInfo()` asks the library. Go
-  `Info()` and `FetchInfo()` work the same way.
-- **Rust request helpers.** Rust streams yield `SessionEvent`, which derefs to `Event` and carries its session, so
-  `ev.allow()`, `ev.complete(result)`, or `ev.reply(result)` need no session argument.
+A provider is one instance of a harness with its options. The protocol's `initialize` and the bindings name providers
+by key: `<harness>` (`claude`) or `<harness>:<name>` (`claude:work`), so one harness can run with several option sets,
+such as two accounts. `ProviderInfo` reports the key as `name` and the harness as `harness`. In Zig,
+`agent.registry.create` takes the same keys.
+
+In the bindings, `client.provider(key)` returns the `Provider` object for a key (Go `client.Provider(key)`), and
+`client.providers` lists what the library offers (Go `Providers()`, Rust `providers()`). `client.start(key, …)` is a
+shortcut for `client.provider(key).start(…)`.
+
+```ts
+const codex = client.provider("codex");
+const models = await codex.listModels();
+const sessions = await codex.listSessions({ archived: false });
+await codex.archiveSession(sessions[0].id);
+const account = await codex.call("account/read");
+const limits = await codex.rateLimits();
+```
+
+Provider events are events that belong to no session: `auth_updated` after a sign-in or sign-out,
+`rate_limit_updated`, and native events. Read them with `provider.events()` (Go `Events()`, Rust `events()`, Zig
+`Provider.nextEvent`); the wire sends them as `provider/event` notifications.
+
+Sign-in: `login(LoginOptions)` returns a `LoginStart` with the `url` to open, and a `user_code` or `needs_code` when
+the harness asks for one. `finishLogin(login_id, code)` sends a code the user pasted, `cancelLogin(login_id)` stops
+waiting, and `logout()` signs out. The outcome arrives as `auth_updated` on the provider stream.
+
+### The wait contract
+
+The same in Zig, Go, Rust, and TypeScript:
+
+- `wait` never interrupts the turn. A timeout ends only the wait.
+- `run(input, timeout)` sends and waits; on timeout it interrupts the turn and fails with `timeout`. Go uses the
+  context's deadline; Rust and TypeScript take the timeout as an argument (Rust `Option<Duration>`, TypeScript
+  `{ timeoutMs }`).
+- A turn that ran returns its `TurnResult` without an error, also when it failed or was interrupted. Check
+  `TurnResult.status`; `TurnResult.error` has the details. Go adds `TurnResult.Err()`, which turns a failed or
+  interrupted result into an `*Error`.
+- Input that never ran, because it was cancelled or the session closed, fails the wait.
 
 ### Sending while a turn runs
 
 `Input.delivery` decides: `queue` (the default) runs the input after the turn, `steer` injects it into the running
-turn, `interrupt` stops the turn and runs it next. Each provider maps these to native mechanisms (Claude message
-priorities, Codex `turn/steer`, Pi `steer`). `interrupt` stops the running turn and leaves queued input to run
-afterwards; `interruptTurn` stops or drops one turn.
+turn, and `interrupt` stops the turn and runs the input next. Each harness maps these to native mechanisms (Claude
+message priorities, Codex `turn/steer`, Pi `steer`).
+
+`interrupt(turn_id)` stops one turn: the running one, or queued input, which is dropped. An empty ID stops the running
+turn. It waits a few seconds for the harness to confirm and then fails with `timeout`; the session stays open. To force
+a stop, `close()` the session and start it again with `Config.resume_id`. Queued input still runs after an interrupt.
+
+A steer has its own turn ID. When the harness takes it in, its `turn_started` has `joined_turn_id`, the turn it joined,
+and it ends with that turn's result. A steer the harness never took in, or an interrupted prompt the harness never
+recorded, ends cancelled with code `prompt_dropped`. A skill cannot be steered: `send` fails with `steer_rejected` and
+code `needs_own_turn`.
+
+`Input.continuation` continues the conversation where it stopped, such as after an interrupt or a cut-off answer,
+without a new user message. It needs no text or parts and `queue` delivery (`Capabilities.continue_turn`).
 
 ### Turn IDs
 
-`send` returns the turn's ID before the harness sees the input. Every event of the turn and its `TurnResult` carry that
-ID, even when the harness gives the turn its own ID (that one is in `TurnResult.native_turn_id`). A turn that never
-runs, because it was cancelled or the session closed, still ends with a failed `turn_completed`.
+`send` returns the turn's ID before the harness sees the input. Set `Input.turn_id` to choose it; IDs must be unique
+in the session. Every event of the turn and its `TurnResult` carry that ID, even when the harness gives the turn its
+own (`TurnResult.native_turn_id`). A turn that never runs still ends with a failed `turn_completed`.
 `turn_started` carries `native_turn_id`, `origin` (set when the harness started the turn itself, such as after a
-background task finished), and the input's `client_id`. Store `native_turn_id` when you need to rewind or fork at a
-turn after the session restarts.
+background task finished), and `joined_turn_id`. A user item the harness stores with the ID has it in
+`Item.input_turn_id`. Store `native_turn_id` when you need to rewind or fork at a turn after the session restarts.
 
-### Session IDs
+### Session IDs, resume, fork, and rewind
 
-The native session ID (the value for `Config.resume_id`) can change while a session runs: a Claude conversation reset,
-a Pi rewind, which forks into a new session file, or a resume that continues under another ID. Each change emits
-`session_id_changed` with `previous_id`, `id`, and `reason` (`reset`, `rewind`, `resume`).
-`rewind` returns a `RewindResult`: the session ID afterwards, whether it `forked`, and the removed item IDs when the
-harness reports them.
+- `Config.resume_id` continues a stored session. `Config.fork = .{ .id, .at_turn }` copies a stored session into a
+  new one, cut after `at_turn` when set, and leaves the original as it is. The two cannot be combined.
+  `Config.new_session_id` asks for the new session's ID where the harness allows it (Claude, a UUID).
+- `Session.fork(opts, at_turn)` forks a live session; `at_turn` is a library or native turn ID. Fields `opts` leaves
+  unset are inherited, and in the bindings the fork also inherits tools and request handlers. Setting `resume_id` or
+  `fork` in `opts` fails with `invalid_params`.
+- `rewind(turn_id, RewindOptions{ .what })` drops the turn and every later one (`what = conversation`, the default),
+  undoes the file changes made since it (`files`, needs `Capabilities.rewind_files`), or both. It returns a
+  `RewindResult`: the session ID afterwards, whether it `forked`, the removed item IDs when the harness reports them,
+  and `files_changed`.
+- The native session ID can change while a session runs: a Claude conversation reset, a Pi rewind, a Codex rewind of
+  a legacy thread, or a resume that continues under another ID. Each change emits `session_id_changed` with
+  `previous_id`, `id`, and `reason` (`reset`, `rewind`, `resume`).
+
+### Answering requests
+
+Requests arrive as events and wait until answered or the session closes. `respond(request_id, response)` takes a
+tagged `Response`: `permission`, `user_input`, `elicitation`, or `native`. A `StartOptions.request_handler` (Zig) or
+a handler callback (bindings: TypeScript `onPermission`, `onUserInput`, `onElicitation`, `onNativeRequest`; Go
+`Handlers`; Rust `SessionOptions::on_permission` and the like) answers instead. A request a callback answers is still
+delivered, marked handled: TypeScript `ev.handled`, Go `sess.Handled(ev)`, Rust `ev.handled()`. A failing callback
+answers with the safe choice: deny, cancel, or an error.
+
+Every binding has the same helpers on the request itself, and `cancel()` on every kind:
+
+| Request | Helpers |
+| --- | --- |
+| `permission_request` | `allow`, `deny`, `cancel`, `respond` |
+| `user_input_request` | `answer`, `cancel`, `respond` |
+| `elicitation_request` | `accept`, `decline`, `cancel`, `respond` |
+| `native_request` | `reply`, `fail`, `cancel`, `respond` |
+
+Go helpers take the session (`req.Allow(ctx, sess)`); Rust request events carry it (`ev.allow()`).
+
+`native_request` carries a harness request without a uniform form, with its `method` and `params`. Methods with a
+documented meaning are in [`types.request_method`](src/types.zig):
+
+- `request_user_dialog`: a Claude dialog, of the kinds listed in `claude.SessionOptions.supported_dialog_kinds`.
+  Reply with the dialog's result; an error answer is sent to Claude as cancelled.
+- `hook_callback`: a hook registered with `claude.SessionOptions.hooks` ran. Params are
+  `{callback_id, input, tool_use_id}`; reply with the hook output, such as `{"continue": false}`. An error answer is
+  a hook failure.
+
+Codex sends every app-server request without a typed form as a `native_request`.
+
+### Events and reconnecting
+
+- **Streams.** Each turn has its own stream (`turn.events()`). The session-wide stream (`events()`) keeps events
+  only from its first call on, so a program that never reads it holds no backlog; it starts with the session's
+  `session_started`. `subscribe(listener)` delivers every event to a callback in order and returns a way to stop.
+- **Reconnecting.** Every event has a `seq` that increases in delivery order. A client that (re)connects calls
+  `state()`, renders `SessionState.items` (the running turn's items so far, with partial text) and the pending
+  requests, and then drops buffered events with a `seq` up to `SessionState.seq`. `state()` is the one live read of a
+  session's info and capabilities.
+- **Items.** Besides messages, reasoning, and tool calls, the library emits `plan` items (updated in place beside
+  `plan_updated`), a `compaction` item that starts `in_progress`, and an `error` item for a failed or interrupted
+  turn, live and in `readHistory`, so a reloaded transcript matches a live one. Items have `started_at_ms`,
+  `completed_at_ms`, and `usage` when the harness reports them.
+- **Transcript.** `Transcript` (Go `agent.Transcript`, Rust `Transcript`, TypeScript `Transcript`) folds events with
+  `apply`, returns `items`, `item(id)`, and items grouped by turn (`byTurn` / `ByTurn` / `by_turn`), and starts from
+  stored history with `load(readHistory(...))`.
+- **Codes.** Notice, error, task, and request codes the library sets are named constants:
+  [`types.notice_code`, `types.error_code`, `types.task_native_kind`, and `types.request_method`](src/types.zig).
+  Codes a harness sends pass through unchanged.
 
 ### Errors
 
@@ -178,14 +279,33 @@ and take an optional `*agent.Diagnostics` as their last argument, the pattern `s
 details as an `ErrorInfo` (`Diagnostics.of(&diag, err)`): `kind`, `message`, the native `code`, `rpc_code`,
 `http_status`, `retryable`, `resets_at_ms`, the harness's `stderr` tail, and `data`. Pass `null` to skip them. The
 details travel with the call, so they are right with any `std.Io` implementation, including ones that move tasks
-between threads. The bindings raise
-one error type carrying the same `ErrorInfo`. A turn that ran but failed or was interrupted is not an error: its
-`TurnResult.status` says so and `TurnResult.error` has the details, and the session stays usable; a session that
-ends emits `session/closed` instead.
+between threads. The bindings raise one error type carrying the same `ErrorInfo`. A turn that ran but failed or was
+interrupted is not an error (see [the wait contract](#the-wait-contract)), and the session stays usable; a session
+that ends emits `session/closed` instead.
 
 `Config` fields a harness cannot honor are listed in a `notice` with code `config_ignored` right after
 `session_started`; set `Config.strict` to make `start` fail instead. A restriction a harness cannot enforce, such as
 `disallowed_tools` on Codex, always fails `start`.
+
+## Capabilities
+
+`Provider.capabilities()` and `SessionState.capabilities` report a `types.Capabilities`. A session's can be narrower
+than its provider's, such as Pi without its bridge extension. An unsupported call fails with `unsupported`.
+
+- **Method flags** are derived from what the provider implements, and named after the method: `set_model`,
+  `set_effort`, `set_permission_mode`, `set_title`, `set_goal`, `compact`, `rewind`, `stop_task`, `rate_limits`,
+  `call`, `check`, `list_models`, `list_sessions`, `read_history`, `delete_session`, `list_subagents`,
+  `archive_session`, `login`, `provider_call`.
+- **Input flags** say which inputs work: `images`, `steer`, `queue`, `continue_turn`, `turn_output_schema`,
+  `system_prompt`, `host_tools`, `mcp_servers`, `resume_session`, `fork`, `fork_at_turn`, `rewind_files`,
+  `permission_modes`.
+- **Feature and event flags** say what the harness sends or does: `streaming`, `reasoning_stream`,
+  `permission_prompt`, `user_questions`, `elicitation`, `plans`, `tasks`, `subagents`, `cost_reporting`,
+  `rate_limit_events`, `hook_events`, `goals`, `native_requests`.
+- **Behavior flags** say how a feature works: `tool_output_stream`, `plan_stream`, `rewind_changes_session_id`,
+  `requests_from_subagents`, `background_turns`, `steer_during_compaction`, `fork_while_running`, `fork_subagent`.
+
+`src/types.zig` documents each flag.
 
 ## Provider matrix
 
@@ -193,82 +313,189 @@ ends emits `session/closed` instead.
 | --- | --- | --- | --- |
 | Streaming text / reasoning | ✓ | ✓ | ✓ |
 | Steer / queue / interrupt | ✓ native priorities | ✓ `turn/steer`, library queue | ✓ `steer`, library queue |
+| Continue a stopped turn (`Input.continuation`) | ✓ restarts at the stop point | ✓ empty `turn/start` | – |
 | Permission prompts | ✓ `can_use_tool` | ✓ command, file, grant approvals | ✓ via bridge gate |
-| Permission modes | default, accept_edits, plan, bypass, dont_ask, auto | all, mapped to approval policy + sandbox | via bridge |
+| Permission modes | default, accept_edits, plan, read_only, bypass, dont_ask, auto | all, mapped to approval policy + sandbox | via bridge |
 | Questions to the user | ✓ AskUserQuestion | ✓ `requestUserInput` | ✓ extension dialogs |
 | MCP elicitation | ✓ | ✓ | – |
 | Host tools | ✓ in-process MCP | ✓ dynamic tools | ✓ bridge |
 | MCP servers | ✓ | ✓ | ✓ via bridge |
 | Output schema (session / per turn) | session-wide only | ✓ both | ✓ both, emulated with a schema-validated tool |
+| Service tier (`Config.service_tier`, `Input.service_tier`) | – | ✓ | ✓ via bridge |
 | Cost reporting | ✓ | – (tokens only) | ✓ |
 | Resume / fork / fork at turn | ✓ | ✓ | ✓ |
-| Rewind | ✓ native `rewind_conversation` | ✓ `thread/revert`; legacy threads fail with `unsupported` | ✓ forks into a new session file (new ID) |
+| Rewind conversation / files | ✓ / ✓ with `enable_file_checkpointing` | ✓ `thread/revert`; legacy threads fork / – | ✓ forks into a new session file (new ID) / – |
 | List models / sessions / history, delete sessions | ✓ | ✓ | ✓ |
-| Subagents | ✓ tasks + nested items | ✓ child threads as tasks + nested items | ✓ from the `subagent` tool or a subagent extension |
+| Archive sessions | ✓ SDK mark file | ✓ `thread/archive` | – |
+| Subagents | ✓ tasks + nested items | ✓ child threads as tasks + nested items | ✓ from the `subagent` tool or pi-subagents |
+| Background work as tasks | subagents, shells, crons, wakeups | subagent threads, background terminals | pi-subagents agents and workflows |
 | Plan / todo list | ✓ | ✓ plus `plan_delta` | ✓ with a todo extension |
-| Rate limits / hooks / goals | ✓ / ✓ / ✓ | ✓ / ✓ / ✓ | – |
-| Set title / compact / stop task | ✓ / ✓ / ✓ | ✓ / ✓ (no instructions) / ✓ (subagent threads) | ✓ / ✓ / – |
-| Check (install, version, auth) | ✓ | ✓ | ✓ (auth = has a usable model; Pi 0.99.0 or newer) |
-| Dialogs (`dialog_request`) | ✓ kinds declared in `supported_dialog_kinds` | – | – |
-| Unknown native requests (`native_request`) | – | ✓ every app-server request without a typed form | – |
-| Calls without a session (`Provider.call`) | – | ✓ `account/read`, `skills/list`, `config/read`, ... | – |
+| Rate limits / hooks / goals | ✓ / ✓ / goal events | ✓ / ✓ / ✓ `setGoal` | – |
+| Set title / compact / stop task | ✓ / ✓ / ✓ | ✓ / ✓ (no instructions) / ✓ (subagent threads, terminals) | ✓ / ✓ / ✓ with pi-subagents |
+| Native requests (`native_request`) | dialogs, host hooks | every app-server request without a typed form | – |
+| Calls without a session (`Provider.call`) | ✓ short-lived process | ✓ app-server methods | ✓ short-lived offline process |
+| Sign-in (`login`) | ✓ `claude auth login` | ✓ `account/login/*` | – |
+| Check (install, version, auth) | ✓ | ✓ | ✓ (auth = has a usable model) |
 | Launch wrapper (`Config.command_prefix`) | ✓ | ✓ (`Options.command_prefix` for the shared server) | ✓ |
 | Context window before the first turn | ✓ `get_context_usage` | only a configured `model_context_window` | ✓ from the model list |
 
-`Capabilities` reports these at run time; a session's can be narrower than its provider's (such as Pi without its
-bridge extension).
+### Provider notes
 
-Provider notes:
+Each provider's `root.zig` (`src/providers/<harness>/root.zig`) documents how it maps `Config` and its behavior in
+full. The points a host most often needs:
 
-- **Claude fork** writes the fork's transcript right away, as the Claude Agent SDK's `forkSession` does, so a fork
-  closed before its first turn can still be read and resumed.
-- **Codex close** only unsubscribes from the thread: a running turn is not interrupted, and pending requests are
+**Claude**
+
+- Newer CLIs get MCP servers, settings, disallowed tools, additional directories, and managed settings in the
+  initialize request instead of argv; the CLI version is probed once per provider, and the version gates are in
+  `src/providers/claude/root.zig`. `start` fails with code `initialize_fields_not_delivered` when the CLI does not
+  confirm a delivered field; unconfirmed MCP servers only send a `mcp_servers_not_applied` notice.
+- `read_only` runs as `dontAsk` with Read, Glob, and Grep allowed, and the host tool server refuses host tools
+  without `ToolDef.read_only`.
+- `claude.SessionOptions.hooks` registers host hooks (`HookMatcher{event, matcher, timeout_ms, block_on_failure}`);
+  they arrive as `native_request` with method `hook_callback`.
+- Crons and wakeups are tasks of native kind `cron` and `wakeup`. The CLI cannot stop them, so `stopTask` refuses
+  them; they end with the process.
+- `fork` writes the fork's transcript right away, as the Agent SDK's `forkSession` does, so a fork closed before its
+  first turn can still be read and resumed.
+- `Provider.call`, `rateLimits`, `check`, and `listModels` start a short-lived CLI process, so each takes a few
+  seconds.
+- Sign-in runs `claude auth login` and reads only its sign-in link, which must point at claude.ai, claude.com, or
+  anthropic.com. With `LoginOptions.paste_code`, `finishLogin` sends the code the page shows. Claude has no goal
+  setter: `/goal` is a prompt.
+
+**Codex**
+
+- Commands that keep running after their turn (background terminals) are tasks of native kind `background_terminal`;
+  `stopTask` terminates one, and an interrupt terminates the turn's terminals.
+- Sign-in uses `account/login/start` with method `chatgpt`, `chatgptDeviceCode`, or `apiKey`. There is no code to
+  paste back, so `finishLogin` is unsupported.
+- Rewinding a legacy thread (one without paginated history) forks it before the turn; the session continues on the
+  fork under its new ID.
+- `setGoal` needs Codex 0.128 or later. The `flex` service tier works on every model from 0.156 on.
+- `close` on a shared server sends the running turn a best-effort interrupt and unsubscribes; pending requests are
   withdrawn without an answer. Turns ask for `summary: "detailed"` reasoning unless `reasoning_summary` is set.
-- **Pi** needs 0.99.0 or newer, the first version with `pi.registerMcpServer`; `check` reports an older Pi as
+
+**Pi**
+
+- Pi needs 0.99.0 or newer, the first version with `pi.registerMcpServer`; `check` reports an older Pi as
   unsupported and `start` refuses it.
+- The service tier is applied by the bridge to each model request: as `service_tier` when the model lists the tier,
+  and `fast` as Anthropic's `speed` field.
+- `Provider.call` and `listModels` run a short-lived `pi --mode rpc --offline --no-session` without the bridge.
+- `stopTask` stops a pi-subagents agent when pi-subagents answered at session start (`Capabilities.stop_task`).
 
-## Every native feature, too
+## Escape hatches
 
-- **`session.call(method, params)`** sends any native request and returns the answer: a Claude control request
-  subtype (`get_context_usage`, `mcp_status`, ...), a Codex app-server method (`thread/read`, `review/start`, ...),
-  or a Pi RPC command (`get_session_stats`, `bash`, ...), including ones added after this library was released.
-- **`provider.call(method, params)`** does the same without a session: Codex app-server methods such as
-  `account/read` or `account/rateLimits/read`, on the shared app-server or a short-lived one.
-- **Native requests.** A Codex app-server request without a typed form arrives as a `native_request` with its method
-  and params; answer it with a result or an error. Unanswered, it waits like any request until the session closes.
-- **Native events.** Native messages without a uniform meaning arrive as `native` events named
-  `<provider>/<name>`, such as `codex/diff_updated` or `pi/queue_updated`. With `Config.include_raw`, every event keeps
-  the native message in `raw`; `Config.wire_tap` emits every protocol line as a `wire` event.
-- **Provider options.** `Config.provider_options` and `Input.provider_options` take each provider's `SessionOptions`
-  and `TurnOptions` (see `src/providers/<name>/options.zig`), and the provider-level options are given to
-  `registry.create` or the protocol's `initialize`. The bindings have them as types: `ClaudeOptions`,
-  `ClaudeSessionOptions`, `ClaudeTurnOptions`, `CodexOptions`, `CodexSessionOptions`, `CodexTurnOptions`, `PiOptions`,
-  `PiSessionOptions`.
-- **Named settings.** Effort and permission mode are strings, so harness-native values pass through. The bindings
-  type them (`Effort`, `PermissionMode`) with constants for the named values: Go `agent.EffortHigh`, Rust
-  `Effort::HIGH`, TypeScript `Effort.high`.
+Everything a harness can do is reachable, including features newer than this library:
+
+| Hatch | Where | Use it for |
+| --- | --- | --- |
+| `raw` | `Config.include_raw` keeps the native message in every event's and nested value's `raw`; `Config.wire_tap` emits every protocol line as a `wire` event | Reading fields the uniform types do not carry. |
+| `native` event | Messages without a uniform meaning, named `<harness>/<name>`, such as `codex/diff_updated` or `pi/queue_updated` | Harness-only notifications. |
+| `native_request` | Requests without a uniform form; answer with `reply` or `fail` | Claude dialogs and hooks, Codex server requests. |
+| `session.call(method, params)` | Any native request on a live session: a Claude control request subtype, a Codex app-server method, a Pi RPC command | Harness features without a typed method. |
+| `provider.call(method, params, cwd)` | The same without a session | Account and configuration reads, such as Codex `account/read`. |
+| `extra_*` options | Claude `extra_initialize`, `TurnOptions.extra_message`; Codex `extra_initialize_capabilities`, `extra_thread_params`, `extra_turn_params` (session and turn) | Adding raw fields to the native requests the library builds. |
+
+Provider options: `Config.provider_options` and `Input.provider_options` take each provider's `SessionOptions` and
+`TurnOptions` (see `src/providers/<harness>/options.zig`), and the provider-level `Options` are given to
+`registry.create` or the protocol's `initialize`. The bindings have them as types: `ClaudeOptions`,
+`ClaudeSessionOptions`, `ClaudeTurnOptions`, `CodexOptions`, `CodexSessionOptions`, `CodexTurnOptions`, `PiOptions`,
+`PiSessionOptions`. Effort and permission mode are strings, so harness-native values pass through; the bindings type
+them (`Effort`, `PermissionMode`) with constants for the named values: Go `agent.EffortHigh`, Rust `Effort::HIGH`,
+TypeScript `Effort.high`.
+
+### Native features through `session.call`
+
+These features exist in one harness only or have unstable shapes, so they have no typed method. Examples in
+TypeScript; Codex methods need the thread ID, which is `session.id`.
+
+```ts
+// Codex: add items to the thread's history without starting a turn.
+await session.call("thread/inject_items", { threadId: session.id, items: [/* Codex ResponseItem JSON */] });
+
+// Codex: a one-off side completion on the thread, such as a title or suggestion.
+// Streamed text arrives as native events named "codex/thread/sample/textDelta".
+await session.call("thread/sample", { threadId: session.id, expectedTurnId: lastNativeTurnId, prompt: "Suggest a title" });
+
+// Codex: MCP Apps: list servers, call a tool, read a resource.
+await session.call("mcpServerStatus/list", {});
+await session.call("mcpServer/tool/call", { threadId: session.id, server: "docs", tool: "search", arguments: { q: "x" } });
+await session.call("mcpServer/resource/read", { threadId: session.id, server: "docs", uri: "docs://index" });
+
+// Codex: MCP sign-in; completion arrives as a native "codex/mcpServer/oauthLogin/completed" event.
+await session.call("mcpServer/oauth/login", { name: "docs", threadId: session.id });
+await session.call("config/mcpServer/reload", {});
+
+// Codex: change the service tier now, without a turn (Input.service_tier changes it from the next turn on).
+await session.call("thread/settings/update", { threadId: session.id, serviceTier: "priority" });
+
+// Claude: fast mode and other flag settings, live.
+await session.call("apply_flag_settings", { settings: { fastMode: true } });
+
+// Claude: move a running foreground subagent to the background, such as before a steer.
+await session.call("background_tasks", { tool_use_id: toolUseId });
+```
+
+Codex's MCP Apps extension in `initialize` goes through `codex.Options.extra_initialize_capabilities`; `useSearchMcp` and
+`attachToSource` through `extra_thread_params`.
 
 ## The protocol
 
 The C ABI (`include/agent.h`: `agent_open`, `agent_send`, `agent_recv`, `agent_recv_batch`, `agent_free`,
-`agent_close`, `agent_destroy`) and `agentd` carry JSON-RPC 2.0 messages. `schema/protocol.schema.json` describes
-every message; the bindings' `protocol` and `methods` files are generated from the Zig types (`zig build bindgen`).
-Clients name new sessions (`handle` in `session/start` and `session/fork`) and turns (`turn_id` in `session/send`)
-themselves, so they can route events that arrive before the reply; the bindings do this.
+`agent_close`, `agent_destroy`) and `agentd` carry JSON-RPC 2.0 messages, protocol version 2 (`initialize` checks
+`protocol_version`). `schema/protocol.schema.json` describes every message; the bindings' `protocol` and `methods`
+files are generated from the Zig types (`zig build bindgen`). Clients name new sessions (`session` in `session/start`,
+`new_session` in `session/fork`) and turns (`turn_id` in `session/send`) themselves, so they can route events that
+arrive before the reply; the bindings do this.
 
-- Requests: `initialize`, `provider/{check,listModels,listSessions,readHistory,deleteSession,listSubagents,call}`,
-  `session/{start,fork,send,wait,info,state,interrupt,interruptTurn,setModel,setEffort,setPermissionMode,setTitle,compact,rewind,stopTask,rateLimits,pendingRequests,call,close}`,
-  `request/respond`.
-- Notifications: `session/event` (`{session, event}`), `session/closed` (`{session, error}`), `tool/cancel`
-  (`{session, call_id}`: the turn running that tool call was interrupted or the session closed; the library no longer
-  waits for its result).
+- Requests: `initialize`; `provider/*` with the Provider methods (`provider/check`, `provider/listModels`, ...,
+  `provider/login`, `provider/logout`); `session/*` with the Session methods (`session/start`, `session/fork`,
+  `session/send`, `session/wait`, `session/state`, `session/interrupt`, the setters, `session/rewind`,
+  `session/respond`, `session/close`, ...). `src/rpc_methods.zig` lists them all.
+- Notifications: `session/event` (`{session, event}`), `session/closed` (`{session, error}`), `provider/event`
+  (`{provider, event}`), `tool/cancel` (`{session, call_id}`: the turn running that tool call was interrupted or the
+  session closed; the library no longer waits for its result).
 - Requests from the library: `tool/call` (`{session, call}`, answered with a `ToolResult`).
 - Wire format: snake_case fields; empty strings, empty lists, `false`, and null are left out; unions carry `"type"`;
   times are Unix milliseconds; binary data is base64. Failures are JSON-RPC errors whose `data` is an `ErrorInfo`.
-- Requests that change a session run in the order they arrived; `session/wait`, `session/info`, `session/state`,
-  `session/pendingRequests`, `session/interrupt`, `session/interruptTurn`, `session/call`, `session/close`, and
-  `request/respond` run at once, so a native call never waits behind a compaction.
+- Requests that change a session run in the order they arrived; `session/wait`, `session/state`,
+  `session/interrupt`, `session/call`, `session/respond`, and `session/close` run at once, so a native call never
+  waits behind a compaction.
 - A harness output line over 256 MiB is dropped with a warning, so one runaway message cannot exhaust memory.
+
+### Breaking changes in protocol 2
+
+- One `interrupt(turn_id)`; `interruptTurn` and `session/interruptTurn` are gone. `interrupt` can fail with
+  `timeout`.
+- One wait contract: `wait` never interrupts, `run` interrupts on timeout, and a turn that ran is not an error (Go
+  `TurnResult.Err()`; Rust `Turn::wait(Option<Duration>)` replaces `wait_timeout`, and `run` takes a timeout).
+- `session/respond {session, request_id, response}` with the tagged `Response` replaces `request/respond`; generated
+  `allow`/`deny`/`answer`/`accept`/`decline` session methods are gone in favor of the request helpers.
+- `dialog_request` is folded into `native_request` with method `request_user_dialog`.
+- `session/info`, `session/pendingRequests`, and TypeScript `fetchInfo` are gone; `state()` is the live read.
+- Bindings: `Provider` objects from `client.provider(key)`; provider keys `<harness>:<name>`; `ProviderInfo.harness`.
+- Renames: `SessionInfo.provider` and `SessionSummary.provider` → `harness`; Zig `Session.provider()` → `harness()`;
+  `Model.provider` → `vendor`; `Config.session_id` → `new_session_id`; `Config.fork` is a `Fork{id, at_turn}`
+  (`fork_at_turn` is gone); `Input.client_id` and `sendAs` → `Input.turn_id`; `Item.client_id` → `input_turn_id`;
+  `Task.parent_id` → `parent_task_id`; `Item.time_ms` → `started_at_ms` + `completed_at_ms`; `TurnResult.ttft_ms` →
+  `first_token_ms`; `ToolResult.structured` → `structured_content`; `McpServer.enabled` → `disabled`;
+  `UserInputRequest.is_async` → `non_blocking`; params `handle` → `session`; Claude `initialize_extra` →
+  `extra_initialize` and `TurnOptions.extra` → `extra_message`; Codex `initialize_capabilities` →
+  `extra_initialize_capabilities` and `TurnOptions.extra` → `extra_turn_params`.
+- Removed: `Event.provider`, `turn_started.client_id`, `conversation_reset.new_session_id`, `hook_run.output` (use
+  `entries`), `SessionInfo.context_window` (use `Usage.context_window`), `WorkflowAgent` (members are child tasks),
+  `codex.SessionOptions.service_tier` and `TurnOptions.sticky_service_tier` (use `Config.service_tier` and
+  `Input.service_tier`), capability `steer_interrupts_tools`.
+- Capability renames: `hooks` → `hook_events`, `output_schema` → `turn_output_schema`, the rate-limit event flag →
+  `rate_limit_events`.
+- Native event names carry the harness prefix on every harness.
+- Zig signatures: `Provider.call`, `Provider.listModels`, `Session.rewind`, and the stored-session methods take an
+  options struct.
+- Behavior: dropped steers end with `prompt_dropped`; Codex legacy threads rewind by forking; Claude accepts
+  `read_only`; Claude start fails when the CLI does not apply a delivered setting; Claude sessions archived elsewhere
+  drop out of the default `listSessions`.
 
 ## Examples
 
@@ -298,19 +525,42 @@ header.
 ## Testing
 
 The `fake` provider (`agent.fake`, or `{"providers": {"fake": {}}}` in `initialize`) is a scripted in-process harness
-for testing code that uses this library, with no CLI or model: it streams the prompt back, asks for permission when the
-prompt contains "permission", sends a `dialog_request` or `native_request` for "dialog" or "native", runs a
-background task for "task", and calls host tool `<name>` for "tool:<name>". Its compaction waits for the session
-call `finish_compaction`, and the session call `echo` returns its params.
+for testing code that uses this library, with no CLI or model. Each turn streams its prompt back. Words in the prompt
+script the rest:
+
+| Prompt contains | The fake |
+| --- | --- |
+| `permission` | asks for permission to run a tool first |
+| `tool:<name>` | calls host tool `<name>` and replies with its result |
+| `dialog` / `native` | sends a `native_request` (`request_user_dialog`, or `fake/ping`) and replies with the answer |
+| `task` | runs a background task for the turn |
+| `fail` | ends the turn failed |
+| `notice` / `hook` / `image` | sends a notice with data, a hook run, or a tool call with an image file ID |
+| `drop` (in steered input) | waits for the turn's end and is dropped when the turn is interrupted |
+
+Its compaction waits for the session call `finish_compaction`, and the session call `echo` returns its params.
+Rewinding continues under a new session ID, and `setGoal` sends `goal_updated`. The provider keeps the sessions it
+started as stored sessions, which can be listed, archived, and deleted; its call `echo` returns the params and `cwd`
+the call's directory. `login` always asks for a code: `finishLogin` with `ok` signs in, any other code fails, and each
+step ends with `auth_updated` on the provider stream.
 
 ```sh
 zig build test --summary all                    # library and providers, against scripted fake harnesses
-CODEX_LIVE=1 zig build test-codex               # live Codex check; spends tokens
 zig build test -Dtarget=x86_64-windows -fwine   # the Windows build, under Wine
 cd bindings/go && go test -race ./...           # bindings, against the fake provider; with cgo, the committed static library
 cd bindings/go && CGO_ENABLED=0 go test ./...   # the purego path; loads zig-out/lib after `zig build`
 cd bindings/rust && cargo test
 cd bindings/typescript && node --test
+```
+
+Live tests run the real CLIs with your accounts and spend tokens. Each is skipped unless its variable is set; they run
+small turns and print what they saw. `*_PATH` points a test at a specific executable, such as a newer release in a
+scratch directory.
+
+```sh
+CLAUDE_LIVE=1 zig build test-claude -Dproviders=claude --summary all
+CODEX_LIVE=1 CODEX_PATH=/path/to/codex zig build test-codex -Dproviders=codex --summary all
+PI_LIVE=1 PI_PATH=/path/to/pi zig build test-pi -Dproviders=pi --summary all
 ```
 
 ## License
