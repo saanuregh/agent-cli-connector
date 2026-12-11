@@ -1009,7 +1009,7 @@ pub const Translator = struct {
         translator.emit(meta, .{ .item_completed = .{ .item = .{
             .id = try std.fmt.allocPrint(a, "{s}/plan", .{call_id}),
             .kind = .plan,
-            .text = try decode.planText(a, steps),
+            .text = try agent.providerkit.planText(a, steps),
             .raw = try RawJson.encode(a, steps),
         } } });
     }

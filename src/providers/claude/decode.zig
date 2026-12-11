@@ -365,20 +365,6 @@ pub fn todoSteps(a: Allocator, input: JsonView) Allocator.Error!?[]const types.P
 }
 
 /// Steps as a Markdown checklist; "[-]" marks the step in progress.
-pub fn planText(a: Allocator, steps: []const types.PlanStep) Allocator.Error![]const u8 {
-    var b: std.ArrayList(u8) = .empty;
-    for (steps, 0..) |st, i| {
-        const mark: u8 = switch (st.status) {
-            .completed => 'x',
-            .in_progress => '-',
-            .pending => ' ',
-        };
-        if (i > 0) try b.append(a, '\n');
-        try b.print(a, "- [{c}] {s}", .{ mark, st.text });
-    }
-    return b.items;
-}
-
 pub fn planStatus(s: []const u8) @FieldType(types.PlanStep, "status") {
     if (eql(s, "in_progress")) return .in_progress;
     if (eql(s, "completed")) return .completed;

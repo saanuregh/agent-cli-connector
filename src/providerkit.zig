@@ -642,3 +642,26 @@ test "parseVersion and time" {
     try std.testing.expectEqual(@as(i64, 1700000000123), parseTimeMs("2023-11-14T22:13:20.123Z"));
     try std.testing.expect(compareVersions("2.1.10", "2.1.9") > 0);
 }
+
+/// A plan as Markdown task-list text ("- [x] done", "- [-] doing",
+/// "- [ ] todo"), the text of a plan item.
+pub fn planText(a: Allocator, steps: []const types.PlanStep) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (steps, 0..) |step, i| {
+        const mark: u8 = switch (step.status) {
+            .completed => 'x',
+            .in_progress => '-',
+            .pending => ' ',
+        };
+        if (i > 0) try out.append(a, '\n');
+        try out.print(a, "- [{c}] {s}", .{ mark, step.text });
+    }
+    return out.toOwnedSlice(a);
+}
+
+test planText {
+    const a = std.testing.allocator;
+    const text = try planText(a, &.{ .{ .text = "a", .status = .completed }, .{ .text = "b", .status = .in_progress }, .{ .text = "c" } });
+    defer a.free(text);
+    try std.testing.expectEqualStrings("- [x] a\n- [-] b\n- [ ] c", text);
+}

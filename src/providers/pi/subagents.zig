@@ -162,11 +162,9 @@ pub fn stopTask(session: *Session, task_id: []const u8, diag: ?*Diagnostics) Err
 /// A running subagent task of a tool call, which is its `tool_call_id`.
 pub const Subtask = kit.Owned(types.Task);
 
-/// Reports the runs of a subagent tool as subagent tasks and remembers
-/// their session files.
+/// Reports the runs of a subagent tool as subagent tasks.
 pub fn toolTasks(translator: *Translator, a: Allocator, call_id: []const u8, result: JsonView, args: JsonView, done: bool, raw: RawJson) !void {
     const found = try decode.subagentTasks(a, call_id, result, args, done);
-    try translator.pi.addSubagentFiles(found.files);
     for (found.tasks) |task| {
         const existing = for (translator.subtasks.items, 0..) |subtask, i| {
             if (eql(subtask.value.tool_call_id, call_id) and eql(subtask.value.id, task.id)) break i;

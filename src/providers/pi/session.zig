@@ -20,7 +20,6 @@ const Diagnostics = errors.Diagnostics;
 const eql = kit.eql;
 const log = std.log.scoped(.agent);
 
-const decode = @import("decode.zig");
 const control = @import("control.zig");
 const bridge_events = @import("bridge_events.zig");
 const input = @import("input.zig");
@@ -94,8 +93,6 @@ pub const PiSession = struct {
     controls: std.ArrayList(*bridge_events.ControlSlot) = .empty,
     /// The service tier the bridge applies; empty when none.
     service_tier: Id = .{},
-    /// Each subagent task's session file.
-    subagent_files: kit.OwnedMap([]const u8) = .{},
     /// Subagent and workflow tasks reported on the extension event bus.
     tasks: std.ArrayList(*subagents.TaskEntry) = .empty,
     /// Turns that asked for structured output.
@@ -458,13 +455,6 @@ pub const PiSession = struct {
         return .{ .turn_id = .{}, .client_id = "" };
     }
 
-    pub fn addSubagentFiles(pi: *PiSession, files: []const decode.SubagentFile) Allocator.Error!void {
-        if (files.len == 0) return;
-        pi.lock();
-        defer pi.unlock();
-        for (files) |file| try pi.subagent_files.putCopy(pi.gpa, file.task_id, file.path);
-    }
-
     /// Refuses a mode that gates tool calls unless the bridge, whose gate
     /// enforces it, is loaded.
     pub fn checkGate(pi: *PiSession, mode: []const u8, diag: ?*Diagnostics) Error!void {
@@ -563,7 +553,6 @@ fn destroy(session: *Session) void {
     for (pi.echoes.items) |pending| pending.deinit(gpa);
     pi.echoes.deinit(gpa);
     pi.controls.deinit(gpa);
-    pi.subagent_files.deinit(gpa);
     for (pi.tasks.items) |task_entry| task_entry.destroy(gpa);
     pi.tasks.deinit(gpa);
     pi.outputs.deinit(gpa);

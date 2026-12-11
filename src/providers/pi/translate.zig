@@ -270,7 +270,7 @@ pub const Translator = struct {
         const run_allocator = translator.run_arena.allocator();
         const new = translator.run.plan_id.len == 0;
         if (new) translator.run.plan_id = try std.fmt.allocPrint(run_allocator, "{s}/plan", .{call_id});
-        translator.run.plan_text = try decode.planText(run_allocator, steps);
+        translator.run.plan_text = try agent.providerkit.planText(run_allocator, steps);
         const item: types.Item = .{ .id = translator.run.plan_id, .kind = .plan, .status = .in_progress, .text = translator.run.plan_text, .raw = try RawJson.encode(a, steps) };
         translator.emit(raw, if (new) .{ .item_started = .{ .item = item } } else .{ .item_updated = .{ .item = item } });
     }

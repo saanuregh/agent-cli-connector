@@ -406,20 +406,6 @@ pub fn todoSteps(a: Allocator, result: JsonView) Allocator.Error!?[]const types.
 
 /// A plan as item text: one "- [x] step" line per step, "x" for done,
 /// "-" for in progress.
-pub fn planText(a: Allocator, steps: []const types.PlanStep) Allocator.Error![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    for (steps, 0..) |step, i| {
-        const mark: u8 = switch (step.status) {
-            .completed => 'x',
-            .in_progress => '-',
-            .pending => ' ',
-        };
-        if (i > 0) try out.append(a, '\n');
-        try out.print(a, "- [{c}] {s}", .{ mark, step.text });
-    }
-    return out.toOwnedSlice(a);
-}
-
 // ---------------------------------------------------------------- models and thinking
 
 /// The IDs of the service tiers a model offers (its serviceTiers, a list of

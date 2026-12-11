@@ -846,13 +846,6 @@ pub const Runtime = struct {
         return r.newTurnLocked(id, .{}, diag);
     }
 
-    /// `newTurn` with `opts`.
-    pub fn newTurnFor(r: *Runtime, id: []const u8, opts: TurnOptions, diag: ?*Diagnostics) errors.Error!void {
-        r.lock();
-        defer r.unlock();
-        return r.newTurnLocked(id, opts, diag);
-    }
-
     fn newTurnLocked(r: *Runtime, id: []const u8, opts: TurnOptions, diag: ?*Diagnostics) errors.Error!void {
         if (r.finished) return r.closedErrorLocked(diag);
         if (r.findTurn(id) != null or r.findRecent(id) != null) return;

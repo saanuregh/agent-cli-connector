@@ -13,7 +13,6 @@ const RawJson = agent.json.RawJson;
 const Diagnostics = agent.Diagnostics;
 const kit = agent.providerkit;
 const eql = kit.eql;
-const Value = std.json.Value;
 const firstOf = kit.firstOf;
 const parseTimeMs = kit.parseTimeMs;
 
@@ -602,7 +601,7 @@ const Builder = struct {
         try builder.addItem(entry, .{
             .id = try std.fmt.allocPrint(builder.a, "{s}/plan", .{id}),
             .kind = .plan,
-            .text = try decode.planText(builder.a, steps),
+            .text = try agent.providerkit.planText(builder.a, steps),
             .raw = try RawJson.encode(builder.a, steps),
         });
     }
