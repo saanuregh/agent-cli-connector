@@ -193,8 +193,6 @@ pub const CodexSession = struct {
         // Usage events report this window until Codex reports one.
         const context_window = control.configuredContextWindow(codex, a, cwd);
 
-        var tools: std.ArrayList([]const u8) = .empty;
-        for (cfg.tools) |tool| try tools.append(a, tool.name);
         const info: types.SessionInfo = .{
             .id = id,
             .harness = name,
@@ -204,7 +202,6 @@ pub const CodexSession = struct {
             .permission_mode = providerkit.firstOf(&.{ cfg.permission_mode, wire.modeOf(response.get("approvalPolicy"), response.get("sandbox")) }),
             .title = providerkit.firstOf(&.{ cfg.title, thread.str("name") }),
             .version = providerkit.firstOf(&.{ thread.str("cliVersion"), client.version() }),
-            .tools = tools.items,
             .raw = result,
         };
         codex.rt().setContextWindow(context_window);

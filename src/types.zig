@@ -667,7 +667,12 @@ pub const SessionInfo = struct {
     permission_mode: PermissionMode = "",
     title: []const u8 = "",
     version: []const u8 = "",
-    tools: []const []const u8 = &.{},
+    /// Names of every tool the model can call, as the harness last reported
+    /// them: built-in, MCP, extension, and host tools. Names are the
+    /// harness's own: Claude names MCP and host tools `mcp__<server>__<tool>`.
+    /// Null when the harness does not report its tools (Codex, and Pi
+    /// without the bridge extension); empty when it reported none.
+    tools: ?[]const []const u8 = null,
     commands: []const SlashCommand = &.{},
     mcp_servers: []const McpServerStatus = &.{},
     /// Process ID of the harness; zero when unknown or shared.

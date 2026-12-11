@@ -232,7 +232,7 @@ const InitInfo = struct {
     model: []const u8,
     mode: []const u8,
     cwd: []const u8,
-    tools: []const []const u8,
+    tools: ?[]const []const u8,
     servers: []const types.McpServerStatus,
     version: []const u8,
     effort: ?[]const u8,
@@ -246,7 +246,7 @@ const InitInfo = struct {
         if (init.version.len > 0) info.version = init.version;
         if (init.effort) |effort| info.effort = effort;
         if (init.capabilities) |capabilities| info.native_capabilities = capabilities;
-        info.tools = init.tools;
+        if (init.tools) |tools| info.tools = tools;
         info.mcp_servers = init.servers;
     }
 };
@@ -259,7 +259,7 @@ fn applyInit(translator: *Translator, a: Allocator, message: JsonView) !void {
         .model = message.str("model"),
         .mode = message.str("permissionMode"),
         .cwd = message.str("cwd"),
-        .tools = try message.get("tools").strings(a),
+        .tools = if (!message.has("tools")) null else try message.get("tools").strings(a),
         .servers = servers,
         .version = message.str("claude_code_version"),
         .effort = if (message.get("effort").isNull()) null else message.str("effort"),

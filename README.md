@@ -507,6 +507,9 @@ arrive before the reply; the bindings do this.
 - Behavior: dropped steers end with `prompt_dropped`; Codex legacy threads rewind by forking; Claude accepts
   `read_only`; Claude start fails when the CLI does not apply a delivered setting; Claude sessions archived elsewhere
   drop out of the default `listSessions`.
+- `SessionInfo.tools` lists every tool the model can call, and is null when the harness does not report its tools:
+  always on Codex, and on Pi without the bridge extension. Codex and Pi no longer copy `Config.tools` into it (Go
+  `nil` vs empty, Rust `Option<Vec<String>>`, TypeScript `undefined`).
 
 ## Examples
 

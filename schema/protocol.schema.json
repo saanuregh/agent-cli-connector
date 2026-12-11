@@ -1132,10 +1132,17 @@
           "type": "string"
         },
         "tools": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "commands": {
           "type": "array",

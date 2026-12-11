@@ -125,17 +125,19 @@ fn startBridgeCall(pi: *PiSession, request: JsonView, line: []const u8) !void {
 }
 
 /// Handles a status the bridge set to report to the host: a subagent or
-/// workflow event, pi-subagents' RPC, a user entry, or a control answer.
+/// workflow event, pi-subagents' RPC, a user entry, the active tools, or a
+/// control answer.
 /// Returns false for other statuses.
 fn bridgeStatus(pi: *PiSession, a: Allocator, request: JsonView, raw: RawJson) !bool {
     const key = request.str("statusKey");
     const text = request.str("statusText");
     if (!std.mem.startsWith(u8, key, pi.token) or key.len <= pi.token.len or key[pi.token.len] != ':') return false;
-    const BridgeStatus = enum { event, subagents, user, control };
+    const BridgeStatus = enum { event, subagents, user, tools, control };
     switch (std.meta.stringToEnum(BridgeStatus, key[pi.token.len + 1 ..]) orelse return false) {
         .event => try subagents.busEvent(pi, a, text, raw),
         .subagents => pi.subagents_rpc.store(true, .release),
         .user => try pi.translator.userEntry(a, text),
+        .tools => try pi.setInfoField(true, .tools, try JsonView.parseBytes(a, text).strings(a)),
         .control => try controlAnswer(pi, a, text),
     }
     return true;

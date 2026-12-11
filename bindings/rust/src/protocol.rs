@@ -605,7 +605,7 @@ pub struct SessionInfo {
     #[serde(skip_serializing_if = "is_default")]
     pub version: String,
     #[serde(skip_serializing_if = "is_default")]
-    pub tools: Vec<String>,
+    pub tools: Option<Vec<String>>,
     #[serde(skip_serializing_if = "is_default")]
     pub commands: Vec<SlashCommand>,
     #[serde(skip_serializing_if = "is_default")]

@@ -70,10 +70,6 @@ const StateUpdate = struct {
             info.model = try std.fmt.allocPrint(a, "{s}/{s}", .{ model.str("provider"), model.str("id") });
         }
         info.raw = try state.raw(a);
-        var tools: std.ArrayList([]const u8) = .empty;
-        try tools.appendSlice(a, info.tools);
-        for (update.pi.cfg.tools) |tool| if (!kit.contains(tools.items, tool.name)) try tools.append(a, tool.name);
-        info.tools = tools.items;
     }
 };
 
@@ -96,6 +92,8 @@ pub fn loadCommands(pi: *PiSession, a: Allocator) void {
         return;
     };
     pi.setInfoField(false, .commands, list) catch log.err("pi: out of memory recording the session's commands", .{});
+    // The bridge reports the tools; without it Pi reports none.
+    if (!pi.bridge_loaded.load(.acquire)) pi.setInfoField(false, .tools, null) catch log.err("pi: out of memory clearing the session's tools", .{});
 }
 
 /// Terminal commands Pi runs only in its UI, which send runs through RPC.

@@ -144,8 +144,8 @@ fn checkTierMidrun(c: *Ctx, name: []const u8) !void {
 }
 
 fn checkSubagents(c: *Ctx, name: []const u8) !void {
-    // SessionInfo.tools lists only host tools on Pi, so the extension's
-    // command list tells whether it is loaded.
+    // A provider call needs no session; the extension's command tells
+    // whether it is installed.
     const raw = try c.provider.call(c.a, "get_commands", null, .{}, &c.diag);
     const commands = if (raw) |r| r.bytes else "";
     if (std.mem.indexOf(u8, commands, "@tintinweb/pi-subagents") == null) return c.r.skip(name, "@tintinweb/pi-subagents is not installed", .{});

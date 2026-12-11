@@ -54,6 +54,9 @@ test "a scripted turn streams text and completes a shell call" {
     try std.testing.expectEqualStrings("Hello", res.text);
     try std.testing.expectEqual(@as(f64, 0.5), res.usage.cost_usd);
     try std.testing.expectEqual(@as(i64, 200000), res.usage.context_window);
+    const tools = (try s.info(a)).tools orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(usize, 1), tools.len);
+    try std.testing.expectEqualStrings("Bash", tools[0]);
 
     var deltas: std.ArrayList(u8) = .empty;
     var bash: ?agent.types.Item = null;
@@ -134,6 +137,8 @@ test "an interrupt of one turn does not mark the next turn's result" {
 
     const second = try s.run(.{ .text = "two" }, a, .none, null);
     try std.testing.expectEqual(agent.types.TurnStatus.failed, second.status);
+    // No init message reported the tools.
+    try std.testing.expect((try s.info(a)).tools == null);
 }
 
 /// Answers every control request by subtype and records the lines the host

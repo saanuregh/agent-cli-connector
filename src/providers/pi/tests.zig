@@ -157,6 +157,27 @@ test "nested subagents name their parent and report their own usage" {
     try testing.expectEqual(@as(i64, 10), done.usage.?.total_tokens);
 }
 
+test "the bridge reports the session's tools, and a session without the bridge reports none" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var f: Fixture = undefined;
+    try f.start(fakePi(
+        \\  *'"type":"emit"'*) status tools '[\"read\",\"lookup\"]';;
+        \\  *'"type":"new_session"'*) nobridge=1;;
+        \\  *'"type":"get_commands"'*) if [ -n "$nobridge" ]; then data='{"commands":[]}'; else data='{"commands":[{"name":"agent-cli-control","source":"extension"}]}'; fi;;
+    ), .{});
+    defer f.deinit();
+    const a = f.arena.allocator();
+    try testing.expect((try f.session.info(a)).tools == null);
+    try f.call("emit");
+    const updated = (try f.next(.session_updated)).?;
+    defer updated.destroy();
+    const tools = updated.event.payload.session_updated.info.tools.?;
+    try testing.expectEqual(@as(usize, 2), tools.len);
+    try testing.expectEqualStrings("lookup", tools[1]);
+    try f.call("new_session");
+    try testing.expect((try f.session.info(a)).tools == null);
+}
+
 test "workflow runs are workflow tasks, and their agents name them as parent" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var f: Fixture = undefined;

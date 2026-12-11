@@ -645,6 +645,8 @@ test "host tools declare output schemas on Codex 0.177 and answer with structure
     try fixture.setVersion("0.177.0");
     const session = try provider.start(start, null);
     defer session.deinit();
+    // Codex does not report its tools; host tools stay in the config.
+    try std.testing.expect((try session.info(a)).tools == null);
     try std.testing.expectEqual(types.TurnStatus.completed, (try session.run(.{ .text = "tool" }, a, timeout, null)).status);
     const starts = try fixture.linesWith("wire.log", "\"thread/start\"");
     try std.testing.expectEqual(@as(usize, 2), starts.len);

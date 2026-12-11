@@ -304,13 +304,28 @@ export default function (pi: any) {
 		if (uiCtx?.ui?.setStatus) uiCtx.ui.setStatus(`${token}:${key}`, text);
 		else pendingReports.push([key, text]);
 	}
+	// The tools the model can call, sent when they change. The output tool
+	// is this bridge's way to return structured output, not a tool of the
+	// session.
+	let reportedTools: string | undefined;
+	function reportTools() {
+		const active: string[] | undefined = pi.getActiveTools?.();
+		if (!Array.isArray(active)) return;
+		const text = JSON.stringify(active.filter((name) => name !== outputTool));
+		if (text === reportedTools) return;
+		reportedTools = text;
+		reportStatus("tools", text);
+	}
 	pi.on("session_start", async (_event: unknown, ctx: any) => {
 		uiCtx = ctx;
 		for (const message of mcpErrors.splice(0)) ctx.ui?.notify?.(message, "error");
 		for (const [key, text] of pendingReports.splice(0)) reportStatus(key, text);
+		reportedTools = undefined;
+		reportTools();
 	});
 	pi.on("agent_start", async (_event: unknown, ctx: any) => {
 		uiCtx = ctx;
+		reportTools();
 	});
 	for (const name of ["created", "started", "completed", "failed", "steered", "compacted", "workflow_started", "workflow_settled"]) {
 		pi.events?.on?.(`subagents:${name}`, (payload: unknown) => reportStatus("event", JSON.stringify({ event: name, payload })));

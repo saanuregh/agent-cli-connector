@@ -347,7 +347,7 @@ type SessionInfo struct {
 	PermissionMode     PermissionMode    `json:"permission_mode,omitempty"`
 	Title              string            `json:"title,omitempty"`
 	Version            string            `json:"version,omitempty"`
-	Tools              []string          `json:"tools,omitempty"`
+	Tools              []string          `json:"tools,omitzero"`
 	Commands           []SlashCommand    `json:"commands,omitempty"`
 	McpServers         []McpServerStatus `json:"mcp_servers,omitempty"`
 	Pid                int64             `json:"pid,omitempty"`
