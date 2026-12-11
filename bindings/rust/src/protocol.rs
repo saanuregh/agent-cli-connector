@@ -683,6 +683,8 @@ pub struct Input {
     #[serde(skip_serializing_if = "is_default")]
     pub delivery: Delivery,
     #[serde(skip_serializing_if = "is_default")]
+    pub continuation: bool,
+    #[serde(skip_serializing_if = "is_default")]
     pub model: String,
     #[serde(skip_serializing_if = "is_default")]
     pub effort: Effort,
@@ -2136,6 +2138,8 @@ pub struct ClaudeSessionOptions {
     #[serde(skip_serializing_if = "is_default")]
     pub track_subagent_effort: bool,
     #[serde(skip_serializing_if = "is_default")]
+    pub hooks: Vec<ClaudeHookMatcher>,
+    #[serde(skip_serializing_if = "is_default")]
     pub verbatim_prompts: bool,
     #[serde(skip_serializing_if = "is_default")]
     pub tail_shell_output: bool,
@@ -2151,6 +2155,8 @@ pub struct ClaudeSessionOptions {
     pub permission_prompt_tool: String,
     #[serde(skip_serializing_if = "is_default")]
     pub no_permission_prompts: bool,
+    #[serde(skip_serializing_if = "is_default")]
+    pub ask_when_auto_mode_cannot_check: bool,
     #[serde(skip_serializing_if = "is_default")]
     pub allow_bypass_permissions: bool,
     #[serde(skip_serializing_if = "is_default")]
@@ -2168,7 +2174,7 @@ pub struct ClaudeSessionOptions {
     #[serde(skip_serializing_if = "is_default")]
     pub extra_args: Vec<String>,
     #[serde(skip_serializing_if = "is_default")]
-    pub initialize_extra: Option<serde_json::Value>,
+    pub extra_initialize: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -2193,6 +2199,18 @@ pub struct ClaudePlugin {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct ClaudeHookMatcher {
+    pub event: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub matcher: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub timeout_ms: i64,
+    #[serde(skip_serializing_if = "is_default")]
+    pub block_on_failure: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ClaudeTurnOptions {
     #[serde(skip_serializing_if = "is_default")]
     pub priority: String,
@@ -2205,7 +2223,7 @@ pub struct ClaudeTurnOptions {
     #[serde(skip_serializing_if = "is_default")]
     pub origin: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "is_default")]
-    pub extra: Option<serde_json::Value>,
+    pub extra_message: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -2261,8 +2279,6 @@ pub struct CodexSessionOptions {
     #[serde(skip_serializing_if = "is_default")]
     pub model_provider: String,
     #[serde(skip_serializing_if = "is_default")]
-    pub service_tier: String,
-    #[serde(skip_serializing_if = "is_default")]
     pub reasoning_summary: String,
     #[serde(skip_serializing_if = "is_default")]
     pub personality: String,
@@ -2291,8 +2307,6 @@ pub struct CodexTurnOptions {
     pub reasoning_summary: String,
     #[serde(skip_serializing_if = "is_default")]
     pub service_tier: String,
-    #[serde(skip_serializing_if = "is_default")]
-    pub sticky_service_tier: String,
     #[serde(skip_serializing_if = "is_default")]
     pub approval_policy: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "is_default")]

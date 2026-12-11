@@ -1265,6 +1265,9 @@
           ],
           "default": "queue"
         },
+        "continuation": {
+          "type": "boolean"
+        },
         "model": {
           "type": "string"
         },
@@ -4238,6 +4241,12 @@
         "track_subagent_effort": {
           "type": "boolean"
         },
+        "hooks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ClaudeHookMatcher"
+          }
+        },
         "verbatim_prompts": {
           "type": "boolean"
         },
@@ -4260,6 +4269,9 @@
           "type": "string"
         },
         "no_permission_prompts": {
+          "type": "boolean"
+        },
+        "ask_when_auto_mode_cannot_check": {
           "type": "boolean"
         },
         "allow_bypass_permissions": {
@@ -4290,7 +4302,7 @@
             "type": "string"
           }
         },
-        "initialize_extra": {}
+        "extra_initialize": {}
       }
     },
     "ClaudeThinking": {
@@ -4318,6 +4330,26 @@
         }
       }
     },
+    "ClaudeHookMatcher": {
+      "type": "object",
+      "properties": {
+        "event": {
+          "type": "string"
+        },
+        "matcher": {
+          "type": "string"
+        },
+        "timeout_ms": {
+          "type": "integer"
+        },
+        "block_on_failure": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "event"
+      ]
+    },
     "ClaudeTurnOptions": {
       "type": "object",
       "properties": {
@@ -4337,7 +4369,7 @@
           }
         },
         "origin": {},
-        "extra": {}
+        "extra_message": {}
       }
     },
     "CodexOptions": {
@@ -4448,9 +4480,6 @@
         "model_provider": {
           "type": "string"
         },
-        "service_tier": {
-          "type": "string"
-        },
         "reasoning_summary": {
           "type": "string"
         },
@@ -4482,9 +4511,6 @@
           "type": "string"
         },
         "service_tier": {
-          "type": "string"
-        },
-        "sticky_service_tier": {
           "type": "string"
         },
         "approval_policy": {},

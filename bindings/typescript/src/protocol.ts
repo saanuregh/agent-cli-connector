@@ -372,6 +372,7 @@ export interface Input {
   turn_id?: string;
   /** Default: "queue". */
   delivery?: Delivery;
+  continuation?: boolean;
   model?: string;
   effort?: Effort;
   service_tier?: string;
@@ -1180,6 +1181,7 @@ export interface ClaudeSessionOptions {
   agent_progress_summaries?: boolean;
   no_per_task_stop_affordance?: boolean;
   track_subagent_effort?: boolean;
+  hooks?: ClaudeHookMatcher[];
   verbatim_prompts?: boolean;
   tail_shell_output?: boolean;
   enable_file_checkpointing?: boolean;
@@ -1188,6 +1190,7 @@ export interface ClaudeSessionOptions {
   resume_drops_turn?: string;
   permission_prompt_tool?: string;
   no_permission_prompts?: boolean;
+  ask_when_auto_mode_cannot_check?: boolean;
   allow_bypass_permissions?: boolean;
   tool_config?: unknown;
   supported_dialog_kinds?: string[];
@@ -1196,7 +1199,7 @@ export interface ClaudeSessionOptions {
   debug?: boolean;
   debug_file?: string;
   extra_args?: string[];
-  initialize_extra?: unknown;
+  extra_initialize?: unknown;
 }
 
 export interface ClaudeThinking {
@@ -1210,13 +1213,20 @@ export interface ClaudePlugin {
   skip_mcp_discovery?: boolean;
 }
 
+export interface ClaudeHookMatcher {
+  event: string;
+  matcher?: string;
+  timeout_ms?: number;
+  block_on_failure?: boolean;
+}
+
 export interface ClaudeTurnOptions {
   priority?: string;
   no_query?: boolean;
   verbatim?: boolean;
   pasted_content?: string[];
   origin?: unknown;
-  extra?: unknown;
+  extra_message?: unknown;
 }
 
 export interface CodexOptions {
@@ -1245,7 +1255,6 @@ export interface CodexSessionOptions {
   approvals_reviewer?: string;
   permissions?: string;
   model_provider?: string;
-  service_tier?: string;
   reasoning_summary?: string;
   personality?: string;
   config?: unknown;
@@ -1261,7 +1270,6 @@ export interface CodexTurnOptions {
   collaboration_mode?: unknown;
   reasoning_summary?: string;
   service_tier?: string;
-  sticky_service_tier?: string;
   approval_policy?: unknown;
   sandbox_policy?: unknown;
   approvals_reviewer?: string;

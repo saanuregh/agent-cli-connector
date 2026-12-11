@@ -416,6 +416,7 @@ type Input struct {
 	Parts           []Part          `json:"parts,omitempty"`
 	TurnID          string          `json:"turn_id,omitempty"`
 	Delivery        Delivery        `json:"delivery,omitempty"`
+	Continuation    bool            `json:"continuation,omitempty"`
 	Model           string          `json:"model,omitempty"`
 	Effort          Effort          `json:"effort,omitempty"`
 	ServiceTier     string          `json:"service_tier,omitempty"`
@@ -1889,54 +1890,56 @@ type ClaudeOptions struct {
 }
 
 type ClaudeSessionOptions struct {
-	Agent                      string          `json:"agent,omitempty"`
-	Agents                     json.RawMessage `json:"agents,omitempty"`
-	BuiltinTools               []string        `json:"builtin_tools,omitzero"`
-	ToolAliases                json.RawMessage `json:"tool_aliases,omitempty"`
-	FallbackModel              string          `json:"fallback_model,omitempty"`
-	Thinking                   *ClaudeThinking `json:"thinking,omitempty"`
-	MaxTurns                   int64           `json:"max_turns,omitempty"`
-	MaxBudgetUSD               float64         `json:"max_budget_usd,omitempty"`
-	TaskBudgetTokens           int64           `json:"task_budget_tokens,omitempty"`
-	Betas                      []string        `json:"betas,omitempty"`
-	SystemPromptBlocks         []string        `json:"system_prompt_blocks,omitempty"`
-	ExcludeDynamicSections     bool            `json:"exclude_dynamic_sections,omitempty"`
-	SystemPromptSnapshot       *bool           `json:"system_prompt_snapshot,omitempty"`
-	AppendSubagentSystemPrompt string          `json:"append_subagent_system_prompt,omitempty"`
-	PlanModeInstructions       string          `json:"plan_mode_instructions,omitempty"`
-	SettingSources             []string        `json:"setting_sources,omitzero"`
-	Settings                   json.RawMessage `json:"settings,omitempty"`
-	ManagedSettings            json.RawMessage `json:"managed_settings,omitempty"`
-	Sandbox                    json.RawMessage `json:"sandbox,omitempty"`
-	Plugins                    []ClaudePlugin  `json:"plugins,omitempty"`
-	Skills                     []string        `json:"skills,omitzero"`
-	StrictMcpConfig            bool            `json:"strict_mcp_config,omitempty"`
-	McpViaControl              bool            `json:"mcp_via_control,omitempty"`
-	ProjectConfigRoot          string          `json:"project_config_root,omitempty"`
-	NoPartialMessages          bool            `json:"no_partial_messages,omitempty"`
-	IncludeHookEvents          bool            `json:"include_hook_events,omitempty"`
-	HideSubagentText           bool            `json:"hide_subagent_text,omitempty"`
-	PromptSuggestions          bool            `json:"prompt_suggestions,omitempty"`
-	AgentProgressSummaries     bool            `json:"agent_progress_summaries,omitempty"`
-	NoPerTaskStopAffordance    bool            `json:"no_per_task_stop_affordance,omitempty"`
-	TrackSubagentEffort        bool            `json:"track_subagent_effort,omitempty"`
-	VerbatimPrompts            bool            `json:"verbatim_prompts,omitempty"`
-	TailShellOutput            bool            `json:"tail_shell_output,omitempty"`
-	EnableFileCheckpointing    bool            `json:"enable_file_checkpointing,omitempty"`
-	Continue                   bool            `json:"continue,omitempty"`
-	ResumeSessionAt            string          `json:"resume_session_at,omitempty"`
-	ResumeDropsTurn            string          `json:"resume_drops_turn,omitempty"`
-	PermissionPromptTool       string          `json:"permission_prompt_tool,omitempty"`
-	NoPermissionPrompts        bool            `json:"no_permission_prompts,omitempty"`
-	AllowBypassPermissions     bool            `json:"allow_bypass_permissions,omitempty"`
-	ToolConfig                 json.RawMessage `json:"tool_config,omitempty"`
-	SupportedDialogKinds       []string        `json:"supported_dialog_kinds,omitempty"`
-	ToolServerName             string          `json:"tool_server_name,omitempty"`
-	ToolTimeoutMs              int64           `json:"tool_timeout_ms,omitempty"`
-	Debug                      bool            `json:"debug,omitempty"`
-	DebugFile                  string          `json:"debug_file,omitempty"`
-	ExtraArgs                  []string        `json:"extra_args,omitempty"`
-	InitializeExtra            json.RawMessage `json:"initialize_extra,omitempty"`
+	Agent                      string              `json:"agent,omitempty"`
+	Agents                     json.RawMessage     `json:"agents,omitempty"`
+	BuiltinTools               []string            `json:"builtin_tools,omitzero"`
+	ToolAliases                json.RawMessage     `json:"tool_aliases,omitempty"`
+	FallbackModel              string              `json:"fallback_model,omitempty"`
+	Thinking                   *ClaudeThinking     `json:"thinking,omitempty"`
+	MaxTurns                   int64               `json:"max_turns,omitempty"`
+	MaxBudgetUSD               float64             `json:"max_budget_usd,omitempty"`
+	TaskBudgetTokens           int64               `json:"task_budget_tokens,omitempty"`
+	Betas                      []string            `json:"betas,omitempty"`
+	SystemPromptBlocks         []string            `json:"system_prompt_blocks,omitempty"`
+	ExcludeDynamicSections     bool                `json:"exclude_dynamic_sections,omitempty"`
+	SystemPromptSnapshot       *bool               `json:"system_prompt_snapshot,omitempty"`
+	AppendSubagentSystemPrompt string              `json:"append_subagent_system_prompt,omitempty"`
+	PlanModeInstructions       string              `json:"plan_mode_instructions,omitempty"`
+	SettingSources             []string            `json:"setting_sources,omitzero"`
+	Settings                   json.RawMessage     `json:"settings,omitempty"`
+	ManagedSettings            json.RawMessage     `json:"managed_settings,omitempty"`
+	Sandbox                    json.RawMessage     `json:"sandbox,omitempty"`
+	Plugins                    []ClaudePlugin      `json:"plugins,omitempty"`
+	Skills                     []string            `json:"skills,omitzero"`
+	StrictMcpConfig            bool                `json:"strict_mcp_config,omitempty"`
+	McpViaControl              bool                `json:"mcp_via_control,omitempty"`
+	ProjectConfigRoot          string              `json:"project_config_root,omitempty"`
+	NoPartialMessages          bool                `json:"no_partial_messages,omitempty"`
+	IncludeHookEvents          bool                `json:"include_hook_events,omitempty"`
+	HideSubagentText           bool                `json:"hide_subagent_text,omitempty"`
+	PromptSuggestions          bool                `json:"prompt_suggestions,omitempty"`
+	AgentProgressSummaries     bool                `json:"agent_progress_summaries,omitempty"`
+	NoPerTaskStopAffordance    bool                `json:"no_per_task_stop_affordance,omitempty"`
+	TrackSubagentEffort        bool                `json:"track_subagent_effort,omitempty"`
+	Hooks                      []ClaudeHookMatcher `json:"hooks,omitempty"`
+	VerbatimPrompts            bool                `json:"verbatim_prompts,omitempty"`
+	TailShellOutput            bool                `json:"tail_shell_output,omitempty"`
+	EnableFileCheckpointing    bool                `json:"enable_file_checkpointing,omitempty"`
+	Continue                   bool                `json:"continue,omitempty"`
+	ResumeSessionAt            string              `json:"resume_session_at,omitempty"`
+	ResumeDropsTurn            string              `json:"resume_drops_turn,omitempty"`
+	PermissionPromptTool       string              `json:"permission_prompt_tool,omitempty"`
+	NoPermissionPrompts        bool                `json:"no_permission_prompts,omitempty"`
+	AskWhenAutoModeCannotCheck bool                `json:"ask_when_auto_mode_cannot_check,omitempty"`
+	AllowBypassPermissions     bool                `json:"allow_bypass_permissions,omitempty"`
+	ToolConfig                 json.RawMessage     `json:"tool_config,omitempty"`
+	SupportedDialogKinds       []string            `json:"supported_dialog_kinds,omitempty"`
+	ToolServerName             string              `json:"tool_server_name,omitempty"`
+	ToolTimeoutMs              int64               `json:"tool_timeout_ms,omitempty"`
+	Debug                      bool                `json:"debug,omitempty"`
+	DebugFile                  string              `json:"debug_file,omitempty"`
+	ExtraArgs                  []string            `json:"extra_args,omitempty"`
+	ExtraInitialize            json.RawMessage     `json:"extra_initialize,omitempty"`
 }
 
 type ClaudeThinking struct {
@@ -1950,13 +1953,20 @@ type ClaudePlugin struct {
 	SkipMcpDiscovery bool   `json:"skip_mcp_discovery,omitempty"`
 }
 
+type ClaudeHookMatcher struct {
+	Event          string `json:"event"`
+	Matcher        string `json:"matcher,omitempty"`
+	TimeoutMs      int64  `json:"timeout_ms,omitempty"`
+	BlockOnFailure bool   `json:"block_on_failure,omitempty"`
+}
+
 type ClaudeTurnOptions struct {
 	Priority      string          `json:"priority,omitempty"`
 	NoQuery       bool            `json:"no_query,omitempty"`
 	Verbatim      bool            `json:"verbatim,omitempty"`
 	PastedContent []string        `json:"pasted_content,omitempty"`
 	Origin        json.RawMessage `json:"origin,omitempty"`
-	Extra         json.RawMessage `json:"extra,omitempty"`
+	ExtraMessage  json.RawMessage `json:"extra_message,omitempty"`
 }
 
 type CodexOptions struct {
@@ -1985,7 +1995,6 @@ type CodexSessionOptions struct {
 	ApprovalsReviewer         string          `json:"approvals_reviewer,omitempty"`
 	Permissions               string          `json:"permissions,omitempty"`
 	ModelProvider             string          `json:"model_provider,omitempty"`
-	ServiceTier               string          `json:"service_tier,omitempty"`
 	ReasoningSummary          string          `json:"reasoning_summary,omitempty"`
 	Personality               string          `json:"personality,omitempty"`
 	Config                    json.RawMessage `json:"config,omitempty"`
@@ -2001,7 +2010,6 @@ type CodexTurnOptions struct {
 	CollaborationMode json.RawMessage `json:"collaboration_mode,omitempty"`
 	ReasoningSummary  string          `json:"reasoning_summary,omitempty"`
 	ServiceTier       string          `json:"service_tier,omitempty"`
-	StickyServiceTier string          `json:"sticky_service_tier,omitempty"`
 	ApprovalPolicy    json.RawMessage `json:"approval_policy,omitempty"`
 	SandboxPolicy     json.RawMessage `json:"sandbox_policy,omitempty"`
 	ApprovalsReviewer string          `json:"approvals_reviewer,omitempty"`
