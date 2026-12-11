@@ -90,8 +90,9 @@ pub const SessionVTable = struct {
     set_goal: ?*const fn (s: *Session, goal: ?types.GoalUpdate, diag: ?*Diagnostics) Error!void = null,
     compact: ?*const fn (s: *Session, instructions: []const u8, diag: ?*Diagnostics) Error!void = null,
     /// Allocates the result from `a`; an empty `session_id` means the
-    /// session ID did not change.
-    rewind: ?*const fn (s: *Session, turn_id: []const u8, a: Allocator, diag: ?*Diagnostics) Error!types.RewindResult = null,
+    /// session ID did not change. `opts.what` asks for files only when the
+    /// session reports `rewind_files`.
+    rewind: ?*const fn (s: *Session, turn_id: []const u8, opts: types.RewindOptions, a: Allocator, diag: ?*Diagnostics) Error!types.RewindResult = null,
     stop_task: ?*const fn (s: *Session, task_id: []const u8, diag: ?*Diagnostics) Error!void = null,
     /// Starts a copy of the session, cut after native turn `at_turn` when
     /// it is not empty. `opts.config.resume_id` and `opts.config.fork` are
@@ -253,16 +254,19 @@ pub const Session = struct {
         return s.optional("compact", s.vtable.compact, .{instructions}, diag);
     }
 
-    /// Drops `turn_id` and every later turn from the conversation. File
-    /// changes are not undone. The result, allocated from `a`, has the
-    /// session ID afterwards, which changes on some harnesses
-    /// (`Capabilities.rewind_changes_session_id`).
-    pub fn rewind(s: *Session, turn_id: []const u8, a: Allocator, diag: ?*Diagnostics) Error!types.RewindResult {
+    /// Drops `turn_id` and every later turn from the conversation, undoes
+    /// the file changes made since it, or both (`opts.what`). Restoring
+    /// files needs `Capabilities.rewind_files`, else it fails with
+    /// `unsupported`. The result, allocated from `a`, has the session ID
+    /// afterwards, which changes on some harnesses
+    /// (`Capabilities.rewind_changes_session_id`), and the restored files.
+    pub fn rewind(s: *Session, turn_id: []const u8, opts: types.RewindOptions, a: Allocator, diag: ?*Diagnostics) Error!types.RewindResult {
         try checkId(turn_id, diag);
         try s.rt.ensureOpen(diag);
         const f = s.vtable.rewind orelse return s.unsupported("rewind", diag);
+        if (opts.what != .conversation and !s.capabilities.rewind_files) return s.unsupported("rewind_files", diag);
         const native = s.rt.nativeTurnId(turn_id);
-        var res = try f(s, native.slice(), a, diag);
+        var res = try f(s, native.slice(), opts, a, diag);
         if (res.session_id.len == 0) res.session_id = try s.rt.sessionId(a);
         return res;
     }

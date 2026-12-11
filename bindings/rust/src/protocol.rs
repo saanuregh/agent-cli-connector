@@ -760,9 +760,20 @@ pub struct InterruptParams {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct TurnParams {
+pub struct RewindParams {
     pub session: String,
     pub turn_id: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub what: RewindScope,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RewindScope {
+    #[default]
+    Conversation,
+    Files,
+    Both,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -2517,6 +2528,8 @@ pub struct RewindResult {
     pub forked: bool,
     #[serde(skip_serializing_if = "is_default")]
     pub removed_item_ids: Vec<String>,
+    #[serde(skip_serializing_if = "is_default")]
+    pub files_changed: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

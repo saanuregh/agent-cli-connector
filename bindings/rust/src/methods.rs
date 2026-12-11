@@ -244,13 +244,15 @@ impl Session {
         self.request(method::SESSION_COMPACT, params).await
     }
 
-    /// Drops a turn and every later turn from the conversation and returns the
-    /// session ID afterwards, which changes on some harnesses. File changes are
-    /// not undone.
-    pub async fn rewind(&self, turn_id: &str) -> Result<RewindResult> {
-        let params = TurnParams {
+    /// Drops a turn and every later turn from the conversation, undoes the file
+    /// changes made since it (what = files, needs the rewind_files capability),
+    /// or both, and returns the session ID afterwards, which changes on some
+    /// harnesses, and the restored files.
+    pub async fn rewind(&self, turn_id: &str, what: RewindScope) -> Result<RewindResult> {
+        let params = RewindParams {
             session: self.session_handle(),
             turn_id: turn_id.into(),
+            what,
         };
         self.request(method::SESSION_REWIND, params).await
     }

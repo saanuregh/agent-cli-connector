@@ -32,7 +32,7 @@ export interface Methods {
   "session/setTitle": { params: SetTitleParams; result: null };
   "session/setGoal": { params: SetGoalParams; result: null };
   "session/compact": { params: CompactParams; result: null };
-  "session/rewind": { params: TurnParams; result: RewindResult };
+  "session/rewind": { params: RewindParams; result: RewindResult };
   "session/stopTask": { params: StopTaskParams; result: null };
   "session/rateLimits": { params: SessionParams; result: RateLimit[] };
   "session/call": { params: CallParams; result: unknown };
@@ -410,10 +410,14 @@ export interface InterruptParams {
   turn_id?: string;
 }
 
-export interface TurnParams {
+export interface RewindParams {
   session: string;
   turn_id: string;
+  /** Default: "conversation". */
+  what?: RewindScope;
 }
+
+export type RewindScope = "conversation" | "files" | "both";
 
 export interface SetModelParams {
   session: string;
@@ -1380,6 +1384,7 @@ export interface RewindResult {
   session_id?: string;
   forked?: boolean;
   removed_item_ids?: string[];
+  files_changed?: string[];
 }
 
 export interface ToolCancelParams {

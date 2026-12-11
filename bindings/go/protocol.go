@@ -489,10 +489,30 @@ type InterruptParams struct {
 	TurnID  string `json:"turn_id,omitempty"`
 }
 
-type TurnParams struct {
-	Session string `json:"session"`
-	TurnID  string `json:"turn_id"`
+type RewindParams struct {
+	Session string      `json:"session"`
+	TurnID  string      `json:"turn_id"`
+	What    RewindScope `json:"what,omitempty"`
 }
+
+// UnmarshalJSON applies the protocol defaults to missing fields.
+func (x *RewindParams) UnmarshalJSON(data []byte) error {
+	type plain RewindParams
+	p := plain{What: RewindScopeConversation}
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	*x = RewindParams(p)
+	return nil
+}
+
+type RewindScope string
+
+const (
+	RewindScopeConversation RewindScope = "conversation"
+	RewindScopeFiles        RewindScope = "files"
+	RewindScopeBoth         RewindScope = "both"
+)
 
 type SetModelParams struct {
 	Session string `json:"session"`
@@ -2130,6 +2150,7 @@ type RewindResult struct {
 	SessionID      string   `json:"session_id,omitempty"`
 	Forked         bool     `json:"forked,omitempty"`
 	RemovedItemIds []string `json:"removed_item_ids,omitempty"`
+	FilesChanged   []string `json:"files_changed,omitempty"`
 }
 
 type ToolCancelParams struct {

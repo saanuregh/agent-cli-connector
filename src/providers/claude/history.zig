@@ -18,6 +18,7 @@ const firstOf = kit.firstOf;
 const parseTimeMs = kit.parseTimeMs;
 
 const decode = @import("decode.zig");
+const archive = @import("archive.zig");
 const Provider = @import("provider.zig").Provider;
 
 /// The longest project directory name before the SDK truncates it and
@@ -214,9 +215,14 @@ pub fn listSessions(ptr: *anyopaque, a: Allocator, opts: types.ListSessionsOptio
     }
     var files: std.ArrayList(kit.SessionFile) = .empty;
     for (dirs.items) |d| try files.appendSlice(a, transcriptFiles(provider, a, d) catch continue);
-    return kit.pageSessionFiles(a, files.items, opts.limit, opts.offset, provider, struct {
-        fn summary(listing_provider: *Provider, summary_arena: Allocator, path: []const u8) ?types.SessionSummary {
-            return summarize(listing_provider.env.io, summary_arena, path);
+    const Listing = struct { provider: *Provider, opts: types.ListSessionsOptions };
+    return kit.pageSessionFiles(a, files.items, opts.limit, opts.offset, Listing{ .provider = provider, .opts = opts }, struct {
+        fn summary(listing: Listing, summary_arena: Allocator, path: []const u8) ?types.SessionSummary {
+            const listing_io = listing.provider.env.io;
+            var sum = summarize(listing_io, summary_arena, path) orelse return null;
+            sum.archived = archive.isArchived(listing_io, summary_arena, path, sum.id);
+            if (sum.archived != listing.opts.archived or !kit.matchesQuery(sum, listing.opts.query)) return null;
+            return sum;
         }
     }.summary);
 }
@@ -333,8 +339,10 @@ pub fn deleteSession(ptr: *anyopaque, session_id: []const u8, opts: types.Stored
     const a = arena.allocator();
     const path = try findTranscript(provider, a, .{}, session_id, cwd, diag);
     const io = provider.env.io;
-    Io.Dir.cwd().deleteFile(io, path) catch |e| return errors.fail(diag, .internal, "claude: delete session: {t}", .{e});
+    // The folder (subagent transcripts, archive mark) goes first, so a
+    // failure leaves the transcript for a repeated call to find.
     Io.Dir.cwd().deleteTree(io, withoutTranscriptSuffix(path)) catch |e| return errors.fail(diag, .internal, "claude: delete session folder: {t}", .{e});
+    Io.Dir.cwd().deleteFile(io, path) catch |e| return errors.fail(diag, .internal, "claude: delete session: {t}", .{e});
 }
 
 // ---------------------------------------------------------------- graph

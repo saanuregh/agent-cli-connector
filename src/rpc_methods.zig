@@ -233,7 +233,10 @@ pub const Job = struct {
                 try sess.compact((try job.param(rpc.CompactParams)).instructions, diag);
                 job.reply(no_result);
             },
-            .@"session/rewind" => job.reply(try sess.rewind((try job.param(rpc.TurnParams)).turn_id, a, diag)),
+            .@"session/rewind" => {
+                const params = try job.param(rpc.RewindParams);
+                job.reply(try sess.rewind(params.turn_id, .{ .what = params.what }, a, diag));
+            },
             .@"session/stopTask" => {
                 try sess.stopTask((try job.param(rpc.StopTaskParams)).task_id, diag);
                 job.reply(no_result);

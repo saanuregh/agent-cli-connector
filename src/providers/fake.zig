@@ -49,6 +49,7 @@ const capabilities: types.Capabilities = .{
     .permission_modes = &.{ types.permission_mode.default, types.permission_mode.bypass },
     .tasks = true,
     .goals = true,
+    .rewind_files = true,
     .rewind_changes_session_id = true,
     .native_requests = true,
 };

@@ -370,6 +370,22 @@ test "rpc: provider/call, session/rewind, and session/state" {
     const after = (try t.reply(8)).get("result");
     try std.testing.expectEqualStrings(changed.str("id"), after.get("info").str("id"));
 
+    // Files alone keep the conversation and the session ID.
+    t.send(
+        \\{{"jsonrpc":"2.0","id":20,"method":"session/send","params":{{"session":"r","turn_id":"t-2","input":{{"text":"again"}}}}}}
+    , .{});
+    t.send(
+        \\{{"jsonrpc":"2.0","id":21,"method":"session/wait","params":{{"session":"r","turn_id":"t-2"}}}}
+    , .{});
+    _ = try t.reply(21);
+    t.send(
+        \\{{"jsonrpc":"2.0","id":22,"method":"session/rewind","params":{{"session":"r","turn_id":"t-2","what":"files"}}}}
+    , .{});
+    const files = (try t.reply(22)).get("result");
+    try std.testing.expectEqualStrings(changed.str("id"), files.str("session_id"));
+    try std.testing.expectEqualStrings("fake.txt", files.get("files_changed").index(0).string());
+    try std.testing.expectEqual(@as(usize, 0), files.get("removed_item_ids").items().len);
+
     // Setters take named params.
     t.send(
         \\{{"jsonrpc":"2.0","id":9,"method":"session/setModel","params":{{"session":"r","model":"echo-2"}}}}

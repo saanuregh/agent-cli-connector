@@ -323,17 +323,20 @@ fn compact(s: *Session, _: []const u8, diag: ?*Diagnostics) errors.Error!void {
 }
 
 /// Drops the turn and every later one, and continues under a new session
-/// ID.
-fn rewind(s: *Session, turn_id: []const u8, a: Allocator, diag: ?*Diagnostics) errors.Error!types.RewindResult {
+/// ID. Restoring files reports "fake.txt" as restored; files alone keep
+/// the conversation and the session ID.
+fn rewind(s: *Session, turn_id: []const u8, opts: types.RewindOptions, a: Allocator, diag: ?*Diagnostics) errors.Error!types.RewindResult {
     const fs = FakeSession.of(s);
     const io = s.rt.env.io;
     if (!s.rt.idle()) return errors.fail(diag, .invalid_params, "fake: cannot rewind while a turn runs", .{});
+    const files: []const []const u8 = if (opts.what == .conversation) &.{} else &.{"fake.txt"};
     var removed: std.ArrayList([]const u8) = .empty;
     {
         fs.mutex.lockUncancelable(io);
         defer fs.mutex.unlock(io);
         const at = kit.indexOfId(fs.turns.items, turn_id) orelse
             return errors.fail(diag, .not_found, "fake: turn {s} not found", .{turn_id});
+        if (opts.what == .files) return .{ .files_changed = files };
         for (fs.turns.items[at..]) |*t| try removed.append(a, try std.fmt.allocPrint(a, "msg-{s}", .{t.slice()}));
         fs.turns.shrinkRetainingCapacity(at);
     }
@@ -343,7 +346,7 @@ fn rewind(s: *Session, turn_id: []const u8, a: Allocator, diag: ?*Diagnostics) e
     var info = try s.rt.sessionInfo(a);
     info.id = new_id;
     s.rt.setInfoFor(info, true, .rewind);
-    return .{ .session_id = new_id, .removed_item_ids = removed.items };
+    return .{ .session_id = new_id, .removed_item_ids = removed.items, .files_changed = files };
 }
 
 fn call(s: *Session, method: []const u8, params: ?agent.json.RawJson, a: Allocator, diag: ?*Diagnostics) errors.Error!?agent.json.RawJson {

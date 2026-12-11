@@ -75,7 +75,7 @@ test "rewinding a legacy thread stops its subagents, then forks before the turn 
     _ = try turn.wait(a, timeout, null);
     try std.testing.expectEqual(@as(usize, 1), (try session.state(a)).tasks.len);
 
-    const result = try session.rewind(turn.id.slice(), a, null);
+    const result = try session.rewind(turn.id.slice(), .{}, a, null);
     try std.testing.expect(result.forked);
     try std.testing.expectEqualStrings("th2", result.session_id);
     // The subagent's interrupted turn ended before the rewind returned.

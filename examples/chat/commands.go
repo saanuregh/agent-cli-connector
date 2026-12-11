@@ -530,7 +530,7 @@ func (a *app) turnChoices(sess *agent.Session) []turnChoice {
 
 func (a *app) rewindCommand(sess *agent.Session, args string) {
 	if turn, ok := a.chooseTurn(sess, args, "/rewind n drops turn n and everything after it"); ok {
-		_, err := sess.Rewind(a.ctx, turn)
+		_, err := sess.Rewind(a.ctx, turn, agent.RewindScopeConversation)
 		a.report(err)
 	}
 }

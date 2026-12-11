@@ -23,7 +23,7 @@ const name = @import("root.zig").name;
 
 /// Mark a process as running inside a Claude Code session; inherited, they
 /// make the CLI behave as a nested session.
-const parent_session_env = [_][]const u8{ "CLAUDECODE", "CLAUDE_CODE_SSE_PORT", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_AGENT_SDK_VERSION" };
+pub const parent_session_env = [_][]const u8{ "CLAUDECODE", "CLAUDE_CODE_SSE_PORT", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_AGENT_SDK_VERSION" };
 /// Inherited variables the TypeScript SDK removes too.
 const sdk_unset_env = [_][]const u8{ "CLAUDE_CODE_AGENT_PROGRESS_SUMMARIES", "NODE_OPTIONS", "DEBUG" };
 

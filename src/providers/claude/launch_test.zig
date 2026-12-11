@@ -4,140 +4,15 @@
 //! to permission prompts and questions.
 const std = @import("std");
 const agent = @import("agent");
-const root = @import("root.zig");
 const types = agent.types;
 const JsonView = agent.json.JsonView;
 
-/// Prints $FAKE_VERSION for --version. Otherwise records its arguments in
-/// argv.txt, the initialize request in init.txt, and the other lines the
-/// host sends in out.txt, and answers every control request: initialize
-/// with $FAKE_INIT (and the response fields $FAKE_INIT_EXTRA beside it),
-/// set_permission_mode with $FAKE_MODE_REPLY, others with {}. A request "trigger<name>" makes it print $FAKE_trigger<name> first,
-/// with @ID@ replaced by the request's ID.
-const script =
-    \\#!/bin/sh
-    \\if [ "$1" = "--version" ]; then printf '%s (Claude Code)\n' "$FAKE_VERSION"; exit 0; fi
-    \\for arg in "$@"; do printf '%s\n' "$arg" >> argv.txt; done
-    \\answer() { printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"'"$1"'","response":'"$2$3"'}}'; }
-    \\while read -r l; do
-    \\  id=$(printf '%s' "$l" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
-    \\  case "$l" in
-    \\    *'"type":"control_response"'*) printf '%s\n' "$l" >> out.txt ;;
-    \\    *'"subtype":"initialize"'*) printf '%s\n' "$l" >> init.txt; answer "$id" "$FAKE_INIT" "$FAKE_INIT_EXTRA" ;;
-    \\    *'"subtype":"set_permission_mode"'*) printf '%s\n' "$l" >> out.txt; answer "$id" "$FAKE_MODE_REPLY" ;;
-    \\    *'"subtype":"trigger'*)
-    \\      name=$(printf '%s' "$l" | sed -n 's/.*"subtype":"\(trigger[a-z0-9_]*\)".*/\1/p')
-    \\      eval "line=\$FAKE_$name"
-    \\      printf '%s\n' "$line" | sed "s/@ID@/$id/g"
-    \\      answer "$id" '{}' ;;
-    \\    *'"type":"control_request"'*) printf '%s\n' "$l" >> out.txt; answer "$id" '{}' ;;
-    \\  esac
-    \\done
-;
-
-const session_id = "0b4c3f0e-1d2a-4b5c-8d9e-0f1a2b3c4d5e";
-const short_wait: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } };
-
-/// A provider whose CLI is `script` in a temporary directory, which is
-/// also the sessions' working directory.
-const Harness = struct {
-    tmp: std.testing.TmpDir,
-    arena: std.heap.ArenaAllocator,
-    provider: agent.Provider,
-    cwd: []const u8,
-
-    /// `vars` are environment variables of the script, over the defaults.
-    fn init(h: *Harness, vars: []const [2][]const u8) !void {
-        const gpa = std.testing.allocator;
-        const io = std.testing.io;
-        h.tmp = std.testing.tmpDir(.{});
-        errdefer h.tmp.cleanup();
-        h.arena = .init(gpa);
-        errdefer h.arena.deinit();
-        const a = h.arena.allocator();
-        try h.tmp.dir.writeFile(io, .{ .sub_path = "claude.sh", .data = script, .flags = .{ .permissions = .executable_file } });
-        const path = try h.tmp.dir.realPathFileAlloc(io, "claude.sh", a);
-        h.cwd = try h.tmp.dir.realPathFileAlloc(io, ".", a);
-        var env: types.StringMap = .{};
-        try env.map.put(a, "FAKE_VERSION", "2.1.341");
-        try env.map.put(a, "FAKE_INIT", "{\"models\":[]}");
-        try env.map.put(a, "FAKE_MODE_REPLY", "{}");
-        try env.map.put(a, "FAKE_INIT_EXTRA", "");
-        for (vars) |v| try env.map.put(a, v[0], v[1]);
-        h.provider = try root.create(.{ .io = io, .gpa = gpa, .environ = std.testing.environ }, .{ .path = path, .env = env });
-    }
-
-    fn deinit(h: *Harness) void {
-        h.provider.deinit();
-        h.arena.deinit();
-        h.tmp.cleanup();
-    }
-
-    fn startWith(h: *Harness, start_options: agent.StartOptions, diag: ?*agent.Diagnostics) !*agent.Session {
-        var opts = start_options;
-        opts.config.cwd = h.cwd;
-        if (opts.config.resume_id.len == 0) opts.config.new_session_id = session_id;
-        return h.provider.start(opts, diag);
-    }
-
-    fn start(h: *Harness, config: types.Config) !*agent.Session {
-        return h.startWith(.{ .config = config }, null);
-    }
-
-    /// A file the script wrote, or "".
-    fn file(h: *Harness, sub_path: []const u8) ![]const u8 {
-        return h.tmp.dir.readFileAlloc(std.testing.io, sub_path, h.arena.allocator(), .limited(1 << 20)) catch |e| switch (e) {
-            error.FileNotFound => "",
-            else => e,
-        };
-    }
-
-    /// Whether argv.txt has `arg` as one argument.
-    fn hasArg(h: *Harness, arg: []const u8) !bool {
-        var lines = std.mem.splitScalar(u8, try h.file("argv.txt"), '\n');
-        while (lines.next()) |line| if (std.mem.eql(u8, line, arg)) return true;
-        return false;
-    }
-
-    /// Whether some argument starts with `prefix`.
-    fn hasArgPrefix(h: *Harness, prefix: []const u8) !bool {
-        var lines = std.mem.splitScalar(u8, try h.file("argv.txt"), '\n');
-        while (lines.next()) |line| if (std.mem.startsWith(u8, line, prefix)) return true;
-        return false;
-    }
-
-    /// The first initialize request the script received.
-    fn initialize(h: *Harness) !JsonView {
-        const text = try h.file("init.txt");
-        const line = text[0 .. std.mem.indexOfScalar(u8, text, '\n') orelse text.len];
-        return JsonView.parseBytes(h.arena.allocator(), line).get("request");
-    }
-};
-
-fn contains(haystack: []const u8, needle: []const u8) bool {
-    return std.mem.indexOf(u8, haystack, needle) != null;
-}
-
-/// The next event with payload `tag` (copied into `a`), waiting up to 10 s.
-fn waitFor(s: *agent.Session, a: std.mem.Allocator, comptime tag: std.meta.Tag(types.Event.Payload)) !@FieldType(types.Event.Payload, @tagName(tag)) {
-    var waits: usize = 0;
-    while (waits < 50) : (waits += 1) {
-        const owned = s.nextEvent(short_wait) catch continue;
-        defer owned.destroy();
-        if (owned.event.payload == tag) return agent.providerkit.clone(@FieldType(types.Event.Payload, @tagName(tag)), a, @field(owned.event.payload, @tagName(tag)));
-    }
-    return error.TestEventMissing;
-}
-
-/// The codes of the notices that arrive within a short wait.
-fn noticeCodes(s: *agent.Session, a: std.mem.Allocator) ![]const []const u8 {
-    var codes: std.ArrayList([]const u8) = .empty;
-    while (s.nextEvent(short_wait)) |owned| {
-        defer owned.destroy();
-        if (owned.event.payload == .notice) try codes.append(a, try a.dupe(u8, owned.event.payload.notice.code));
-    } else |_| {}
-    return codes.items;
-}
+const test_cli = @import("test_cli.zig");
+const Harness = test_cli.Harness;
+const contains = test_cli.contains;
+const waitFor = test_cli.waitFor;
+const noticeCodes = test_cli.noticeCodes;
+const short_wait = test_cli.short_wait;
 
 fn hasCode(codes: []const []const u8, code: []const u8) bool {
     for (codes) |c| if (std.mem.eql(u8, c, code)) return true;

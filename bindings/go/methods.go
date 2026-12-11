@@ -161,12 +161,13 @@ func (s *Session) Compact(ctx context.Context, instructions string) error {
 	return s.client.call(ctx, MethodSessionCompact, CompactParams{Session: s.handle, Instructions: instructions}, nil)
 }
 
-// Rewind drops a turn and every later turn from the conversation and returns
-// the session ID afterwards, which changes on some harnesses. File changes are
-// not undone.
-func (s *Session) Rewind(ctx context.Context, turnID string) (*RewindResult, error) {
+// Rewind drops a turn and every later turn from the conversation, undoes the
+// file changes made since it (what = files, needs the rewind_files capability),
+// or both, and returns the session ID afterwards, which changes on some
+// harnesses, and the restored files.
+func (s *Session) Rewind(ctx context.Context, turnID string, what RewindScope) (*RewindResult, error) {
 	var out RewindResult
-	if err := s.client.call(ctx, MethodSessionRewind, TurnParams{Session: s.handle, TurnID: turnID}, &out); err != nil {
+	if err := s.client.call(ctx, MethodSessionRewind, RewindParams{Session: s.handle, TurnID: turnID, What: what}, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

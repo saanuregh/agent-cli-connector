@@ -234,7 +234,7 @@
     },
     "session/rewind": {
       "params": {
-        "$ref": "#/$defs/TurnParams"
+        "$ref": "#/$defs/RewindParams"
       },
       "result": {
         "$ref": "#/$defs/RewindResult"
@@ -1373,7 +1373,7 @@
         "session"
       ]
     },
-    "TurnParams": {
+    "RewindParams": {
       "type": "object",
       "properties": {
         "session": {
@@ -1381,11 +1381,27 @@
         },
         "turn_id": {
           "type": "string"
+        },
+        "what": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/RewindScope"
+            }
+          ],
+          "default": "conversation"
         }
       },
       "required": [
         "session",
         "turn_id"
+      ]
+    },
+    "RewindScope": {
+      "type": "string",
+      "enum": [
+        "conversation",
+        "files",
+        "both"
       ]
     },
     "SetModelParams": {
@@ -4887,6 +4903,12 @@
           "type": "boolean"
         },
         "removed_item_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "files_changed": {
           "type": "array",
           "items": {
             "type": "string"

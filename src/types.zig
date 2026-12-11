@@ -685,6 +685,23 @@ pub const RewindResult = struct {
     forked: bool = false,
     /// Transcript items the rewind dropped.
     removed_item_ids: []const []const u8 = &.{},
+    /// Files the rewind restored, when `RewindOptions.what` includes files.
+    files_changed: []const []const u8 = &.{},
+};
+
+/// What `Session.rewind` restores.
+pub const RewindScope = enum {
+    /// Drop the turn and every later turn from the conversation.
+    conversation,
+    /// Undo the file changes made since the turn; the conversation stays
+    /// (`Capabilities.rewind_files`).
+    files,
+    /// Both.
+    both,
+};
+
+pub const RewindOptions = struct {
+    what: RewindScope = .conversation,
 };
 
 /// A snapshot of a live session, for a client that (re)connects.

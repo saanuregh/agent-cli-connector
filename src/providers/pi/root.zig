@@ -169,7 +169,7 @@ test "command_prefix launches Pi, and rewind forks with session_id_changed" {
     defer session.deinit();
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    const result = try session.rewind("entry-1", arena.allocator(), &diag);
+    const result = try session.rewind("entry-1", .{}, arena.allocator(), &diag);
     try std.testing.expect(result.forked);
     try std.testing.expectEqualStrings("s2", result.session_id);
     while (true) {

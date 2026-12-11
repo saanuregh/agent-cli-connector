@@ -21,6 +21,7 @@ const permissions = @import("permissions.zig");
 const launch_mod = @import("launch.zig");
 const initialize = @import("initialize.zig");
 const rewind_mod = @import("rewind.zig");
+const crons = @import("crons.zig");
 const ClaudeSession = session_mod.ClaudeSession;
 const Launch = session_mod.Launch;
 const log = std.log.scoped(.agent);
@@ -284,6 +285,10 @@ fn handleControlRequest(claude: *ClaudeSession, launch: *Launch, a: Allocator, i
         .elicitation => try permissions.handleElicitation(claude, a, id, request, line),
         .hook_callback => if (isHostHook(claude, request.str("callback_id"))) {
             try permissions.handleHostHook(claude, a, id, request, request_bytes, line);
+        } else if (crons.isCallback(request.str("callback_id"))) {
+            // Observation only: the CLI need not wait for it.
+            answer(claude, a, id, "{}", null);
+            try crons.observeHook(claude, a, request.get("input"));
         } else if (handleHook(claude, request)) |payload| {
             answer(claude, a, id, payload, null);
         } else |_| answer(claude, a, id, null, try std.fmt.allocPrint(a, "no hook callback \"{s}\"", .{request.str("callback_id")})),

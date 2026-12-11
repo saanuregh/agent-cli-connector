@@ -119,7 +119,7 @@ test "fake provider: capabilities derive from the vtable" {
     const caps = provider.capabilities();
     try std.testing.expect(caps.check and caps.list_models and caps.list_sessions and caps.provider_call);
     try std.testing.expect(caps.archive_session and caps.login and caps.set_goal and caps.rate_limits);
-    try std.testing.expect(caps.set_model and caps.rewind and caps.compact);
+    try std.testing.expect(caps.set_model and caps.rewind and caps.rewind_files and caps.compact);
     try std.testing.expect(!caps.fork and !caps.set_effort and !caps.read_history);
 
     const s = try provider.start(.{}, null);

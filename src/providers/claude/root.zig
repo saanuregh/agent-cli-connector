@@ -65,10 +65,19 @@ test {
     _ = @import("permissions.zig");
     _ = @import("history.zig");
     _ = @import("history_fork.zig");
+    _ = @import("history_fork_chain.zig");
+    _ = @import("history_fork_cut.zig");
+    _ = @import("history_fork_data_flow.zig");
+    _ = @import("history_fork_records.zig");
+    _ = @import("history_fork_title.zig");
+    _ = @import("archive.zig");
+    _ = @import("crons.zig");
+    _ = @import("login.zig");
     _ = @import("subagents.zig");
     _ = @import("translate_test.zig");
     _ = @import("translate_events_test.zig");
     _ = @import("history_test.zig");
     _ = @import("launch_test.zig");
+    _ = @import("features_test.zig");
     _ = @import("live_test.zig");
 }

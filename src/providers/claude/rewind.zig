@@ -12,6 +12,7 @@ const decode = @import("decode.zig");
 const history = @import("history.zig");
 const control = @import("control.zig");
 const launch_mod = @import("launch.zig");
+const crons = @import("crons.zig");
 const session_mod = @import("session.zig");
 const Provider = @import("provider.zig").Provider;
 const ClaudeSession = session_mod.ClaudeSession;
@@ -42,11 +43,66 @@ const Result = struct {
     session_id: []const u8 = "",
 };
 
-/// `agent.providerkit.SessionVTable.rewind`. The session continues under its ID unless a
-/// restart at the first turn started a new one; it never forks.
-pub fn rewind(s: *Session, turn_id: []const u8, a: Allocator, diag: ?*Diagnostics) errors.Error!types.RewindResult {
-    const result = try rewindTurn(ClaudeSession.of(s), a, turn_id, diag);
-    return .{ .session_id = result.session_id, .removed_item_ids = result.removed_item_ids };
+/// `agent.providerkit.SessionVTable.rewind`. Files are restored first, with
+/// rewind_files (the session runs with `enable_file_checkpointing`, or
+/// `Capabilities.rewind_files` is false). The session continues under its
+/// ID unless a restart at the first turn started a new one; it never forks.
+pub fn rewind(s: *Session, turn_id: []const u8, opts: types.RewindOptions, a: Allocator, diag: ?*Diagnostics) errors.Error!types.RewindResult {
+    const claude = ClaudeSession.of(s);
+    var files: []const []const u8 = &.{};
+    if (opts.what != .conversation) files = try rewindFiles(claude, a, turn_id, diag);
+    if (opts.what == .files) return .{ .files_changed = files };
+    const result = try rewindTurn(claude, a, turn_id, diag);
+    return .{ .session_id = result.session_id, .removed_item_ids = result.removed_item_ids, .files_changed = files };
+}
+
+/// Undoes the file changes made since the prompt of `turn_id` and returns
+/// the files the CLI restored. A refusal (`canRewind` false) fails with
+/// `protocol`, code "rewind_files_refused", and the CLI's reason.
+pub fn rewindFiles(claude: *ClaudeSession, a: Allocator, turn_id: []const u8, diag: ?*Diagnostics) errors.Error![]const []const u8 {
+    const io = claude.io();
+    claude.swap_lock.lockSharedUncancelable(io);
+    defer claude.swap_lock.unlockShared(io);
+    try claude.rt().ensureOpen(diag);
+    if (claude.rt().busy()) return errors.fail(diag, .invalid_params, "claude: cannot rewind files while a turn runs", .{});
+    const target = try resolveTarget(claude, a, turn_id, diag);
+    const raw = try control.control(claude, a, "rewind_files", try RawJson.encode(a, .{ .user_message_id = target.uuid }), .{}, diag);
+    const response = JsonView.parseBytes(a, raw);
+    if (!response.flag("canRewind")) return errors.failWith(diag, .{
+        .kind = .protocol,
+        .code = "rewind_files_refused",
+        .message = try std.fmt.allocPrint(a, "claude: rewind files refused: {s}", .{kit.firstOf(&.{ response.str("error"), "no reason given" })}),
+    });
+    return response.get("filesChanged").strings(a);
+}
+
+/// The prompt UUID a rewind starts at, with the transcript it was found in
+/// and the history item IDs it drops from there.
+const Target = struct {
+    uuid: []const u8,
+    graph: ?history.Graph = null,
+    historic: []const []const u8 = &.{},
+};
+
+/// Finds the turn `turn_id` names: a live turn by its ID or one of its
+/// items, else a message of the transcript, read before the CLI changes it.
+fn resolveTarget(claude: *ClaudeSession, a: Allocator, turn_id: []const u8, diag: ?*Diagnostics) errors.Error!Target {
+    const io = claude.io();
+    var target: Target = .{ .uuid = try claude.turn_items.turnOf(io, a, turn_id) };
+    if (target.uuid.len == 0) target.uuid = try claude.turn_items.turnOf(io, a, try claude.translator().messageOf(a, turn_id));
+    if (!claude.cfg.ephemeral) {
+        const session_id = try claude.sessionId(a);
+        if (history.loadTranscript(claude.provider, a, claude.cfg, session_id, diag)) |loaded| {
+            target.graph = loaded;
+        } else |e| if (target.uuid.len == 0) return e;
+        if (target.graph != null and target.uuid.len == 0) {
+            const i = try target.graph.?.promptIndex(a, try claude.translator().messageOf(a, turn_id), diag);
+            target.uuid = target.graph.?.entries[i].uuid;
+            target.historic = try target.graph.?.itemIdsFrom(a, i);
+        }
+    }
+    if (target.uuid.len == 0) target.uuid = turn_id;
+    return target;
 }
 
 /// Drops `turn_id` (a turn ID, an item ID of this session, or a message
@@ -65,24 +121,10 @@ pub fn rewindTurn(claude: *ClaudeSession, a: Allocator, turn_id: []const u8, dia
     try rt.ensureOpen(diag);
     if (rt.busy()) return errors.fail(diag, .invalid_params, "claude: cannot rewind while a turn runs", .{});
 
-    // A live turn is known by its ID or one of its items; anything else is
-    // resolved through the transcript, read before the CLI changes it.
-    var target = try claude.turn_items.turnOf(io, a, turn_id);
-    if (target.len == 0) target = try claude.turn_items.turnOf(io, a, try claude.translator().messageOf(a, turn_id));
-    var graph: ?history.Graph = null;
-    var historic: []const []const u8 = &.{};
-    if (!claude.cfg.ephemeral) {
-        const session_id = try claude.sessionId(a);
-        if (history.loadTranscript(claude.provider, a, claude.cfg, session_id, diag)) |loaded| {
-            graph = loaded;
-        } else |e| if (target.len == 0) return e;
-        if (graph != null and target.len == 0) {
-            const i = try graph.?.promptIndex(a, try claude.translator().messageOf(a, turn_id), diag);
-            target = graph.?.entries[i].uuid;
-            historic = try graph.?.itemIdsFrom(a, i);
-        }
-    }
-    if (target.len == 0) target = turn_id;
+    const resolved = try resolveTarget(claude, a, turn_id, diag);
+    const target = resolved.uuid;
+    const graph = resolved.graph;
+    const historic = resolved.historic;
 
     // The refusal's reason decides whether a restart can still rewind.
     var native_diag: Diagnostics = .{};
@@ -199,8 +241,14 @@ fn restartRewind(claude: *ClaudeSession, a: Allocator, graph: history.Graph, tar
         break :blk launch_mod.launch(claude, a, cfg, session_options, session_id, true, &launch_diag) catch |retry_error|
             return restartFailed(claude, a, retry_error, &launch_diag, diag);
     };
-    adopt(claude, claude.current().?);
+    try adoptRestart(claude, a, init, session_id);
+    return result;
+}
 
+/// Keeps the restarted process and records what its initialize response
+/// says in the session info.
+fn adoptRestart(claude: *ClaudeSession, a: Allocator, init: launch_mod.Init, session_id: []const u8) Allocator.Error!void {
+    adopt(claude, claude.current().?);
     var info = try claude.rt().sessionInfo(a);
     const init_response = JsonView.parseBytes(a, init.raw);
     info.version = kit.firstOf(&.{ init_response.str("claude_code_version"), info.version });
@@ -208,7 +256,123 @@ fn restartRewind(claude: *ClaudeSession, a: Allocator, graph: history.Graph, tar
     info.raw = .of(init.raw);
     info.id = session_id;
     claude.rt().setInfoFor(info, true, .rewind);
-    return result;
+}
+
+/// The message Claude Code itself sends to continue a cut-off turn. An
+/// empty one would leave the request ending on the cut reply, which models
+/// without prefill reject.
+pub const continuation_prompt = "Continue from where you left off.";
+
+/// Where a continuation resumes: after the entry `resume_at` ("" for the
+/// end of the conversation).
+pub const ResumePoint = struct {
+    resume_at: []const u8 = "",
+    /// The conversation ends on the placeholder reply of a failed request,
+    /// which the CLI would retry by itself when told to resume the turn.
+    ends_on_failed_request: bool = false,
+};
+
+const interrupted_texts = [_][]const u8{ "[Request interrupted by user]", "[Request interrupted by user for tool use]" };
+const refused_tool_prefix = "The user doesn't want to proceed with this tool use.";
+
+/// The resume point of a continuation, by t3code's rules: the interrupt
+/// rows at the end of the conversation (and, after a tool use was
+/// interrupted, the refused tool results) are dropped, then the queued
+/// command rows before them, which the CLI cannot resume at.
+pub fn resumePoint(a: Allocator, graph: history.Graph) Allocator.Error!ResumePoint {
+    const leaf = graph.leaf() orelse return .{};
+    var messages: std.ArrayList(history.Entry) = .empty;
+    for (try graph.chain(a, leaf)) |i| {
+        const entry = graph.entries[i];
+        if (entry.is_sidechain) continue;
+        const queued = eql(entry.type, "attachment") and eql(entry.record.get("attachment").str("type"), "queued_command");
+        if (queued or ((eql(entry.type, "user") or eql(entry.type, "assistant")) and !entry.is_meta)) try messages.append(a, entry);
+    }
+    if (messages.items.len == 0) return .{};
+    const last = messages.items[messages.items.len - 1];
+    var point: ResumePoint = .{ .ends_on_failed_request = eql(last.type, "assistant") and eql(last.message.str("model"), "<synthetic>") };
+    var end = messages.items.len;
+    var tool_interrupted = false;
+    while (end > 0) {
+        const entry = messages.items[end - 1];
+        if (!eql(entry.type, "user")) break;
+        const content = entry.message.get("content");
+        const blocks: []const std.json.Value = if (content.v) |v| switch (v) {
+            .string => &.{v},
+            .array => |list| list.items,
+            else => &.{},
+        } else &.{};
+        if (blocks.len == 0) break;
+        const all_interrupts = for (blocks) |b| {
+            const text = if (b == .string) b.string else if (eql(JsonView.of(b).str("type"), "text")) JsonView.of(b).str("text") else break false;
+            if (!kit.contains(&interrupted_texts, text)) break false;
+        } else true;
+        if (all_interrupts) {
+            for (blocks) |b| {
+                const text = if (b == .string) b.string else JsonView.of(b).str("text");
+                if (eql(text, interrupted_texts[1])) tool_interrupted = true;
+            }
+            end -= 1;
+            continue;
+        }
+        const all_refused = tool_interrupted and for (blocks) |b| {
+            const block = JsonView.of(b);
+            const output = block.get("content");
+            if (!eql(block.str("type"), "tool_result") or !block.flag("is_error") or output.v == null or output.v.? != .string or
+                !std.mem.startsWith(u8, output.v.?.string, refused_tool_prefix)) break false;
+        } else true;
+        if (!all_refused) break;
+        end -= 1;
+    }
+    if (end == messages.items.len) return point;
+    while (end > 0 and isQueuedRow(messages.items[end - 1])) end -= 1;
+    if (end > 0) point.resume_at = messages.items[end - 1].uuid;
+    return point;
+}
+
+fn isQueuedRow(entry: history.Entry) bool {
+    return eql(entry.type, "attachment") or entry.record.flag("isQueuedCommand");
+}
+
+/// Restarts the CLI so the next message continues the conversation where
+/// it stopped (`Input.continuation`): resumed at `resumePoint`, with the
+/// CLI told to resume an interrupted turn unless the conversation ends on
+/// a failed request. The session ID stays.
+pub fn restartForContinuation(claude: *ClaudeSession, diag: ?*Diagnostics) errors.Error!void {
+    const io = claude.io();
+    claude.swap_lock.lockUncancelable(io);
+    defer claude.swap_lock.unlock(io);
+    const rt = claude.rt();
+    try rt.ensureOpen(diag);
+    if (rt.busy()) return errors.fail(diag, .invalid_params, "claude: cannot continue while a turn runs", .{});
+    if (claude.cfg.ephemeral) return errors.unsupported(diag, name, "continuing an ephemeral session");
+    var arena: std.heap.ArenaAllocator = .init(claude.gpa());
+    defer arena.deinit();
+    const a = arena.allocator();
+    const session_id = try claude.sessionId(a);
+    const graph = history.loadTranscript(claude.provider, a, claude.cfg, session_id, null) catch
+        return errors.fail(diag, .invalid_params, "claude: session {s} has no conversation to continue", .{session_id});
+    const point = try resumePoint(a, graph);
+
+    retireProcess(claude);
+    var cfg = claude.cfg;
+    var session_options = claude.opts;
+    cfg.fork = null;
+    cfg.resume_id = session_id;
+    session_options.@"continue" = false;
+    session_options.resume_session_at = point.resume_at;
+    session_options.resume_drops_turn = "";
+    if (!point.ends_on_failed_request) {
+        var env: types.StringMap = .{};
+        if (cfg.env) |existing| for (existing.map.keys(), existing.map.values()) |k, v| try env.map.put(a, k, v);
+        try env.map.put(a, "CLAUDE_CODE_RESUME_INTERRUPTED_TURN", "1");
+        try env.map.put(a, "CLAUDE_CODE_RESUME_REASON", "user_resume");
+        cfg.env = env;
+    }
+    var launch_diag: Diagnostics = .{};
+    const init = launch_mod.launch(claude, a, cfg, session_options, session_id, true, &launch_diag) catch |e|
+        return restartFailed(claude, a, e, &launch_diag, diag);
+    try adoptRestart(claude, a, init, session_id);
 }
 
 /// Ends the session after a failed restart and returns the failure, whose
@@ -253,6 +417,7 @@ fn retireProcess(claude: *ClaudeSession) void {
     // The old process's background work dies with it; nothing else would
     // end its tasks and open calls.
     previous.endRunningTasks(.stopped, "the claude process restarted");
+    crons.endAll(claude);
     var arena: std.heap.ArenaAllocator = .init(claude.gpa());
     defer arena.deinit();
     previous.endOpenItems(arena.allocator(), .cancelled, false, "") catch

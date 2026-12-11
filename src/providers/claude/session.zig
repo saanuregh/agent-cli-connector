@@ -23,6 +23,7 @@ const permissions = @import("permissions.zig");
 const rewind_mod = @import("rewind.zig");
 const history = @import("history.zig");
 const history_fork = @import("history_fork.zig");
+const crons = @import("crons.zig");
 const Translator = @import("translate.zig").Translator;
 const Provider = @import("provider.zig").Provider;
 
@@ -87,7 +88,6 @@ pub const provider_capabilities: types.Capabilities = .{
     .read_history = true,
     .delete_session = true,
     .list_subagents = true,
-    .provider_call = false,
 };
 
 /// One run of the CLI and the state that lives as long as it. A restarting
@@ -315,6 +315,7 @@ pub const ClaudeSession = struct {
     /// IDs of tasks reported in task_updated, for stop_task.
     known_tasks: kit.StringSet = .{},
     turn_items: TurnLog = .{},
+    crons: crons.Tracker = .{},
 
     pub const vtable: agent.providerkit.SessionVTable = .{
         .send = send,
@@ -412,7 +413,10 @@ pub const ClaudeSession = struct {
             },
             else => {},
         }
-        if (item) |recorded| claude.turn_items.add(claude.io(), claude.gpa(), event.turn_id, recorded.id);
+        if (item) |recorded| {
+            claude.turn_items.add(claude.io(), claude.gpa(), event.turn_id, recorded.id);
+            if (event.payload != .item_updated) crons.observeItem(claude, recorded.*);
+        }
     }
 
     /// The turn the runtime stamps on an event without one: the running
@@ -494,6 +498,9 @@ pub fn start(provider: *Provider, start_options: agent.StartOptions, skip_applie
     }
     if (claude.opts.no_permission_prompts or claude.opts.permission_prompt_tool.len > 0) caps.permission_prompt = false;
     caps.tool_output_stream = claude.opts.tail_shell_output;
+    caps.rewind_files = claude.opts.enable_file_checkpointing;
+    // A continuation resumes the stored transcript.
+    caps.continue_turn = !claude.cfg.ephemeral;
     var session_start_options = start_options;
     session_start_options.config = claude.cfg;
     claude.session = agent.providerkit.initSession(provider.env, name, &ClaudeSession.vtable, caps, session_start_options);
@@ -589,8 +596,15 @@ fn startSession(claude: *ClaudeSession, diag: ?*Diagnostics) errors.Error!void {
 /// The image types the Claude API accepts.
 const image_media_types = [_][]const u8{ "image/jpeg", "image/png", "image/gif", "image/webp" };
 
-fn send(s: *Session, in: types.Input, turn_id: []const u8, diag: ?*Diagnostics) errors.Error!void {
+fn send(s: *Session, input: types.Input, turn_id: []const u8, diag: ?*Diagnostics) errors.Error!void {
     const claude = ClaudeSession.of(s);
+    var in = input;
+    if (in.continuation) {
+        // The CLI resumes where the conversation stopped, and the turn's
+        // message is the one Claude Code itself sends to continue.
+        try rewind_mod.restartForContinuation(claude, diag);
+        in.text = rewind_mod.continuation_prompt;
+    }
     claude.swap_lock.lockSharedUncancelable(claude.io());
     defer claude.swap_lock.unlockShared(claude.io());
     try s.rt.ensureOpen(diag);
@@ -648,6 +662,7 @@ fn send(s: *Session, in: types.Input, turn_id: []const u8, diag: ?*Diagnostics) 
         .status = .completed,
         .text = try in.plainText(a),
         .input_turn_id = in.turn_id,
+        .synthetic = in.continuation,
     } } } });
     // The turn's waiters see the failure too, so it keeps its details.
     var write_diag: Diagnostics = .{};
@@ -862,6 +877,7 @@ fn compact(s: *Session, instructions: []const u8, diag: ?*Diagnostics) errors.Er
 
 fn stopTask(s: *Session, task_id: []const u8, diag: ?*Diagnostics) errors.Error!void {
     const claude = ClaudeSession.of(s);
+    if (claude.crons.isCron(claude.io(), task_id)) return errors.unsupported(diag, name, "stopping a cron or wakeup (they end when the session closes)");
     // The CLI accepts any ID, so an unknown one is refused here.
     const known = blk: {
         claude.tasks_mutex.lockUncancelable(claude.io());
@@ -956,6 +972,7 @@ fn destroy(s: *Session) void {
     claude.waiters.deinit(gpa);
     claude.known_tasks.deinit(gpa);
     claude.turn_items.deinit(gpa);
+    claude.crons.deinit(gpa);
     gpa.free(claude.init_raw);
     claude.arena.deinit();
     gpa.destroy(claude);

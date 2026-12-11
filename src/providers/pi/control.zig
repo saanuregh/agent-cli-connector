@@ -327,7 +327,7 @@ fn userEntry(pi: *PiSession, a: Allocator, id: []const u8, diag: ?*Diagnostics) 
 /// new session file in the same process, as t3code does; the old file
 /// keeps the dropped turns. The session ID changes (`session_id_changed`
 /// with reason `rewind`).
-pub fn rewind(session: *Session, turn_id: []const u8, result_allocator: Allocator, diag: ?*Diagnostics) Error!types.RewindResult {
+pub fn rewind(session: *Session, turn_id: []const u8, _: types.RewindOptions, result_allocator: Allocator, diag: ?*Diagnostics) Error!types.RewindResult {
     const pi = PiSession.of(session);
     if (!session.rt.idle()) return errors.fail(diag, .invalid_params, "pi: cannot rewind while a turn runs or input is queued", .{});
     var arena: std.heap.ArenaAllocator = .init(pi.gpa);

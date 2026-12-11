@@ -15,6 +15,7 @@ const kit = agent.providerkit;
 
 const options = @import("options.zig");
 const launch_mod = @import("launch.zig");
+const crons = @import("crons.zig");
 const ClaudeSession = @import("session.zig").ClaudeSession;
 const Provider = @import("provider.zig").Provider;
 
@@ -172,6 +173,13 @@ pub fn request(claude: *ClaudeSession, a: Allocator, cfg: types.Config, session_
         if (hook.timeout_ms > 0) try entry.put("timeout", .{ .integer = @divFloor(hook.timeout_ms + 999, 1000) });
         if (hook.block_on_failure) try entry.str("onFailure", "block");
         try addHook(a, &hooks, hook.event, entry.value());
+    }
+    // Observation-only hooks that list the session's crons and wakeups
+    // (crons.zig), which the CLI reports only to these hooks.
+    for (crons.hook_events, 0..) |event, n| {
+        var entry: ObjectBuilder = .init(a);
+        try entry.put("hookCallbackIds", try agent.json.stringArray(a, &.{try std.fmt.allocPrint(a, crons.callback_prefix ++ "{d}", .{n})}));
+        try addHook(a, &hooks, event, entry.value());
     }
     if (hooks.map.count() > 0) try out.put("hooks", hooks.value());
     if (claude.tools) |tools| {

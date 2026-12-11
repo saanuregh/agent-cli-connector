@@ -109,7 +109,12 @@ pub const InterruptParams = struct {
     /// Empty stops the running turn.
     turn_id: []const u8 = "",
 };
-pub const TurnParams = struct { session: []const u8, turn_id: []const u8 };
+pub const RewindParams = struct {
+    session: []const u8,
+    turn_id: []const u8,
+    /// What to restore: the conversation (default), files, or both.
+    what: types.RewindScope = .conversation,
+};
 pub const SetModelParams = struct { session: []const u8, model: []const u8 };
 pub const SetEffortParams = struct { session: []const u8, effort: types.Effort };
 pub const SetPermissionModeParams = struct { session: []const u8, mode: types.PermissionMode };

@@ -187,7 +187,7 @@ pub fn stopTask(session: *Session, task_id: []const u8, diag: ?*Diagnostics) Err
 /// with paginated history is reverted in place with thread/revert; a
 /// legacy thread cannot be, so it is forked before `turn_id` and the
 /// session continues on the fork under its new ID.
-pub fn rewind(session: *Session, turn_id: []const u8, out: Allocator, diag: ?*Diagnostics) Error!types.RewindResult {
+pub fn rewind(session: *Session, turn_id: []const u8, _: types.RewindOptions, out: Allocator, diag: ?*Diagnostics) Error!types.RewindResult {
     const codex = CodexSession.of(session);
     var arena: std.heap.ArenaAllocator = .init(codex.env.gpa);
     defer arena.deinit();
