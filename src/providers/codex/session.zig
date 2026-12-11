@@ -6,7 +6,10 @@ const decode = @import("decode.zig");
 const output_schema = @import("output_schema.zig");
 const control = @import("control.zig");
 const translate = @import("translate.zig");
+const requests = @import("requests.zig");
+const interrupt_module = @import("interrupt.zig");
 const options = @import("options.zig");
+const wire = @import("wire.zig");
 const Client = @import("client.zig").Client;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -67,7 +70,7 @@ pub const CodexSession = struct {
     pub const vtable: agent.providerkit.SessionVTable = .{
         .send = send,
         .interrupt = interrupt,
-        .respond = translate.respond,
+        .respond = requests.respond,
         .close = close,
         .destroy = destroy,
         .set_model = control.setModel,
@@ -141,9 +144,17 @@ pub const CodexSession = struct {
         defer arena.deinit();
         const a = arena.allocator();
         const cfg = codex.cfg;
-        if (try checkConfig(a, cfg, codex.owned, codex.experimental, diag)) |notice| codex.rt().emitPayload(notice, null);
+        if (try wire.checkConfig(a, cfg, codex.owned, codex.experimental, diag)) |notice| codex.rt().emitPayload(notice, null);
         codex.output_schema = try codex.strictSchema(codex.cfg_arena.allocator(), cfg.output_schema, diag);
         codex.rt().setStarter(.{ .context = codex, .start = startQueued });
+        if (codex.effort.isEmpty()) {
+            // A resumed or forked thread keeps the model it ran with, which
+            // only `cfg.model` names before the thread opens.
+            const effort = control.defaultEffort(codex, a, cfg.model, providerkit.storedSessionId(cfg).len == 0);
+            codex.mutex.lockUncancelable(codex.env.io);
+            codex.effort = .of(effort);
+            codex.mutex.unlock(codex.env.io);
+        }
 
         var params = try codex.threadParams(a, cfg, codex.opts);
         var method: []const u8 = "thread/start";
@@ -186,7 +197,7 @@ pub const CodexSession = struct {
             .cwd = cwd,
             .model = response.str("model"),
             .effort = effort.slice(),
-            .permission_mode = providerkit.firstOf(&.{ cfg.permission_mode, modeOf(response.get("approvalPolicy"), response.get("sandbox")) }),
+            .permission_mode = providerkit.firstOf(&.{ cfg.permission_mode, wire.modeOf(response.get("approvalPolicy"), response.get("sandbox")) }),
             .title = providerkit.firstOf(&.{ cfg.title, thread.str("name") }),
             .version = providerkit.firstOf(&.{ thread.str("cliVersion"), client.version() }),
             .tools = tools.items,
@@ -209,6 +220,7 @@ pub const CodexSession = struct {
 
     fn openFailed(a: Allocator, method: []const u8, resume_id: []const u8, info: types.ErrorInfo, diag: ?*Diagnostics) Error {
         var wrapped = info;
+        if (std.mem.eql(u8, method, "thread/resume") and isThreadInUse(info)) wrapped.code = types.error_code.thread_in_use;
         if (!std.mem.eql(u8, method, "thread/start") and isNoRollout(info)) {
             wrapped.kind = .session_not_found;
             wrapped.message = std.fmt.allocPrint(a, "codex: {s} {s}: session not found: {s}", .{ method, resume_id, info.message }) catch info.message;
@@ -265,7 +277,7 @@ pub const CodexSession = struct {
         if (change.permission_mode) |mode| info.permission_mode = try a.dupe(u8, mode);
         if (change.title) |title| info.title = try a.dupe(u8, title);
         if (change.commands) |commands| info.commands = try agent.providerkit.clone([]const types.SlashCommand, a, commands);
-        if (change.mcp_server) |status| info.mcp_servers = try withServerStatus(a, info.mcp_servers, try agent.providerkit.clone(types.McpServerStatus, a, status));
+        if (change.mcp_server) |status| info.mcp_servers = try wire.withServerStatus(a, info.mcp_servers, try agent.providerkit.clone(types.McpServerStatus, a, status));
     }
 
     /// Whether `turn` is a turn of this thread.
@@ -289,7 +301,7 @@ pub const CodexSession = struct {
         var params: ObjectBuilder = .init(a);
         try params.strIf("model", cfg.model);
         if (cfg.cwd.len > 0) try params.str("cwd", providerkit.absDir(env, a, cfg.cwd));
-        var permission = permissionSettings(cfg.permission_mode);
+        var permission = wire.permissionSettings(cfg.permission_mode);
         var approval: ?Value = if (permission.approval.len > 0) .{ .string = permission.approval } else null;
         if (agent.json.valueOf(a, session_options.approval_policy)) |policy| approval = policy;
         if (session_options.sandbox.len > 0) permission.sandbox = session_options.sandbox;
@@ -305,7 +317,7 @@ pub const CodexSession = struct {
         try params.strIf("baseInstructions", cfg.system_prompt);
         try params.strIf("developerInstructions", cfg.append_system_prompt);
         try params.strIf("modelProvider", session_options.model_provider);
-        try params.strIf("serviceTier", session_options.service_tier);
+        try params.strIf("serviceTier", cfg.service_tier);
         // thread/fork takes no personality.
         if (cfg.fork == null) try params.strIf("personality", session_options.personality);
         if (cfg.additional_directories.len > 0 and cfg.cwd.len > 0) {
@@ -317,7 +329,7 @@ pub const CodexSession = struct {
         var config: ObjectBuilder = .init(a);
         try config.merge(session_options.config);
         if (cfg.mcp_servers) |servers| for (servers.map.keys(), servers.map.values()) |server_name, server| {
-            try config.put(try std.fmt.allocPrint(a, "mcp_servers.{s}", .{server_name}), try mcpServerConfig(a, server));
+            try config.put(try std.fmt.allocPrint(a, "mcp_servers.{s}", .{server_name}), try wire.mcpServerConfig(a, server));
         };
         codex.mutex.lockUncancelable(env.io);
         const effort = try a.dupe(u8, codex.effort.slice());
@@ -335,12 +347,17 @@ pub const CodexSession = struct {
             try params.strIf("serviceName", session_options.service_name);
             if (cfg.tools.len > 0 and codex.experimental) {
                 var specs: std.json.Array = .init(a);
-                for (cfg.tools) |tool| try specs.append(try agent.json.toValue(a, .{
-                    .type = "function",
-                    .name = tool.name,
-                    .description = tool.description,
-                    .inputSchema = agent.json.valueOf(a, tool.input_schema) orelse (agent.json.parseValue(a, "{\"type\":\"object\"}").?),
-                }));
+                // Codex takes output schemas from 0.177.
+                const output_schemas = codex.client.atLeast("0.177.0");
+                for (cfg.tools) |tool| {
+                    var spec: ObjectBuilder = .init(a);
+                    try spec.str("type", "function");
+                    try spec.str("name", tool.name);
+                    try spec.str("description", tool.description);
+                    try spec.put("inputSchema", agent.json.valueOf(a, tool.input_schema) orelse (agent.json.parseValue(a, "{\"type\":\"object\"}").?));
+                    if (output_schemas) if (agent.json.valueOf(a, tool.output_schema)) |schema| try spec.put("outputSchema", schema);
+                    try specs.append(spec.value());
+                }
                 try params.put("dynamicTools", .{ .array = specs });
             }
         }
@@ -376,7 +393,7 @@ pub const CodexSession = struct {
     /// writable roots, network access, and tmp exclusions last seen on the
     /// thread or configured as sandbox_workspace_write.
     pub fn resolveSandbox(codex: *CodexSession, a: Allocator, mode: []const u8) ?Value {
-        const default_policy = sandboxPolicy(a, mode) orelse return null;
+        const default_policy = wire.sandboxPolicy(a, mode) orelse return null;
         const want = JsonView.of(default_policy).str("type");
         codex.mutex.lockUncancelable(codex.env.io);
         const current = if (codex.sandbox) |bytes| a.dupe(u8, bytes) catch null else null;
@@ -419,23 +436,30 @@ pub const CodexSession = struct {
         }
 
         pub fn interrupt(delivery: Delivery, running: []const u8, diag: ?*Diagnostics) Error!void {
-            return delivery.codex.interruptTurn(running, diag);
+            return interrupt_module.interruptTurn(delivery.codex, running, diag);
         }
     };
 
     /// Injects input into the running turn `active` with turn/steer. When
     /// the turn ended before the steer arrived, the input runs as the next
     /// turn instead. The steered input's turn ends with the turn it joined.
+    /// Input with a host-chosen turn ID, which Codex echoes on the user
+    /// message it records, gets its own `turn_started` once recorded, and
+    /// ends cancelled with "prompt_dropped" when the turn ends without it.
     fn steer(codex: *CodexSession, in: types.Input, turn_id: []const u8, active: []const u8, diag: ?*Diagnostics) Error!void {
         var arena: std.heap.ArenaAllocator = .init(codex.env.gpa);
         defer arena.deinit();
         const a = arena.allocator();
         var params = try codex.threadIdParams(a);
-        try params.put("input", try userInput(codex.env, a, try in.allParts(a), diag));
+        try params.put("input", try wire.userInput(codex.env, a, try in.allParts(a), diag));
         try params.str("expectedTurnId", active);
         try params.strIf("clientUserMessageId", in.turn_id);
+        // Recorded before the steer is sent: Codex may record the message
+        // before its reply arrives.
+        const tracked = in.turn_id.len > 0 and translate.steerSent(codex, turn_id, active);
         var call_diag: Diagnostics = .{};
         const response = codex.client.callJson(a, "turn/steer", params.value(), .{ .owner = codex }, &call_diag) catch |e| {
+            if (tracked) translate.steerEnded(codex, turn_id);
             const info = Diagnostics.of(&call_diag, e);
             if (isInvalidRequest(info, "no active turn to steer")) return codex.rt().enqueue(turn_id, in, .{}, diag);
             if (!isSteerRejected(info)) return forward(diag, info, e);
@@ -443,7 +467,12 @@ pub const CodexSession = struct {
             refused.kind = .steer_rejected;
             return errors.failWith(diag, refused);
         };
-        try codex.rt().joinTurn(turn_id, providerkit.firstOf(&.{ response.str("turnId"), active }), diag);
+        const joined = providerkit.firstOf(&.{ response.str("turnId"), active });
+        codex.rt().joinTurn(turn_id, joined, diag) catch |e| {
+            if (tracked) translate.steerEnded(codex, turn_id);
+            return e;
+        };
+        if (tracked) translate.steerJoined(codex, turn_id, joined);
     }
 
     /// Calls turn/start for turn `id`, which holds the running slot.
@@ -482,34 +511,14 @@ pub const CodexSession = struct {
         if (stop) {
             // This is not the reader task, so the interrupt can run here
             // when no task can start.
-            codex.rt().spawn(interruptStarted, .{ codex, Id.of(native) }) catch interruptStarted(codex, .of(native));
+            codex.rt().spawn(interrupt_module.interruptStarted, .{ codex, Id.of(native) }) catch interrupt_module.interruptStarted(codex, .of(native));
         }
-    }
-
-    /// Interrupts a turn that an interrupt was asked for while its
-    /// turn/start was in flight.
-    fn interruptStarted(codex: *CodexSession, id: Id) void {
-        var arena: std.heap.ArenaAllocator = .init(codex.env.gpa);
-        defer arena.deinit();
-        var diag: Diagnostics = .{};
-        sendInterrupt(codex, arena.allocator(), id.slice(), &diag) catch |e| {
-            const info = Diagnostics.of(&diag, e);
-            if (isInvalidRequest(info, "no active turn to interrupt")) return;
-            codex.rt().clearInterrupt(id.slice());
-            codex.rt().emitPayload(.{ .notice = .{ .level = .@"error", .code = "interrupt_failed", .message = info.message } }, null);
-        };
-    }
-
-    fn sendInterrupt(codex: *CodexSession, a: Allocator, turn: []const u8, diag: ?*Diagnostics) Error!void {
-        var params = try codex.threadIdParams(a);
-        try params.str("turnId", turn);
-        _ = try codex.client.call(a, "turn/interrupt", params.value(), .{ .owner = codex, .timeout_ms = 10_000 }, diag);
     }
 
     fn turnParams(codex: *CodexSession, a: Allocator, in: types.Input, diag: ?*Diagnostics) Error!ObjectBuilder {
         const io = codex.env.io;
         var params = try codex.threadIdParams(a);
-        try params.put("input", try userInput(codex.env, a, try in.allParts(a), diag));
+        try params.put("input", try wire.userInput(codex.env, a, try in.allParts(a), diag));
         const turn_schema = if (in.output_schema != null) try codex.strictSchema(a, in.output_schema, diag) else codex.output_schema;
         if (turn_schema) |schema| try params.put("outputSchema", agent.json.parseValue(a, schema.bytes) orelse return errors.fail(diag, .invalid_params, "codex: invalid output schema", .{}));
         try params.strIf("clientUserMessageId", in.turn_id);
@@ -528,13 +537,15 @@ pub const CodexSession = struct {
         if (in.model.len > 0) try params.str("model", in.model);
         try params.strIf("effort", effort);
         try params.str("summary", providerkit.firstOf(&.{ codex.opts.reasoning_summary, "detailed" }));
-        if (plan) try params.put("collaborationMode", try collaborationMode(a, "plan", model, effort));
+        if (plan) try params.put("collaborationMode", try wire.collaborationMode(a, "plan", model, effort));
         try params.merge(codex.opts.extra_turn_params);
         const turn_options = try providerkit.options(options.TurnOptions, a, name, in.provider_options, diag);
         if (agent.json.valueOf(a, turn_options.collaboration_mode)) |mode| try params.put("collaborationMode", mode);
         try params.strIf("summary", turn_options.reasoning_summary);
+        // Codex keeps a turn's serviceTier for later turns, as `Input`
+        // promises; serviceTierForTurn applies to this turn only.
+        try params.strIf("serviceTier", in.service_tier);
         try params.strIf("serviceTierForTurn", turn_options.service_tier);
-        try params.strIf("serviceTier", turn_options.sticky_service_tier);
         if (agent.json.valueOf(a, turn_options.approval_policy)) |policy| try params.put("approvalPolicy", policy);
         if (agent.json.valueOf(a, turn_options.sandbox_policy)) |policy| {
             if (policy == .string) {
@@ -555,56 +566,12 @@ pub const CodexSession = struct {
         return params;
     }
 
-    // ------------------------------------------------------------ interrupt
-
-    /// Interrupts the running turn when it is `want` (any when empty) and
-    /// the running turns of its subagents. A turn whose turn/start is in
-    /// flight is interrupted once Codex reports its ID; a turn that already
-    /// ended is not an error.
-    pub fn interruptTurn(codex: *CodexSession, want: []const u8, diag: ?*Diagnostics) Error!void {
-        var arena: std.heap.ArenaAllocator = .init(codex.env.gpa);
-        defer arena.deinit();
-        const a = arena.allocator();
-        codex.mutex.lockUncancelable(codex.env.io);
-        const active, const starting = codex.rt().requestInterrupt(want);
-        const children = translate.childTurnsLocked(codex, a);
-        codex.mutex.unlock(codex.env.io);
-        if (active.isEmpty() or starting) return;
-        var params = try codex.threadIdParams(a);
-        try params.str("turnId", active.slice());
-        // A refused interrupt is cleared as its reply is read, so a
-        // turn/completed that follows it is not taken as interrupted.
-        const Clear = struct {
-            runtime: *agent.providerkit.runtime.Runtime,
-            id: Id,
-            fn run(context: *anyopaque, failed: bool) void {
-                const clear: *@This() = @ptrCast(@alignCast(context));
-                if (failed) clear.runtime.clearInterrupt(clear.id.slice());
-            }
-        };
-        var clear: Clear = .{ .runtime = codex.rt(), .id = active };
-        var result: Error!void = {};
-        var call_diag: Diagnostics = .{};
-        const ack: @import("client.zig").CallOptions = .{ .owner = codex, .timeout_ms = providerkit.interrupt_ack_timeout_ms, .hook = .{ .context = &clear, .run = Clear.run } };
-        _ = codex.client.call(a, "turn/interrupt", params.value(), ack, &call_diag) catch |e| {
-            // Past the timeout Codex may still act on the interrupt.
-            if (e != error.Timeout) codex.rt().clearInterrupt(active.slice());
-            const info = Diagnostics.of(&call_diag, e);
-            if (!isInvalidRequest(info, "no active turn to interrupt")) result = forward(diag, info, e);
-        };
-        for (children) |child| {
-            const child_params = try agent.json.toValue(a, .{ .threadId = child.thread, .turnId = child.turn });
-            _ = codex.client.call(a, "turn/interrupt", child_params, .{ .owner = codex, .timeout_ms = providerkit.interrupt_ack_timeout_ms }, null) catch |e|
-                log.debug("codex: interrupting subagent turn of {s} failed: {t}", .{ child.thread, e });
-        }
-        return result;
-    }
-
     // ------------------------------------------------------------ close
 
     /// Ends the session. A dedicated app-server is stopped; on a shared one
-    /// the thread is only unsubscribed: its turn is not interrupted.
-    /// Pending requests are withdrawn without an answer to Codex.
+    /// the session's turn gets an interrupt it does not wait for, and the
+    /// thread is unsubscribed. Pending requests are withdrawn without an
+    /// answer to Codex.
     fn shutdown(codex: *CodexSession) void {
         if (codex.closed.swap(true, .acq_rel)) return;
         const client = codex.client;
@@ -619,6 +586,7 @@ pub const CodexSession = struct {
             var arena: std.heap.ArenaAllocator = .init(codex.env.gpa);
             defer arena.deinit();
             const a = arena.allocator();
+            interrupt_module.interruptOnClose(codex, a);
             if (codex.threadIdParams(a)) |params| {
                 _ = client.call(a, "thread/unsubscribe", params.value(), .{ .owner = codex, .timeout_ms = client.shutdownGraceMs() }, null) catch {};
             } else |_| {}
@@ -663,7 +631,7 @@ fn startQueued(context: *anyopaque, id: []const u8, in: types.Input, diag: ?*Dia
 }
 
 fn interrupt(session: *Session, turn_id: []const u8, diag: ?*Diagnostics) Error!void {
-    return CodexSession.of(session).interruptTurn(turn_id, diag);
+    return interrupt_module.interruptTurn(CodexSession.of(session), turn_id, diag);
 }
 
 fn close(session: *Session) void {
@@ -677,148 +645,6 @@ fn destroy(session: *Session) void {
 }
 
 // ---------------------------------------------------------------- helpers
-
-/// Refuses the config restrictions Codex cannot honor, because a
-/// restriction is never ignored, and returns the notice for ignored
-/// fields. `owned` is false on an app-server the session does not own,
-/// whose environment it cannot change.
-pub fn checkConfig(a: Allocator, cfg: types.Config, owned: bool, experimental: bool, diag: ?*Diagnostics) Error!?types.Event.Payload {
-    try providerkit.requireForkId(cfg, diag);
-    if (cfg.new_session_id.len > 0) return errors.unsupported(diag, name, "choosing the session ID");
-    if (cfg.disallowed_tools.len > 0) return errors.unsupported(diag, name, "disallowed_tools");
-    if (!owned and cfg.unset_env.len > 0) return errors.unsupported(diag, name, "unset_env on a shared app-server");
-    var ignored: std.ArrayList([]const u8) = .empty;
-    if (cfg.tools.len > 0 and !experimental) try ignored.append(a, "tools (dynamic tools need the experimental API)");
-    if (cfg.allowed_tools.len > 0) try ignored.append(a, "allowed_tools");
-    if (cfg.mcp_servers) |servers| {
-        for (try providerkit.sortedKeys(a, servers.map.keys())) |key| if (servers.map.get(key).?.always_load) try ignored.append(a, try std.fmt.allocPrint(a, "mcp_servers[{s}].always_load", .{key}));
-    }
-    if (!owned and cfg.env != null and cfg.env.?.map.count() > 0) try ignored.append(a, "env on a shared app-server");
-    if (!owned and cfg.wire_tap) try ignored.append(a, "wire_tap on a shared app-server");
-    if (!owned and cfg.command_prefix.len > 0) try ignored.append(a, "command_prefix on a shared app-server");
-    return providerkit.ignoredConfig(a, name, cfg, ignored.items, diag);
-}
-
-pub const PermissionSettings = struct { approval: []const u8 = "", sandbox: []const u8 = "", reviewer: []const u8 = "" };
-
-/// The approval policy, sandbox mode, and reviewer of a permission mode.
-pub fn permissionSettings(mode: []const u8) PermissionSettings {
-    const modes = types.permission_mode;
-    if (mode.len == 0) return .{};
-    if (eql(mode, modes.default) or eql(mode, modes.accept_edits)) return .{ .approval = "on-request", .sandbox = "workspace-write" };
-    // Plan mode promises no changes, so it runs read-only.
-    if (eql(mode, modes.read_only) or eql(mode, modes.plan)) return .{ .approval = "on-request", .sandbox = "read-only" };
-    if (eql(mode, modes.dont_ask)) return .{ .approval = "never", .sandbox = "workspace-write" };
-    if (eql(mode, modes.bypass)) return .{ .approval = "never", .sandbox = "danger-full-access" };
-    if (eql(mode, modes.auto)) return .{ .approval = "on-request", .sandbox = "workspace-write", .reviewer = "auto_review" };
-    // Native approval policies pass through.
-    return .{ .approval = mode };
-}
-
-pub fn sandboxPolicy(a: Allocator, mode: []const u8) ?Value {
-    const text: []const u8 = if (eql(mode, "read-only"))
-        \\{"type":"readOnly","networkAccess":false}
-    else if (eql(mode, "danger-full-access"))
-        \\{"type":"dangerFullAccess"}
-    else if (eql(mode, "workspace-write"))
-        \\{"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":false,"excludeSlashTmp":false}
-    else
-        return null;
-    return agent.json.parseValue(a, text);
-}
-
-/// The permission mode an approval policy and sandbox amount to: a shared
-/// mode where one matches, else the native approval policy.
-fn modeOf(approval: JsonView, sandbox: JsonView) []const u8 {
-    const policy = approval.string();
-    if (approval.v == null or approval.v.? != .string) return "";
-    const sandbox_type = sandbox.str("type");
-    const modes = types.permission_mode;
-    if (eql(policy, "on-request") and eql(sandbox_type, "readOnly")) return modes.read_only;
-    if (eql(policy, "on-request") and eql(sandbox_type, "workspaceWrite")) return modes.default;
-    if (eql(policy, "never") and eql(sandbox_type, "workspaceWrite")) return modes.dont_ask;
-    if (eql(policy, "never") and eql(sandbox_type, "dangerFullAccess")) return modes.bypass;
-    return policy;
-}
-
-pub fn collaborationMode(a: Allocator, mode: []const u8, model: []const u8, effort: []const u8) Allocator.Error!Value {
-    var settings: ObjectBuilder = .init(a);
-    try settings.str("model", model);
-    try settings.put("reasoning_effort", if (effort.len > 0) .{ .string = effort } else .null);
-    try settings.put("developer_instructions", .null);
-    var collaboration: ObjectBuilder = .init(a);
-    try collaboration.str("mode", mode);
-    try collaboration.put("settings", settings.value());
-    return collaboration.value();
-}
-
-/// Codex UserInput values for input parts.
-pub fn userInput(env: agent.Env, a: Allocator, parts: []const types.Part, diag: ?*Diagnostics) Error!Value {
-    var out: std.json.Array = .init(a);
-    for (parts) |part| {
-        const input: Value = switch (part.type) {
-            .text => try agent.json.toValue(a, .{ .type = "text", .text = part.text, .text_elements = .{} }),
-            .image => if (part.url.len > 0)
-                try agent.json.toValue(a, .{ .type = "image", .url = part.url })
-            else if (part.path.len > 0 and part.data.len == 0)
-                try agent.json.toValue(a, .{ .type = "localImage", .path = providerkit.absDir(env, a, part.path) })
-            else
-                try agent.json.toValue(a, .{
-                    .type = "image",
-                    .url = try std.fmt.allocPrint(a, "data:{s};base64,{s}", .{ providerkit.firstOf(&.{ part.media_type, "image/png" }), part.data }),
-                }),
-            // UserInput has no file type, and the model never sees a
-            // mention item, so the path goes in as text, the form
-            // Codex's own file search inserts.
-            .file => if (part.path.len == 0)
-                return errors.unsupported(diag, name, "file part without path")
-            else
-                try agent.json.toValue(a, .{ .type = "text", .text = providerkit.absDir(env, a, part.path), .text_elements = .{} }),
-            .skill, .mention => try agent.json.toValue(a, .{ .type = @tagName(part.type), .name = part.name, .path = part.path }),
-        };
-        try out.append(input);
-    }
-    return .{ .array = out };
-}
-
-fn mcpServerConfig(a: Allocator, server: types.McpServer) Allocator.Error!Value {
-    var config: ObjectBuilder = .init(a);
-    switch (server.resolvedTransport()) {
-        .http, .sse => {
-            try config.str("url", server.url);
-            if (server.headers) |headers| if (headers.map.count() > 0) try config.put("http_headers", try providerkit.stringMapValue(a, headers));
-        },
-        .stdio => {
-            try config.str("command", server.command);
-            if (server.args.len > 0) try config.put("args", try agent.json.stringArray(a, server.args));
-            if (server.env) |env| if (env.map.count() > 0) try config.put("env", try providerkit.stringMapValue(a, env));
-            try config.strIf("cwd", server.cwd);
-        },
-    }
-    if (server.disabled) try config.put("enabled", .{ .bool = false });
-    if (server.tool_timeout_ms > 0) try config.put("tool_timeout_sec", .{ .float = @as(f64, @floatFromInt(server.tool_timeout_ms)) / 1000 });
-    if (server.startup_timeout_ms > 0) try config.put("startup_timeout_sec", .{ .float = @as(f64, @floatFromInt(server.startup_timeout_ms)) / 1000 });
-    if (server.enabled_tools.len > 0) try config.put("enabled_tools", try agent.json.stringArray(a, server.enabled_tools));
-    if (server.approved_tools.len > 0) {
-        var tools: ObjectBuilder = .init(a);
-        for (server.approved_tools) |tool| try tools.put(tool, try agent.json.toValue(a, .{ .approval_mode = "approve" }));
-        try config.put("tools", tools.value());
-    }
-    return config.value();
-}
-
-/// `servers` with `status` added, or replacing the entry of the same name.
-fn withServerStatus(a: Allocator, servers: []const types.McpServerStatus, status: types.McpServerStatus) Allocator.Error![]const types.McpServerStatus {
-    for (servers, 0..) |server, i| if (eql(server.name, status.name)) {
-        const list = try a.dupe(types.McpServerStatus, servers);
-        list[i] = status;
-        return list;
-    };
-    var list: std.ArrayList(types.McpServerStatus) = .empty;
-    try list.appendSlice(a, servers);
-    try list.append(a, status);
-    return list.items;
-}
 
 // ---------------------------------------------------------------- errors
 
@@ -851,6 +677,16 @@ fn isArchived(info: types.ErrorInfo) bool {
     return decode.containsIgnoreCase(message, "is archived") or decode.containsIgnoreCase(message, "codex unarchive");
 }
 
+/// A resume refused because the thread runs elsewhere, such as in another
+/// app-server.
+fn isThreadInUse(info: types.ErrorInfo) bool {
+    const message = protocolMessage(info);
+    for ([_][]const u8{ "cannot resume running thread", "while it is already running", "is already running with a different rollout path" }) |text| {
+        if (std.mem.indexOf(u8, message, text) != null) return true;
+    }
+    return false;
+}
+
 /// A steer the app-server definitely refused, so the input was not
 /// delivered. Other errors, such as timeouts, are ambiguous.
 fn isSteerRejected(info: types.ErrorInfo) bool {
@@ -858,50 +694,34 @@ fn isSteerRejected(info: types.ErrorInfo) bool {
     if (info.rpc_code == -32601) return true;
     if (info.rpc_code != -32600) return false;
     if (eql(info.code, "activeTurnNotSteerable")) return true;
-    return eql(info.message, "active turn uses a different output schema") or expectedTurnMismatch(info.message);
+    return eql(info.message, "active turn uses a different output schema") or mismatchedTurn(info.message) != null;
 }
 
-/// "expected active turn id `X` but found `Y`".
-fn expectedTurnMismatch(message: []const u8) bool {
-    const prefix = "expected active turn id `";
-    if (!std.mem.startsWith(u8, message, prefix) or message.len < 2 or message[message.len - 1] != '`') return false;
-    const rest = message[prefix.len .. message.len - 1];
-    const middle = std.mem.indexOf(u8, rest, "` but found `") orelse return false;
-    const first = rest[0..middle];
-    const second = rest[middle + "` but found `".len ..];
-    return first.len > 0 and second.len > 0 and std.mem.indexOfScalar(u8, first, '`') == null and std.mem.indexOfScalar(u8, second, '`') == null;
+/// The turn Codex runs according to "expected active turn id `X` but
+/// found `Y`", or null for other messages.
+pub fn mismatchedTurn(message: []const u8) ?[]const u8 {
+    const prefix = "expected active turn id ";
+    const middle = " but found ";
+    if (!std.mem.startsWith(u8, message, prefix)) return null;
+    const rest = message[prefix.len..];
+    const split = std.mem.indexOf(u8, rest, middle) orelse return null;
+    const expected = unquote(rest[0..split]);
+    const found = unquote(rest[split + middle.len ..]);
+    if (expected.len == 0 or found.len == 0) return null;
+    if (std.mem.indexOfScalar(u8, expected, '`') != null or std.mem.indexOfScalar(u8, found, '`') != null) return null;
+    return found;
 }
 
-test "permission settings and steer rejection" {
-    try std.testing.expectEqualStrings("never", permissionSettings(types.permission_mode.bypass).approval);
-    try std.testing.expectEqualStrings("read-only", permissionSettings(types.permission_mode.plan).sandbox);
-    try std.testing.expectEqualStrings("untrusted", permissionSettings("untrusted").approval);
-    try std.testing.expect(expectedTurnMismatch("expected active turn id `a` but found `b`"));
-    try std.testing.expect(!expectedTurnMismatch("expected active turn id `a` but found ``"));
+/// `text` without surrounding spaces and backticks.
+fn unquote(text: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, text, " ");
+    if (trimmed.len >= 2 and trimmed[0] == '`' and trimmed[trimmed.len - 1] == '`') return trimmed[1 .. trimmed.len - 1];
+    return trimmed;
 }
 
-test "user input and MCP server config wire shape" {
-    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
-    defer threaded.deinit();
-    const env: agent.Env = .{ .io = threaded.io(), .gpa = std.testing.allocator, .environ = .empty };
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const input = try userInput(env, a, &.{
-        .{ .type = .text, .text = "hi" },
-        .{ .type = .image, .url = "https://x/y.png" },
-        .{ .type = .image, .path = "/tmp/y.png" },
-        .{ .type = .image, .data = "QQ==" },
-        .{ .type = .file, .path = "/tmp/f.txt" },
-        .{ .type = .skill, .name = "s", .path = "/p" },
-        .{ .type = .mention, .name = "m", .path = "/q" },
-    }, null);
-    try std.testing.expectEqualStrings(
-        \\[{"type":"text","text":"hi","text_elements":[]},{"type":"image","url":"https://x/y.png"},{"type":"localImage","path":"/tmp/y.png"},{"type":"image","url":"data:image/png;base64,QQ=="},{"type":"text","text":"/tmp/f.txt","text_elements":[]},{"type":"skill","name":"s","path":"/p"},{"type":"mention","name":"m","path":"/q"}]
-    , try agent.json.encodeValue(a, input));
-    try std.testing.expectError(error.Unsupported, userInput(env, a, &.{.{ .type = .file }}, null));
-    const config = try mcpServerConfig(a, .{ .command = "run", .approved_tools = &.{ "read", "write" } });
-    try std.testing.expectEqualStrings(
-        \\{"command":"run","tools":{"read":{"approval_mode":"approve"},"write":{"approval_mode":"approve"}}}
-    , try agent.json.encodeValue(a, config));
+test "turn ID mismatch" {
+    try std.testing.expectEqualStrings("b", mismatchedTurn("expected active turn id `a` but found `b`").?);
+    try std.testing.expectEqualStrings("b", mismatchedTurn("expected active turn id a but found b").?);
+    try std.testing.expect(mismatchedTurn("expected active turn id `a` but found ``") == null);
+    try std.testing.expect(mismatchedTurn("no active turn to interrupt") == null);
 }

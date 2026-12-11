@@ -152,9 +152,10 @@ fn readLatestTurns(client: *Client, a: Allocator, thread: []const u8, want: usiz
 }
 
 /// A persisted thread's items, or a subagent thread's with
-/// `opts.subagent_id`. Items carry their turn ID and their own time, else
-/// their turn's start (user messages) or completion. Items a stopped turn
-/// left in progress come back cancelled or failed.
+/// `opts.subagent_id`. Items carry their turn ID and their own start and
+/// completion times, else their turn's start (user messages) or
+/// completion. Items a stopped turn left in progress come back cancelled
+/// or failed. A thread without turns has no items.
 pub fn readHistory(ptr: *anyopaque, a: Allocator, session_id: []const u8, opts: types.ReadHistoryOptions, diag: ?*Diagnostics) Error![]const types.Item {
     const provider = provider_module.of(ptr);
     const target = providerkit.firstOf(&.{ opts.subagent_id, session_id });
@@ -166,6 +167,7 @@ pub fn readHistory(ptr: *anyopaque, a: Allocator, session_id: []const u8, opts: 
     var read_diag: Diagnostics = .{};
     if (opts.limit > 0) {
         turns = readLatestTurns(client, a, target, @as(usize, opts.offset) + opts.limit, &read_diag) catch |e| blk: {
+            if (isUnmaterialized(Diagnostics.of(&read_diag, e))) return &.{};
             // A server that refuses thread/turns/list, such as an older
             // one, reads the whole thread.
             if (e != error.Protocol) return missingThread(a, target, Diagnostics.of(&read_diag, e), e, diag);
@@ -173,8 +175,10 @@ pub fn readHistory(ptr: *anyopaque, a: Allocator, session_id: []const u8, opts: 
             break :blk &.{};
         };
     }
-    if (need_full) turns = readTurns(client, a, target, &read_diag) catch |e|
+    if (need_full) turns = readTurns(client, a, target, &read_diag) catch |e| {
+        if (isUnmaterialized(Diagnostics.of(&read_diag, e))) return &.{};
         return missingThread(a, target, Diagnostics.of(&read_diag, e), e, diag);
+    };
     var out: std.ArrayList(types.Item) = .empty;
     for (turns) |turn_value| {
         const turn = JsonView.of(turn_value);
@@ -183,12 +187,18 @@ pub fn readHistory(ptr: *anyopaque, a: Allocator, session_id: []const u8, opts: 
             item.turn_id = turn.str("id");
             item.parent_id = parent;
             item.subagent_id = opts.subagent_id;
-            item.started_at_ms = itemTimeMs(JsonView.of(raw), item.kind, turn);
+            if (item.started_at_ms == 0) item.started_at_ms = itemTimeMs(JsonView.of(raw), item.kind, turn);
             endStoppedItem(&item, turn.str("status"));
             try out.append(a, item);
         }
     }
     return providerkit.lastPage(types.Item, out.items, opts.limit, opts.offset);
+}
+
+/// Codex's answer for a thread that has no turns yet, whose turns it
+/// cannot read before the first user message.
+fn isUnmaterialized(info: types.ErrorInfo) bool {
+    return std.mem.indexOf(u8, session.protocolMessage(info), "is not materialized yet") != null;
 }
 
 /// Ends an item that an interrupted or failed turn left in progress, as

@@ -202,6 +202,13 @@ pub const Client = struct {
         return agent.providerkit.parseVersion(rest[0 .. std.mem.indexOfScalar(u8, rest, ' ') orelse rest.len]);
     }
 
+    /// Whether the app-server is `minimum` or later; false when its version
+    /// is unknown.
+    pub fn atLeast(client: *Client, minimum: []const u8) bool {
+        const current = client.version();
+        return current.len > 0 and providerkit.compareVersions(current, minimum) >= 0;
+    }
+
     pub fn retain(client: *Client) void {
         _ = client.refs.fetchAdd(1, .monotonic);
     }
@@ -276,12 +283,7 @@ pub const Client = struct {
                 return client.endedError(diag);
             try client.calls.put(gpa, id, slot);
         }
-        const method_json = try agent.json.quoteString(a, method);
-        const line = if (params) |encoded|
-            try std.fmt.allocPrint(a, "{{\"id\":{d},\"method\":{s},\"params\":{s}}}", .{ id, method_json, encoded })
-        else
-            try std.fmt.allocPrint(a, "{{\"id\":{d},\"method\":{s}}}", .{ id, method_json });
-        client.proc.writeLine(line, diag) catch |e| {
+        client.proc.writeLine(try requestLine(a, id, method, params), diag) catch |e| {
             _ = client.forgetCall(id);
             return e;
         };
@@ -307,6 +309,14 @@ pub const Client = struct {
             });
         }
         return .{ .bytes = try a.dupe(u8, slot.result orelse "null") };
+    }
+
+    /// Sends a request without waiting for its reply, which is dropped when
+    /// it arrives.
+    pub fn send(client: *Client, a: Allocator, method: []const u8, params: ?Value, diag: ?*Diagnostics) errors.Error!void {
+        const id = client.next_id.fetchAdd(1, .monotonic) + 1;
+        const encoded: ?[]const u8 = if (params) |value| try agent.json.encodeValue(a, value) else null;
+        return client.proc.writeLine(try requestLine(a, id, method, encoded), diag);
     }
 
     /// Removes a call that was not answered; false when the reader took it
@@ -519,7 +529,7 @@ pub const Client = struct {
         const method = message.str("method");
         const params = message.get("params");
         const thread = decode.threadOf(params);
-        if (thread.len > 0) if (client.sessionFor(thread)) |codex| return translate.serverRequest(codex, a, id_raw, method, params, line);
+        if (thread.len > 0) if (client.sessionFor(thread)) |codex| return @import("requests.zig").serverRequest(codex, a, id_raw, method, params, line);
         var diag: Diagnostics = .{};
         if (std.mem.eql(u8, method, "currentTime/read")) {
             const result = agent.json.toValue(a, .{ .currentTimeAt = client.env.nowMs() }) catch return;
@@ -613,6 +623,12 @@ pub const Client = struct {
         client.done.set(io);
     }
 };
+
+fn requestLine(a: Allocator, id: i64, method: []const u8, params: ?[]const u8) Allocator.Error![]const u8 {
+    const method_json = try agent.json.quoteString(a, method);
+    if (params) |encoded| return std.fmt.allocPrint(a, "{{\"id\":{d},\"method\":{s},\"params\":{s}}}", .{ id, method_json, encoded });
+    return std.fmt.allocPrint(a, "{{\"id\":{d},\"method\":{s}}}", .{ id, method_json });
+}
 
 fn appServerArgs(a: Allocator, opts: Options) Allocator.Error![]const []const u8 {
     var args: std.ArrayList([]const u8) = .empty;

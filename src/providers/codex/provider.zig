@@ -129,7 +129,7 @@ fn start(ptr: *anyopaque, opts: agent.StartOptions, diag: ?*Diagnostics) Error!*
     const experimental = !provider.opts.disable_experimental_api;
     _ = try providerkit.options(options.SessionOptions, a, name, opts.config.provider_options, diag);
     // Refused before an app-server starts.
-    _ = try session.checkConfig(a, opts.config, owned, experimental, diag);
+    _ = try @import("wire.zig").checkConfig(a, opts.config, owned, experimental, diag);
     const codex = try CodexSession.create(provider.env, opts, owned, experimental, provider.vtable.capabilities, diag);
     const started = if (owned) Client.start(provider.env, provider.opts, .{
         .cwd = opts.config.cwd,
@@ -224,6 +224,7 @@ fn listModels(ptr: *anyopaque, a: Allocator, _: types.ListModelsOptions, diag: ?
     defer client.release();
     var params: ObjectBuilder = .init(a);
     try params.put("includeHidden", .{ .bool = false });
+    const flex = client.atLeast("0.156.0");
     var out: std.ArrayList(types.Model) = .empty;
     for (try listPages(client, a, "model/list", &params, diag)) |value| {
         const native = JsonView.of(value);
@@ -242,7 +243,10 @@ fn listModels(ptr: *anyopaque, a: Allocator, _: types.ListModelsOptions, diag: ?
         model.efforts = efforts.items;
         var tiers: std.ArrayList([]const u8) = .empty;
         for (native.get("serviceTiers").items()) |tier| try tiers.append(a, JsonView.of(tier).str("id"));
-        model.service_tiers = if (tiers.items.len > 0) tiers.items else try native.get("additionalSpeedTiers").strings(a);
+        if (tiers.items.len == 0) try tiers.appendSlice(a, try native.get("additionalSpeedTiers").strings(a));
+        // Every model takes flex from 0.156 on, though none lists it.
+        if (flex and !providerkit.contains(tiers.items, "flex")) try tiers.append(a, "flex");
+        model.service_tiers = tiers.items;
         try out.append(a, model);
     }
     return out.items;

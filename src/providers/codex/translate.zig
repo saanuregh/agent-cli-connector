@@ -4,18 +4,17 @@
 const std = @import("std");
 const agent = @import("agent");
 const decode = @import("decode.zig");
+const requests = @import("requests.zig");
 const session_module = @import("session.zig");
 const CodexSession = session_module.CodexSession;
 const Allocator = std.mem.Allocator;
 const types = agent.types;
 const errors = agent.providerkit.errors;
 const providerkit = agent.providerkit;
-const Session = agent.Session;
 const JsonView = agent.json.JsonView;
 const RawJson = agent.json.RawJson;
 const ObjectBuilder = agent.json.ObjectBuilder;
 const Id = agent.Id;
-const Diagnostics = agent.Diagnostics;
 const Value = std.json.Value;
 const Error = errors.Error;
 const IdMap = providerkit.IdMap;
@@ -32,8 +31,25 @@ const max_turn_order = 256;
 const max_children = 256;
 /// Bounds the recent stopped turns whose late subagent turns are stopped.
 const max_stopped_turns = 32;
+/// Bound the turns whose background terminals are remembered, and the
+/// terminals remembered per turn.
+const max_process_turns = 32;
+const max_turn_processes = 32;
+/// Bounds the remembered auto-review denials of items not completed yet.
+const max_denials = 64;
 
 const RetryState = struct { attempt: u32 = 0, max: u32 = 0 };
+
+/// Steered input with a host-chosen turn ID, until Codex records it or the
+/// turn it joined ends.
+const Steer = struct {
+    /// The native turn the input joined.
+    joined: Id,
+    /// The runtime registered the input's turn as joining `joined`.
+    registered: bool = false,
+    /// Codex recorded the input as a user message.
+    consumed: bool = false,
+};
 
 pub const Translator = struct {
     /// Set while a turn/start that asked for an output schema is in flight
@@ -72,6 +88,16 @@ pub const Translator = struct {
     turn_item_ids: IdMap(std.ArrayList(Id)) = .empty,
     /// Pending async question requests → their turn.
     async_turns: IdMap(Id) = .empty,
+    /// Turn → the background terminals (commandExecution processId) it
+    /// started that did not finish, oldest turn first.
+    turn_processes: IdMap(std.ArrayList(Id)) = .empty,
+    /// Steered input by its turn ID.
+    steers: IdMap(Steer) = .empty,
+    /// Turns this session started whose user message Codex has not
+    /// recorded yet.
+    prompt_pending: IdMap(void) = .empty,
+    /// Item → the rationale of the auto-review that denied it (owned).
+    denials: IdMap([]u8) = .empty,
 
     pub fn deinit(translator: *Translator, gpa: Allocator) void {
         translator.schema_turns.deinit(gpa);
@@ -94,6 +120,12 @@ pub const Translator = struct {
         for (translator.turn_item_ids.values()) |*list| list.deinit(gpa);
         translator.turn_item_ids.deinit(gpa);
         translator.async_turns.deinit(gpa);
+        for (translator.turn_processes.values()) |*list| list.deinit(gpa);
+        translator.turn_processes.deinit(gpa);
+        translator.steers.deinit(gpa);
+        translator.prompt_pending.deinit(gpa);
+        for (translator.denials.values()) |text| gpa.free(text);
+        translator.denials.deinit(gpa);
     }
 };
 
@@ -202,6 +234,7 @@ const Notification = enum {
     @"thread/goal/cleared",
     @"account/rateLimits/updated",
     @"thread/closed",
+    @"item/autoApprovalReview/completed",
 };
 
 pub fn notify(codex: *CodexSession, a: Allocator, method: []const u8, params: JsonView, line: []const u8) void {
@@ -275,8 +308,13 @@ fn notifyInner(codex: *CodexSession, a: Allocator, method: []const u8, params: J
         .@"thread/goal/updated" => emit(codex, turn, raw, .{ .goal_updated = .{ .goal = decode.goal(params.get("goal")) } }),
         .@"thread/goal/cleared" => emit(codex, turn, raw, .{ .goal_updated = .{} }),
         .@"account/rateLimits/updated" => try rateLimitsUpdated(codex, a, turn, params.get("rateLimits"), raw),
+        .@"item/autoApprovalReview/completed" => {
+            // The payload is unstable, so it stays a native event.
+            emit(codex, turn, raw, .{ .native = .{ .name = method, .data = try params.raw(a) } });
+            autoReviewDenied(codex, params);
+        },
         .@"thread/closed" => {
-            emit(codex, turn, raw, .{ .notice = .{ .level = .warning, .code = "thread_closed", .message = "the app server closed the thread" } });
+            emit(codex, turn, raw, .{ .notice = .{ .level = .warning, .code = types.notice_code.thread_closed, .message = "the app server closed the thread" } });
             const id = codex.threadId();
             codex.client.unregister(id.slice());
             codex.rt().finish(.{ .kind = .closed, .message = try std.fmt.allocPrint(a, "codex: thread {s} was closed by the app server", .{id.slice()}) });
@@ -305,7 +343,7 @@ fn statusChanged(codex: *CodexSession, turn: []const u8, status: JsonView, raw: 
         }
         emit(codex, turn, raw, .{ .status_changed = .{ .status = session_status } });
     } else if (eql(status_type, "systemError")) {
-        emit(codex, turn, raw, .{ .notice = .{ .level = .@"error", .code = "systemError", .message = "thread entered a system error state" } });
+        emit(codex, turn, raw, .{ .notice = .{ .level = .@"error", .code = types.notice_code.system_error, .message = "thread entered a system error state" } });
     }
 }
 
@@ -329,9 +367,6 @@ fn modelRerouted(codex: *CodexSession, a: Allocator, turn: []const u8, params: J
 }
 
 fn hookRun(codex: *CodexSession, a: Allocator, turn: []const u8, run: JsonView, done: bool, raw: RawJson) !void {
-    var out: std.ArrayList([]const u8) = .empty;
-    for (run.get("entries").items()) |entry| try out.append(a, JsonView.of(entry).str("text"));
-    if (run.str("statusMessage").len > 0) try out.append(a, run.str("statusMessage"));
     emit(codex, turn, raw, .{ .hook_run = .{
         .id = run.str("id"),
         .event = run.str("eventName"),
@@ -339,7 +374,7 @@ fn hookRun(codex: *CodexSession, a: Allocator, turn: []const u8, run: JsonView, 
         .done = done,
         .status = run.str("status"),
         .outcome = decode.hookOutcome(run.str("status")),
-        .entries = if (out.items.len > 0) try a.dupe(types.HookEntry, &.{.{ .text = try std.mem.join(a, "\n", out.items) }}) else &.{},
+        .entries = try decode.hookEntries(a, run),
     } });
 }
 
@@ -411,9 +446,10 @@ fn isWordCharacter(c: u8) bool {
 }
 
 /// A failed turn's error. Usage and rate limits are retryable and carry
-/// the time the exhausted windows reset.
+/// the time the exhausted windows reset. Spend limits are not: a person
+/// has to raise them, and they report no reset time.
 fn turnError(codex: *CodexSession, a: Allocator, err: JsonView) types.ErrorInfo {
-    var out: types.ErrorInfo = .{ .kind = .turn_failed, .code = "failed", .message = "turn failed" };
+    var out: types.ErrorInfo = .{ .kind = .turn_failed, .code = types.error_code.failed, .message = "turn failed" };
     if (err.isNull()) return out;
     out.message = decode.errorMessage(a, err);
     out.http_status = decode.httpStatus(err.get("codexErrorInfo"));
@@ -447,6 +483,7 @@ fn turnStarted(codex: *CodexSession, id: []const u8, raw: RawJson) void {
     // turn itself, such as for a compaction.
     const own = id.len > 0 and !translator.start_pending and !codex.rt().knowsTurn(id);
     const origin: []const u8 = if (!own) "" else if (codex.compacting) "compaction" else "codex";
+    if (!own and id.len > 0) translator.prompt_pending.put(gpa, .of(id), {}) catch outOfMemory("tracking a turn's prompt");
     // This turn is the start's, and runStarted below gives the runtime its
     // ID. Clearing the start here, not only when the caller's task handles
     // the turn/start reply, keeps a turn Codex starts right after it from
@@ -487,9 +524,18 @@ fn turnCompleted(codex: *CodexSession, a: Allocator, params: JsonView, raw: RawJ
         status = "interrupted";
     }
     var result: types.TurnResult = .{ .turn_id = id, .status = .completed, .raw = raw, .stop_reason = turn.str("status"), .duration_ms = turn.int("durationMs") };
+    lock(codex);
+    const prompt_pending = translator.prompt_pending.orderedRemove(.of(id));
+    unlock(codex);
     if (eql(status, "interrupted")) {
         result.status = .interrupted;
-        result.@"error" = .{ .kind = .interrupted, .code = "interrupted", .message = "turn interrupted" };
+        result.@"error" = .{ .kind = .interrupted, .code = types.error_code.interrupted, .message = "turn interrupted" };
+        // Codex can accept turn/start and be interrupted before it records
+        // the user message: the prompt never reached the model.
+        if (prompt_pending and eql(turn.str("status"), "interrupted") and !hasUserMessage(turn)) {
+            result.@"error".?.code = types.error_code.prompt_dropped;
+            result.@"error".?.message = "turn interrupted before Codex recorded the prompt";
+        }
     } else if (eql(status, "failed")) {
         result.status = .failed;
         result.@"error" = turnError(codex, a, turn.get("error"));
@@ -514,10 +560,165 @@ fn turnCompleted(codex: *CodexSession, a: Allocator, params: JsonView, raw: RawJ
     result.usage = turnUsageLocked(codex);
     translator.turn_usage = .{};
     unlock(codex);
+    // Steered input Codex never recorded did not run; the rest ends with
+    // the turn it joined.
+    dropSteers(codex, a, id);
     // A turn unknown while a turn/start is in flight may be that start's:
-    // the runtime holds its result until the start is accepted. Steered
-    // input that joined the turn ends with it.
+    // the runtime holds its result until the start is accepted.
     codex.rt().finishTurn(id, result);
+}
+
+fn hasUserMessage(turn: JsonView) bool {
+    for (turn.get("items").items()) |item| if (eql(JsonView.of(item).str("type"), "userMessage")) return true;
+    return false;
+}
+
+// ---------------------------------------------------------------- steers
+
+/// Starts tracking steered input `turn_id` sent into native turn `joined`.
+/// Returns false when it cannot be tracked.
+pub fn steerSent(codex: *CodexSession, turn_id: []const u8, joined: []const u8) bool {
+    lock(codex);
+    defer unlock(codex);
+    codex.translator.steers.put(codex.env.gpa, .of(turn_id), .{ .joined = .of(joined) }) catch {
+        outOfMemory("tracking steered input");
+        return false;
+    };
+    return true;
+}
+
+/// Records that the runtime registered steered input `turn_id` as joining
+/// native turn `joined`, and reports it consumed when Codex already
+/// recorded it.
+pub fn steerJoined(codex: *CodexSession, turn_id: []const u8, joined: []const u8) void {
+    lock(codex);
+    const steer = codex.translator.steers.getPtr(.of(turn_id)) orelse return unlock(codex);
+    steer.joined = .of(joined);
+    steer.registered = true;
+    const consumed = steer.consumed;
+    if (consumed) _ = codex.translator.steers.orderedRemove(.of(turn_id));
+    unlock(codex);
+    if (consumed) codex.rt().steerConsumed(turn_id);
+}
+
+/// Stops tracking steered input `turn_id`.
+pub fn steerEnded(codex: *CodexSession, turn_id: []const u8) void {
+    lock(codex);
+    defer unlock(codex);
+    _ = codex.translator.steers.orderedRemove(.of(turn_id));
+}
+
+/// Handles a user message Codex recorded with client ID `client_id`: the
+/// steered input with that turn ID was consumed.
+fn userMessageRecorded(codex: *CodexSession, client_id: []const u8) void {
+    if (client_id.len == 0) return;
+    lock(codex);
+    const steer = codex.translator.steers.getPtr(.of(client_id)) orelse return unlock(codex);
+    steer.consumed = true;
+    const registered = steer.registered;
+    if (registered) _ = codex.translator.steers.orderedRemove(.of(client_id));
+    unlock(codex);
+    if (registered) codex.rt().steerConsumed(client_id);
+}
+
+/// Ends the steered input that joined native turn `turn` and that Codex
+/// never recorded, and forgets the rest of it.
+fn dropSteers(codex: *CodexSession, a: Allocator, turn: []const u8) void {
+    var dropped: std.ArrayList([]const u8) = .empty;
+    lock(codex);
+    const steers = &codex.translator.steers;
+    var i: usize = 0;
+    while (i < steers.count()) {
+        const steer = steers.values()[i];
+        if (!steer.joined.eql(turn)) {
+            i += 1;
+            continue;
+        }
+        if (steer.registered and !steer.consumed) {
+            dropped.append(a, a.dupe(u8, steers.keys()[i].slice()) catch "") catch outOfMemory("dropping steered input");
+        }
+        steers.orderedRemoveAt(i);
+    }
+    unlock(codex);
+    for (dropped.items) |id| if (id.len > 0) codex.rt().steerDropped(id);
+}
+
+// ---------------------------------------------------------------- terminals
+
+/// Records a main-thread command's background terminal for its turn while
+/// the command runs, and forgets it once it completed.
+fn noteProcessLocked(codex: *CodexSession, turn: []const u8, thread_item: JsonView, completed: bool) void {
+    const process = thread_item.str("processId");
+    if (turn.len == 0 or process.len == 0 or !eql(thread_item.str("type"), "commandExecution")) return;
+    const gpa = codex.env.gpa;
+    const turns = &codex.translator.turn_processes;
+    if (completed) {
+        // A failed command can still run: Codex reports the live command of
+        // an interrupted turn as failed.
+        if (!eql(thread_item.str("status"), "completed")) return;
+        const list = turns.getPtr(.of(turn)) orelse return;
+        for (list.items, 0..) |*id, i| if (id.eql(process)) {
+            _ = list.orderedRemove(i);
+            break;
+        };
+        return;
+    }
+    const gop = turns.getOrPut(gpa, .of(turn)) catch return outOfMemory("remembering a background terminal");
+    if (!gop.found_existing) gop.value_ptr.* = .empty;
+    if (gop.value_ptr.items.len < max_turn_processes and !containsId(gop.value_ptr.items, process))
+        gop.value_ptr.append(gpa, .of(process)) catch outOfMemory("remembering a background terminal");
+    if (turns.count() > max_process_turns) {
+        var list = turns.values()[0];
+        list.deinit(gpa);
+        turns.orderedRemoveAt(0);
+    }
+}
+
+/// Takes the background terminals of turn `turn` that did not finish,
+/// allocated from `a`.
+pub fn takeTurnProcesses(codex: *CodexSession, a: Allocator, turn: []const u8) []const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    lock(codex);
+    defer unlock(codex);
+    var list = (codex.translator.turn_processes.fetchOrderedRemove(.of(turn)) orelse return &.{}).value;
+    defer list.deinit(codex.env.gpa);
+    for (list.items) |*id| out.append(a, a.dupe(u8, id.slice()) catch continue) catch outOfMemory("listing background terminals");
+    return out.items;
+}
+
+// ---------------------------------------------------------------- auto review
+
+/// Remembers the rationale of an auto-review that denied an item, which
+/// marks the item declined when it completes.
+fn autoReviewDenied(codex: *CodexSession, params: JsonView) void {
+    const review = params.get("review");
+    const target = params.str("targetItemId");
+    if (target.len == 0 or !eql(review.str("status"), "denied")) return;
+    const gpa = codex.env.gpa;
+    const rationale = gpa.dupe(u8, review.str("rationale")) catch return outOfMemory("remembering an auto-review denial");
+    lock(codex);
+    defer unlock(codex);
+    const denials = &codex.translator.denials;
+    if (denials.fetchOrderedRemove(.of(target))) |old| gpa.free(old.value);
+    denials.put(gpa, .of(target), rationale) catch {
+        gpa.free(rationale);
+        return outOfMemory("remembering an auto-review denial");
+    };
+    if (denials.count() > max_denials) {
+        gpa.free(denials.values()[0]);
+        denials.orderedRemoveAt(0);
+    }
+}
+
+/// Marks a completed item that an auto-review denied as declined, with the
+/// rationale as its output when it has none.
+fn applyDenialLocked(codex: *CodexSession, a: Allocator, item: *types.Item) void {
+    const kv = codex.translator.denials.fetchOrderedRemove(.of(item.id)) orelse return;
+    defer codex.env.gpa.free(kv.value);
+    item.status = .declined;
+    if (item.tool) |*call| if (call.output.len == 0) {
+        call.output = a.dupe(u8, kv.value) catch "";
+    };
 }
 
 pub fn endCompactionLocked(codex: *CodexSession) void {
@@ -595,11 +796,15 @@ fn onItem(codex: *CodexSession, a: Allocator, completed: bool, params: JsonView,
     const turn = params.str("turnId");
     item.turn_id = turn;
     if (!completed) item.status = .in_progress;
+    decode.applyTimes(&item, params.int("startedAtMs"), params.int("completedAtMs"));
     var trigger: []const u8 = "auto";
     var restore: ?[]u8 = null;
     lock(codex);
     noteItemLocked(codex, turn, item.id);
+    noteProcessLocked(codex, turn, params.get("item"), completed);
+    if (item.kind == .user_message) _ = translator.prompt_pending.orderedRemove(.of(turn));
     if (completed) {
+        applyDenialLocked(codex, a, &item);
         if (item.kind == .assistant_message) {
             const have = if (translator.final_text.get(.of(turn))) |text| text.len > 0 else false;
             if (eql(extra.phase, "final_answer") or extra.phase.len == 0 or !have) {
@@ -626,7 +831,10 @@ fn onItem(codex: *CodexSession, a: Allocator, completed: bool, params: JsonView,
         if (codex.compacting) trigger = "manual";
         if (completed) {
             endCompactionLocked(codex);
-            if (!codex.opts.disable_context_restore) if (codex.context) |context| {
+            // Codex keeps the additional context in the compacted history
+            // from 0.171 on.
+            const restores = !codex.opts.disable_context_restore and !codex.client.atLeast("0.171.0");
+            if (restores) if (codex.context) |context| {
                 restore = gpa.dupe(u8, context) catch blk: {
                     outOfMemory("restoring additional context after compaction");
                     break :blk null;
@@ -635,6 +843,7 @@ fn onItem(codex: *CodexSession, a: Allocator, completed: bool, params: JsonView,
         }
     }
     unlock(codex);
+    if (item.kind == .user_message) userMessageRecorded(codex, item.input_turn_id);
     for (extra.children) |child| addChild(codex, child, item.id);
     if (completed) subagentItem(codex, a, params.get("item"), "", raw);
     if (item.kind == .compaction) emit(codex, turn, raw, .{ .compaction = .{ .done = completed, .trigger = trigger } });
@@ -645,6 +854,12 @@ fn onItem(codex: *CodexSession, a: Allocator, completed: bool, params: JsonView,
     };
     if (completed) {
         emit(codex, turn, raw, .{ .item_completed = .{ .item = item } });
+        if (extra.moderation) |moderation| emit(codex, turn, raw, .{ .notice = .{
+            .level = .warning,
+            .code = types.notice_code.moderated,
+            .message = "Codex moderated the model's answer",
+            .data = moderation,
+        } });
         if (extra.is_async and extra.questions.len > 0) try asyncQuestions(codex, a, item, extra.questions, raw);
     } else {
         emit(codex, turn, raw, .{ .item_started = .{ .item = item } });
@@ -702,7 +917,7 @@ fn asyncQuestions(codex: *CodexSession, a: Allocator, item: types.Item, native_q
     const tracked = codex.translator.async_turns.put(codex.env.gpa, .of(request_id), .of(item.turn_id));
     unlock(codex);
     try tracked;
-    const native = try nativeRequest(a, "null", "async", try agent.json.toValue(a, .{ .questions = titles.items }));
+    const native = try requests.nativeRequest(a, "null", "async", try agent.json.toValue(a, .{ .questions = titles.items }));
     codex.rt().request(.{ .user_input_request = .{ .id = request_id, .questions = questions.items, .non_blocking = true } }, raw, native);
 }
 
@@ -830,6 +1045,7 @@ fn childItem(codex: *CodexSession, a: Allocator, params: JsonView, started: bool
     item.subagent_id = child;
     item.turn_id = params.str("turnId");
     if (started) item.status = .in_progress;
+    decode.applyTimes(&item, params.int("startedAtMs"), params.int("completedAtMs"));
     trackChildItem(codex, child, item, started, main_turn);
     for (converted.extra.children) |grandchild| addChild(codex, grandchild, item.id);
     if (!started) {
@@ -1131,458 +1347,9 @@ pub fn rateLimitSnapshotLocked(codex: *CodexSession, a: Allocator, id: []const u
     return JsonView.parseBytes(a, bytes);
 }
 
-// ---------------------------------------------------------------- requests
-
-/// The app-server requests with a uniform meaning. Others become
-/// `native_request` events.
-const RequestMethod = enum {
-    @"item/tool/call",
-    @"item/commandExecution/requestApproval",
-    @"item/fileChange/requestApproval",
-    @"item/permissions/requestApproval",
-    @"item/tool/requestUserInput",
-    @"mcpServer/elicitation/request",
-    applyPatchApproval,
-    execCommandApproval,
-};
-
-/// The parts of a server request every request event carries.
-const Request = struct {
-    /// The JSON-RPC ID as written, for the reply.
-    id: []const u8,
-    /// The request ID events and answers use.
-    key: []const u8,
-    /// The subagent thread that asked, or "".
-    subagent: []const u8,
-    /// The provider data kept with the pending request.
-    native: []const u8,
-    raw: RawJson,
-};
-
-/// The provider data stored with a pending request: the native request ID,
-/// method, and params.
-fn nativeRequest(a: Allocator, id: []const u8, method: []const u8, params: Value) ![]const u8 {
-    return std.fmt.allocPrint(a, "{{\"id\":{s},\"method\":{s},\"params\":{s}}}", .{ id, try agent.json.quoteString(a, method), try agent.json.encodeValue(a, params) });
-}
-
-/// Answers or defers an app-server request for this thread or one of its
-/// subagent threads.
-pub fn serverRequest(codex: *CodexSession, a: Allocator, id: []const u8, method: []const u8, params: JsonView, line: []const u8) void {
-    serverRequestInner(codex, a, id, method, params, line) catch |e| {
-        log.warn("codex: handling request {s} failed: {t}", .{ method, e });
-        var diag: Diagnostics = .{};
-        codex.client.replyError(a, id, -32603, @errorName(e), &diag) catch |reply_error|
-            log.err("codex: refusing request {s} failed: {s}", .{ method, Diagnostics.of(&diag, reply_error).message });
-    };
-}
-
-fn serverRequestInner(codex: *CodexSession, a: Allocator, id: []const u8, method: []const u8, params: JsonView, line: []const u8) !void {
-    const thread = decode.threadOf(params);
-    const request: Request = .{
-        .id = id,
-        .key = decode.requestKey(a, JsonView.parseBytes(a, id)),
-        .subagent = if (thread.len > 0 and !codex.threadId().eql(thread)) thread else "",
-        .native = try nativeRequest(a, id, method, params.v orelse .null),
-        .raw = RawJson.of(line),
-    };
-    const known = std.meta.stringToEnum(RequestMethod, method) orelse return codex.rt().request(.{ .native_request = .{
-        .id = request.key,
-        .method = method,
-        .params = try params.raw(a),
-        .subagent_id = request.subagent,
-    } }, request.raw, request.native);
-    switch (known) {
-        .@"item/tool/call" => try toolCall(codex, a, request, params),
-        .@"item/commandExecution/requestApproval" => try commandApproval(codex, a, request, params),
-        .@"item/fileChange/requestApproval" => try fileChangeApproval(codex, a, request, params),
-        .@"item/permissions/requestApproval" => codex.rt().request(.{ .permission_request = .{
-            .id = request.key,
-            .kind = .grant,
-            .tool_name = "permissions",
-            .tool_call_id = params.str("itemId"),
-            .input = try params.get("permissions").raw(a),
-            .cwd = params.str("cwd"),
-            .reason = params.str("reason"),
-            .title = "Grant additional permissions",
-            .decisions = &.{ .allow, .allow_session, .deny },
-            .subagent_id = request.subagent,
-        } }, request.raw, request.native),
-        .@"item/tool/requestUserInput" => try userInputRequest(codex, a, request, params),
-        .@"mcpServer/elicitation/request" => codex.rt().request(.{ .elicitation_request = .{
-            .id = request.key,
-            .server = params.str("serverName"),
-            .message = providerkit.firstOf(&.{ params.str("message"), params.str("description") }),
-            .mode = if (eql(params.str("mode"), "url")) .url else .form,
-            .schema = try params.get("requestedSchema").raw(a),
-            .url = params.str("url"),
-            .elicitation_id = params.str("elicitationId"),
-            .mcp_meta = try params.get("_meta").raw(a),
-            .subagent_id = request.subagent,
-        } }, request.raw, request.native),
-        .applyPatchApproval, .execCommandApproval => try legacyApproval(codex, a, request, known == .applyPatchApproval, method, params),
-    }
-}
-
-/// Every decision, for requests that do not list the ones they accept.
-const all_decisions: []const types.PermissionDecision = &.{ .allow, .allow_session, .deny, .cancel };
-
-/// Runs a host tool call as a session task, because the host's handler may
-/// block.
-fn toolCall(codex: *CodexSession, a: Allocator, request: Request, params: JsonView) !void {
-    const tool = params.str("tool");
-    const known = for (codex.cfg.tools) |defined| {
-        if (eql(defined.name, tool)) break true;
-    } else false;
-    if (!known) {
-        const text = try std.fmt.allocPrint(a, "unknown tool {s}", .{tool});
-        return codex.client.reply(a, request.id, try toolResult(a, try types.ToolResult.err(a, text)), null);
-    }
-    const job = try ToolJob.create(codex.env.gpa, request.id, params.str("callId"), tool, try params.get("arguments").raw(a));
-    codex.rt().spawn(ToolJob.run, .{ job, codex }) catch |e| {
-        job.destroy();
-        return e;
-    };
-}
-
-fn commandApproval(codex: *CodexSession, a: Allocator, request: Request, params: JsonView) !void {
-    const command = params.str("command");
-    codex.rt().request(.{ .permission_request = .{
-        .id = request.key,
-        .kind = .command,
-        .tool_name = "commandExecution",
-        .tool_call_id = params.str("itemId"),
-        .input = try params.raw(a),
-        .command = command,
-        .cwd = params.str("cwd"),
-        .reason = params.str("reason"),
-        .title = try std.fmt.allocPrint(a, "Run {s}", .{command}),
-        .decisions = try commandDecisions(a, params.get("availableDecisions")),
-        .subagent_id = request.subagent,
-    } }, request.raw, request.native);
-}
-
-fn fileChangeApproval(codex: *CodexSession, a: Allocator, request: Request, params: JsonView) !void {
-    const item_id = params.str("itemId");
-    var changes: []const types.FileChange = &.{};
-    lock(codex);
-    if (codex.translator.items.get(.of(item_id))) |stored| if (stored.value.tool) |call| {
-        changes = agent.providerkit.clone([]const types.FileChange, a, call.changes) catch &.{};
-    };
-    if (request.subagent.len > 0) if (codex.translator.child_running.get(.of(request.subagent))) |list| for (list.items) |stored| {
-        if (eql(stored.value.id, item_id)) if (stored.value.tool) |call| {
-            changes = agent.providerkit.clone([]const types.FileChange, a, call.changes) catch &.{};
-        };
-    };
-    unlock(codex);
-    codex.rt().request(.{ .permission_request = .{
-        .id = request.key,
-        .kind = .file_change,
-        .tool_name = "fileChange",
-        .tool_call_id = item_id,
-        .input = try params.raw(a),
-        .reason = params.str("reason"),
-        .title = "Apply file changes",
-        .changes = changes,
-        .paths = if (params.has("grantRoot")) try a.dupe([]const u8, &.{params.str("grantRoot")}) else &.{},
-        .decisions = all_decisions,
-        .subagent_id = request.subagent,
-    } }, request.raw, request.native);
-}
-
-fn userInputRequest(codex: *CodexSession, a: Allocator, request: Request, params: JsonView) !void {
-    var questions: std.ArrayList(types.Question) = .empty;
-    for (params.get("questions").items()) |question_value| {
-        const question = JsonView.of(question_value);
-        var choices: std.ArrayList(types.QuestionOption) = .empty;
-        for (question.get("options").items()) |option_value| {
-            const option = JsonView.of(option_value);
-            try choices.append(a, .{ .label = option.str("label"), .description = option.str("description") });
-        }
-        try questions.append(a, .{
-            .id = question.str("id"),
-            .header = question.str("header"),
-            .text = question.str("question"),
-            .options = choices.items,
-            .allow_other = question.flag("isOther"),
-            .secret = question.flag("isSecret"),
-        });
-    }
-    codex.rt().request(.{ .user_input_request = .{ .id = request.key, .questions = questions.items, .tool_call_id = params.str("itemId"), .subagent_id = request.subagent } }, request.raw, request.native);
-}
-
-/// applyPatchApproval and execCommandApproval, the older approval requests.
-fn legacyApproval(codex: *CodexSession, a: Allocator, request: Request, patch: bool, method: []const u8, params: JsonView) !void {
-    const command = try std.mem.join(a, " ", try params.get("command").strings(a));
-    codex.rt().request(.{ .permission_request = .{
-        .id = request.key,
-        .kind = if (patch) .file_change else .command,
-        .tool_name = method,
-        .tool_call_id = params.str("callId"),
-        .input = try params.raw(a),
-        .command = command,
-        .cwd = params.str("cwd"),
-        .reason = params.str("reason"),
-        .paths = if (params.has("grantRoot")) try a.dupe([]const u8, &.{params.str("grantRoot")}) else &.{},
-        .decisions = all_decisions,
-        .subagent_id = request.subagent,
-    } }, request.raw, request.native);
-}
-
-/// A host tool call, run as a session task because the host's handler may
-/// block.
-const ToolJob = struct {
-    arena: std.heap.ArenaAllocator,
-    id: []const u8,
-    call_id: []const u8,
-    tool: []const u8,
-    arguments: ?RawJson,
-
-    fn create(gpa: Allocator, id: []const u8, call_id: []const u8, tool: []const u8, arguments: ?RawJson) !*ToolJob {
-        const job = try gpa.create(ToolJob);
-        job.arena = .init(gpa);
-        errdefer job.destroy();
-        const a = job.arena.allocator();
-        job.id = try a.dupe(u8, id);
-        job.call_id = try a.dupe(u8, call_id);
-        job.tool = try a.dupe(u8, tool);
-        job.arguments = if (arguments) |raw| RawJson.of(try a.dupe(u8, raw.bytes)) else null;
-        return job;
-    }
-
-    fn destroy(job: *ToolJob) void {
-        const gpa = job.arena.child_allocator;
-        job.arena.deinit();
-        gpa.destroy(job);
-    }
-
-    fn run(job: *ToolJob, codex: *CodexSession) void {
-        defer job.destroy();
-        const a = job.arena.allocator();
-        const session_id = a.dupe(u8, codex.threadId().slice()) catch "";
-        const result = codex.session.callTool(a, .{ .id = job.call_id, .name = job.tool, .arguments = job.arguments, .session_id = session_id });
-        var diag: Diagnostics = .{};
-        const value = toolResult(a, result) catch {
-            codex.client.replyError(a, job.id, -32603, "out of memory", &diag) catch |e|
-                log.err("codex: answering tool call {s} failed: {s}", .{ job.call_id, Diagnostics.of(&diag, e).message });
-            return;
-        };
-        codex.client.reply(a, job.id, value, &diag) catch |e|
-            log.err("codex: answering tool call {s} failed: {s}", .{ job.call_id, Diagnostics.of(&diag, e).message });
-    }
-};
-
-fn toolResult(a: Allocator, result: types.ToolResult) !Value {
-    var items: std.json.Array = .init(a);
-    for (result.content) |content| try items.append(switch (content.type) {
-        .image => try agent.json.toValue(a, .{
-            .type = "inputImage",
-            .imageUrl = try std.fmt.allocPrint(a, "data:{s};base64,{s}", .{ content.media_type, content.data }),
-        }),
-        .text => try agent.json.toValue(a, .{ .type = "inputText", .text = content.text }),
-    });
-    if (items.items.len == 0) try items.append(try agent.json.toValue(a, .{ .type = "inputText", .text = "" }));
-    return agent.json.toValue(a, .{ .contentItems = Value{ .array = items }, .success = !result.is_error });
-}
-
-/// The name of a string or single-key object decision.
-fn decisionName(value: Value) []const u8 {
-    return switch (value) {
-        .string => |s| s,
-        .object => |object| if (object.count() > 0) object.keys()[0] else "",
-        else => "",
-    };
-}
-
-/// The command decisions Codex offers.
-const CommandDecision = enum { accept, acceptForSession, acceptWithExecpolicyAmendment, decline, cancel };
-
-fn commandDecisions(a: Allocator, available: JsonView) ![]const types.PermissionDecision {
-    if (available.len() == 0) return all_decisions;
-    var out: std.ArrayList(types.PermissionDecision) = .empty;
-    for (available.items()) |value| {
-        const decision = std.meta.stringToEnum(CommandDecision, decisionName(value)) orelse continue;
-        try out.append(a, switch (decision) {
-            .accept => .allow,
-            .acceptForSession => .allow_session,
-            .acceptWithExecpolicyAmendment => .allow_always,
-            .decline => .deny,
-            .cancel => .cancel,
-        });
-    }
-    return out.items;
-}
-
-/// Whether the server offered decision `want`; a request that lists none
-/// offers all.
-fn offered(available: JsonView, want: []const u8) bool {
-    if (available.len() == 0) return true;
-    for (available.items()) |value| if (eql(decisionName(value), want)) return true;
-    return false;
-}
-
-/// The native decision for a uniform answer, falling back to the closest
-/// decision the server offered.
-fn commandDecision(a: Allocator, response: types.PermissionResponse, available: JsonView, amendment: JsonView) !Value {
-    switch (response.decision) {
-        .allow_always => if (offered(available, "acceptWithExecpolicyAmendment") and !amendment.isNull()) {
-            return agent.json.toValue(a, .{ .acceptWithExecpolicyAmendment = .{ .execpolicy_amendment = amendment.v.? } });
-        } else return .{ .string = if (offered(available, "acceptForSession")) "acceptForSession" else "accept" },
-        .allow_session => return .{ .string = if (offered(available, "acceptForSession")) "acceptForSession" else "accept" },
-        .deny => return .{ .string = if (offered(available, "decline")) "decline" else "cancel" },
-        .cancel => return .{ .string = "cancel" },
-        .allow => return .{ .string = "accept" },
-    }
-}
-
-/// Grants everything requested, dropping null members the response type
-/// does not accept.
-fn grantedPermissions(a: Allocator, requested: JsonView) !Value {
-    var out: ObjectBuilder = .init(a);
-    if (requested.object()) |object| {
-        for (object.keys(), object.values()) |key, value| if (value != .null) try out.put(key, value);
-    }
-    return out.value();
-}
-
-/// Answers a pending request natively.
-pub fn respond(session: *Session, pending: *const agent.providerkit.Pending, response: types.Response, diag: ?*Diagnostics) Error!void {
-    const codex = CodexSession.of(session);
-    var arena: std.heap.ArenaAllocator = .init(codex.env.gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const native = JsonView.parseBytes(a, pending.native);
-    const method = native.str("method");
-    const params = native.get("params");
-    const id = if (native.get("id").v) |value| try agent.json.encodeValue(a, value) else "null";
-
-    if (eql(method, "async") and response == .user_input) return answerAsync(codex, a, pending, params, response.user_input, diag);
-
-    const result: Value = switch (response) {
-        .permission => |answer| try permissionResult(a, method, params, answer, diag),
-        .user_input => |answer| blk: {
-            var answers: ObjectBuilder = .init(a);
-            if (!answer.cancelled) if (answer.answers) |map| for (map.map.keys(), map.map.values()) |question_id, values| {
-                try answers.put(question_id, try agent.json.toValue(a, .{ .answers = values }));
-            };
-            break :blk try agent.json.toValue(a, .{ .answers = answers.value() });
-        },
-        .elicitation => |answer| blk: {
-            var out: ObjectBuilder = .init(a);
-            try out.str("action", @tagName(answer.action));
-            try out.put("content", agent.json.valueOf(a, answer.content) orelse .null);
-            try out.put("_meta", agent.json.valueOf(a, answer.mcp_meta) orelse .null);
-            break :blk out.value();
-        },
-        .native => |answer| {
-            if (answer.@"error") |failure| return codex.client.replyError(a, id, failure.code, failure.message, diag);
-            const value: Value = if (answer.result) |raw|
-                agent.json.valueOf(a, raw) orelse return errors.fail(diag, .invalid_answer, "codex: the native result is not JSON", .{})
-            else
-                .null;
-            return codex.client.reply(a, id, value, diag);
-        },
-    };
-    return codex.client.reply(a, id, result, diag);
-}
-
-fn permissionResult(a: Allocator, method: []const u8, params: JsonView, answer: types.PermissionResponse, diag: ?*Diagnostics) Error!Value {
-    if (answer.updated_input != null and answer.native == null and (answer.decision == .allow or answer.decision == .allow_session or answer.decision == .allow_always))
-        return errors.unsupported(diag, @import("root.zig").name, "permission response updated_input");
-    const native = agent.json.valueOf(a, answer.native);
-    var out: ObjectBuilder = .init(a);
-    // Requests this library does not know are answered like the older
-    // approval requests.
-    switch (std.meta.stringToEnum(RequestMethod, method) orelse .execCommandApproval) {
-        .@"item/commandExecution/requestApproval" => {
-            try out.put("decision", native orelse try commandDecision(a, answer, params.get("availableDecisions"), params.get("proposedExecpolicyAmendment")));
-        },
-        .@"item/fileChange/requestApproval" => try out.put("decision", native orelse .{ .string = switch (answer.decision) {
-            .allow => "accept",
-            .allow_session, .allow_always => "acceptForSession",
-            .deny => "decline",
-            .cancel => "cancel",
-        } }),
-        .@"item/permissions/requestApproval" => {
-            if (native) |value| return value;
-            const granted = answer.decision != .deny and answer.decision != .cancel;
-            try out.put("permissions", if (granted) try grantedPermissions(a, params.get("permissions")) else .{ .object = .empty });
-            try out.str("scope", if (answer.decision == .allow_session or answer.decision == .allow_always) "session" else "turn");
-        },
-        else => {
-            const decision: Value = native orelse switch (answer.decision) {
-                .allow => .{ .string = "approved" },
-                .allow_session, .allow_always => .{ .string = "approved_for_session" },
-                .cancel => .{ .string = "abort" },
-                .deny => try agent.json.toValue(a, .{ .denied = .{ .rejection = providerkit.firstOf(&.{ answer.message, "The user denied this action." }) } }),
-            };
-            try out.put("decision", decision);
-        },
-    }
-    return out.value();
-}
-
-/// Sends the answer to an asynchronous question: steered into the running
-/// turn when there is one, otherwise, or when Codex refuses the steer, as
-/// the next turn.
-fn answerAsync(codex: *CodexSession, a: Allocator, pending: *const agent.providerkit.Pending, params: JsonView, response: types.UserInputResponse, diag: ?*Diagnostics) Error!void {
-    lock(codex);
-    _ = codex.translator.async_turns.orderedRemove(pending.id);
-    unlock(codex);
-    if (response.cancelled) return;
-    const titles = params.get("questions").items();
-    var lines: std.ArrayList([]const u8) = .empty;
-    for (titles, 0..) |title, i| {
-        const key = try std.fmt.allocPrint(a, "{d}", .{i});
-        const values = if (response.answers) |map| map.map.get(key) orelse &.{} else &.{};
-        const answer = try std.mem.join(a, ", ", values);
-        if (answer.len == 0) continue;
-        try lines.append(a, if (titles.len == 1) answer else try std.fmt.allocPrint(a, "{s}\n{s}", .{ JsonView.of(title).string(), answer }));
-    }
-    if (lines.items.len == 0) return;
-    const text = try std.mem.join(a, "\n\n", lines.items);
-    const turn_id = codex.env.uuid();
-    const active, const starting = codex.rt().runningTurn();
-    if (!active.isEmpty() and !starting) {
-        codex.submit(.{ .text = text, .delivery = .steer }, turn_id.slice(), diag) catch |e| {
-            if (e != error.SteerRejected) return e;
-            return codex.submit(.{ .text = text }, codex.env.uuid().slice(), diag);
-        };
-        return;
-    }
-    return codex.submit(.{ .text = text }, turn_id.slice(), diag);
-}
-
 test "retry progress" {
     try std.testing.expectEqual([2]u32{ 2, 5 }, retryProgress("Reconnecting... 2/5").?);
     try std.testing.expectEqual([2]u32{ 3, 10 }, retryProgress("attempt 3 / 10 failed").?);
     try std.testing.expect(retryProgress("v1/2x") == null);
     try std.testing.expect(retryProgress("none") == null);
-}
-
-test "answer wire shapes" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const result = try toolResult(a, .{ .content = &.{ .{ .text = "t" }, .{ .type = .image, .media_type = "image/png", .data = "QQ==" } }, .is_error = true });
-    try std.testing.expectEqualStrings(
-        \\{"contentItems":[{"type":"inputText","text":"t"},{"type":"inputImage","imageUrl":"data:image/png;base64,QQ=="}],"success":false}
-    , try agent.json.encodeValue(a, result));
-    const empty = try toolResult(a, .{});
-    try std.testing.expectEqualStrings(
-        \\{"contentItems":[{"type":"inputText","text":""}],"success":true}
-    , try agent.json.encodeValue(a, empty));
-    const denied = try permissionResult(a, "execCommandApproval", JsonView.empty, .{ .decision = .deny }, null);
-    try std.testing.expectEqualStrings(
-        \\{"decision":{"denied":{"rejection":"The user denied this action."}}}
-    , try agent.json.encodeValue(a, denied));
-    const params = JsonView.parseBytes(a,
-        \\{"proposedExecpolicyAmendment":["git","status"]}
-    );
-    const amended = try permissionResult(a, "item/commandExecution/requestApproval", params, .{ .decision = .allow_always }, null);
-    try std.testing.expectEqualStrings(
-        \\{"decision":{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","status"]}}}
-    , try agent.json.encodeValue(a, amended));
-    try std.testing.expectEqualStrings(
-        \\{"id":7,"method":"a\"b","params":{"x":1}}
-    , try nativeRequest(a, "7", "a\"b", agent.json.parseValue(a, "{\"x\":1}").?));
 }

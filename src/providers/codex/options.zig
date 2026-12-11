@@ -66,8 +66,6 @@ pub const SessionOptions = struct {
     /// A model provider from the Codex config. Listing sessions filters by
     /// `Options.config["model_provider"]` instead.
     model_provider: []const u8 = "",
-    /// A service tier such as "flex".
-    service_tier: []const u8 = "",
     /// "auto", "concise", "detailed", or "none".
     reasoning_summary: []const u8 = "",
     personality: []const u8 = "",
@@ -84,7 +82,8 @@ pub const SessionOptions = struct {
     /// Sends output schemas unchanged instead of in OpenAI strict form.
     disable_strict_output_schema: bool = false,
     /// Stops re-sending the last `TurnOptions.additional_context` after
-    /// Codex compacts the context (Codex drops it on compaction).
+    /// Codex compacts the context. Codex before 0.171 drops it on
+    /// compaction; later versions keep it, so it is never re-sent there.
     disable_context_restore: bool = false,
 };
 
@@ -94,10 +93,9 @@ pub const TurnOptions = struct {
     /// {"mode":"plan","settings":{"model":"...","reasoning_effort":null,"developer_instructions":null}}.
     collaboration_mode: ?RawJson = null,
     reasoning_summary: []const u8 = "",
-    /// The service tier for this turn only.
+    /// The service tier for this turn only; `Input.service_tier` sets it
+    /// for this and later turns.
     service_tier: []const u8 = "",
-    /// The service tier for this and later turns.
-    sticky_service_tier: []const u8 = "",
     /// Override the thread settings for this and later turns.
     /// `approval_policy` is a policy name or a granular policy object;
     /// `sandbox_policy` is "read-only", "workspace-write",

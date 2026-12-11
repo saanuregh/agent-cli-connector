@@ -5,6 +5,8 @@ const agent = @import("agent");
 const decode = @import("decode.zig");
 const session_module = @import("session.zig");
 const translate = @import("translate.zig");
+const wire = @import("wire.zig");
+const prompts = @import("prompts.zig");
 const CodexSession = session_module.CodexSession;
 const Allocator = std.mem.Allocator;
 const types = agent.types;
@@ -62,7 +64,7 @@ pub fn setPermissionMode(session: *Session, mode: types.PermissionMode, diag: ?*
     var arena: std.heap.ArenaAllocator = .init(codex.env.gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const permission = session_module.permissionSettings(mode);
+    const permission = wire.permissionSettings(mode);
     var settings: ObjectBuilder = .init(a);
     try settings.strIf("approvalPolicy", permission.approval);
     const policy = codex.resolveSandbox(a, permission.sandbox);
@@ -79,7 +81,7 @@ pub fn setPermissionMode(session: *Session, mode: types.PermissionMode, diag: ?*
     // keeps the thread's developerInstructions (append_system_prompt);
     // setting it would replace Codex's plan-mode instructions (verified
     // against codex-cli 0.163.0).
-    if (plan != was_plan) try settings.put("collaborationMode", try session_module.collaborationMode(a, if (plan) "plan" else "default", model, effort));
+    if (plan != was_plan) try settings.put("collaborationMode", try wire.collaborationMode(a, if (plan) "plan" else "default", model, effort));
     try updateSettings(codex, a, settings, diag);
     const sandbox = if (policy) |value| try agent.json.encodeValue(a, value) else null;
     codex.mutex.lockUncancelable(codex.env.io);
@@ -239,16 +241,25 @@ pub fn call(session: *Session, method: []const u8, params: ?RawJson, a: Allocato
 }
 
 /// Fills the session info's commands with the skills available in the
-/// working directory. Runs as a session task; the session works without
-/// the list.
+/// working directory and the custom prompts in CODEX_HOME/prompts. Runs as
+/// a session task; the session works without the list.
 pub fn loadSkills(codex: *CodexSession) void {
     var arena: std.heap.ArenaAllocator = .init(codex.env.gpa);
     defer arena.deinit();
-    const commands = skillCommands(codex, arena.allocator()) catch |e| {
+    const a = arena.allocator();
+    var commands: std.ArrayList(types.SlashCommand) = .empty;
+    var listed = true;
+    if (skillCommands(codex, a)) |skills| {
+        commands.appendSlice(a, skills) catch return log.err("codex: listing skills failed: out of memory", .{});
+    } else |e| {
         if (e == error.OutOfMemory) return log.err("codex: listing skills failed: out of memory", .{});
-        return log.debug("codex: listing skills failed: {t}", .{e});
-    };
-    codex.updateInfo(.{ .commands = commands });
+        log.debug("codex: listing skills failed: {t}", .{e});
+        listed = false;
+    }
+    const home = prompts.codexHome(codex.env, a, codex.client.opts.env, if (codex.owned) codex.cfg.env else null);
+    const custom = prompts.list(codex.env, a, home);
+    commands.appendSlice(a, custom) catch return log.err("codex: listing custom prompts failed: out of memory", .{});
+    if (listed or custom.len > 0) codex.updateInfo(.{ .commands = commands.items });
 }
 
 fn skillCommands(codex: *CodexSession, a: Allocator) Error![]const types.SlashCommand {
@@ -269,6 +280,37 @@ fn skillCommands(codex: *CodexSession, a: Allocator) Error![]const types.SlashCo
         });
     };
     return commands.items;
+}
+
+/// The catalog's default reasoning effort of `model` from model/list, or of
+/// the catalog's default model when `model` is empty and `any_model` is
+/// set; "" when unknown. Without an effort Codex uses the one in
+/// config.toml, which the model may reject.
+pub fn defaultEffort(codex: *CodexSession, a: Allocator, model: []const u8, any_model: bool) []const u8 {
+    if (model.len == 0 and !any_model) return "";
+    return readDefaultEffort(codex, a, model) catch |e| {
+        log.debug("codex: reading the default reasoning effort failed: {t}", .{e});
+        return "";
+    };
+}
+
+fn readDefaultEffort(codex: *CodexSession, a: Allocator, model: []const u8) Error![]const u8 {
+    var params: ObjectBuilder = .init(a);
+    try params.put("includeHidden", .{ .bool = true });
+    // Bounds the pages read; the catalog fits in one.
+    for (0..10) |_| {
+        const response = try codex.client.callJson(a, "model/list", params.value(), .{ .owner = codex, .timeout_ms = 10_000 }, null);
+        for (response.get("data").items()) |value| {
+            const native = JsonView.of(value);
+            const id = providerkit.firstOf(&.{ native.str("model"), native.str("id") });
+            const wanted = if (model.len > 0) std.mem.eql(u8, id, model) else native.flag("isDefault");
+            if (wanted) return native.str("defaultReasoningEffort");
+        }
+        const cursor = response.str("nextCursor");
+        if (cursor.len == 0) break;
+        try params.str("cursor", cursor);
+    }
+    return "";
 }
 
 /// sandbox_workspace_write from config/read as a native workspace-write

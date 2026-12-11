@@ -19,6 +19,8 @@ pub const Extra = struct {
     /// An agent message with questions answered by a later user message.
     is_async: bool = false,
     questions: []const AsyncQuestion = &.{},
+    /// The agent message's moderation record, when Codex moderated it.
+    moderation: ?agent.json.RawJson = null,
 };
 
 pub const AsyncQuestion = struct { title: []const u8, options: []const []const u8 };
@@ -124,7 +126,18 @@ pub fn threadItem(a: Allocator, thread_item: JsonView) Allocator.Error!Converted
             item.text = thread_item.str("review");
         },
     }
+    applyTimes(item, thread_item.int("startedAtMs"), thread_item.int("completedAtMs"));
     return out;
+}
+
+/// Fills the item's start and completion times where they are unknown, and
+/// a tool call's duration from them when the call reports none.
+pub fn applyTimes(item: *types.Item, started_at_ms: i64, completed_at_ms: i64) void {
+    if (item.started_at_ms == 0 and started_at_ms > 0) item.started_at_ms = started_at_ms;
+    if (item.completed_at_ms == 0 and completed_at_ms > 0) item.completed_at_ms = completed_at_ms;
+    if (item.tool) |*call| if (call.duration_ms == 0 and item.started_at_ms > 0 and item.completed_at_ms > item.started_at_ms) {
+        call.duration_ms = item.completed_at_ms - item.started_at_ms;
+    };
 }
 
 fn agentMessage(a: Allocator, thread_item: JsonView, out: *Converted) Allocator.Error!void {
@@ -138,6 +151,8 @@ fn agentMessage(a: Allocator, thread_item: JsonView, out: *Converted) Allocator.
         try questions.append(a, .{ .title = question.str("title"), .options = try question.get("options").strings(a) });
     }
     out.extra.questions = questions.items;
+    const moderation = thread_item.get("moderation");
+    if (moderation.flag("moderated")) out.extra.moderation = try moderation.raw(a);
 }
 
 fn commandExecution(a: Allocator, thread_item: JsonView, item: *types.Item) Allocator.Error!void {
@@ -265,6 +280,8 @@ fn imageGeneration(a: Allocator, thread_item: JsonView, item: *types.Item) Alloc
         call.images = try a.dupe(types.Image, &.{.{ .path = call.path }});
     } else if (result.len > 0 and validBase64(result)) {
         call.images = try a.dupe(types.Image, &.{.{ .media_type = "image/png", .data = result }});
+    } else if (thread_item.str("fileId").len > 0) {
+        call.images = try a.dupe(types.Image, &.{.{ .file_id = thread_item.str("fileId") }});
     }
     item.status = itemStatus(thread_item.str("status"));
     const failure = thread_item.get("failure");
@@ -515,9 +532,10 @@ pub fn mergeObject(a: Allocator, old: ?Value, update: Value) Allocator.Error!Val
 // ---------------------------------------------------------------- errors
 
 /// The name of a codexErrorInfo: a string, or the key of a single-key
-/// object.
+/// object. "unauthorized" becomes the uniform code "auth_required".
 pub fn errorCode(a: Allocator, info: JsonView) []const u8 {
     const value = info.v orelse return "";
+    if (value == .string and eql(value.string, "unauthorized")) return types.error_code.auth_required;
     return switch (value) {
         .null => "",
         .string => |s| s,
@@ -553,6 +571,17 @@ pub fn requestKey(a: Allocator, id: JsonView) []const u8 {
         .string, .number_string => |s| s,
         else => agent.json.encodeValue(a, value) catch "",
     };
+}
+
+/// A hook run's output entries, with its status message last.
+pub fn hookEntries(a: Allocator, run: JsonView) Allocator.Error![]const types.HookEntry {
+    var out: std.ArrayList(types.HookEntry) = .empty;
+    for (run.get("entries").items()) |value| {
+        const entry = JsonView.of(value);
+        try out.append(a, .{ .kind = std.meta.stringToEnum(types.HookEntryKind, entry.str("kind")) orelse .other, .text = entry.str("text") });
+    }
+    if (run.str("statusMessage").len > 0) try out.append(a, .{ .text = run.str("statusMessage") });
+    return out.items;
 }
 
 pub fn hookOutcome(status: []const u8) types.HookOutcome {
