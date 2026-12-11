@@ -79,6 +79,47 @@ pub fn requireForkId(cfg: types.Config, diag: ?*errors.Diagnostics) errors.Error
     if (cfg.fork) |f| if (f.id.len == 0) return errors.fail(diag, .invalid_params, "config.fork.id is empty", .{});
 }
 
+/// Fails unless a continuation (`Input.continuation`) is valid: no text or
+/// parts, queue delivery (`invalid_params`), and a harness with
+/// `continue_turn` (`unsupported`).
+pub fn checkContinuation(in: types.Input, capabilities: types.Capabilities, harness: []const u8, diag: ?*errors.Diagnostics) errors.Error!void {
+    if (!in.continuation) return;
+    if (in.text.len > 0 or in.parts.len > 0) return errors.fail(diag, .invalid_params, "a continuation has no text or parts", .{});
+    if (in.delivery != .queue) return errors.fail(diag, .invalid_params, "a continuation needs queue delivery", .{});
+    if (!capabilities.continue_turn) return errors.unsupported(diag, harness, "continue_turn");
+}
+
+/// Whether the session's title or first or last prompt contains `query`,
+/// ignoring case (`ListSessionsOptions.query`). An empty query matches
+/// every session.
+pub fn matchesQuery(summary: types.SessionSummary, query: []const u8) bool {
+    if (query.len == 0) return true;
+    for ([_][]const u8{ summary.title, summary.first_prompt, summary.last_prompt }) |text| {
+        if (std.ascii.findIgnoreCase(text, query) != null) return true;
+    }
+    return false;
+}
+
+test matchesQuery {
+    const summary: types.SessionSummary = .{ .id = "parser-1", .title = "Fix Bug", .first_prompt = "look at the PARSER", .last_prompt = "ship it", .cwd = "/src/lexer" };
+    try std.testing.expect(matchesQuery(summary, ""));
+    try std.testing.expect(matchesQuery(summary, "fix bug"));
+    try std.testing.expect(matchesQuery(summary, "parser"));
+    try std.testing.expect(matchesQuery(summary, "SHIP"));
+    try std.testing.expect(!matchesQuery(summary, "lexer"));
+    try std.testing.expect(!matchesQuery(summary, "parser-1"));
+    try std.testing.expect(!matchesQuery(.{}, "x"));
+}
+
+test checkContinuation {
+    const caps: types.Capabilities = .{ .continue_turn = true };
+    try checkContinuation(.{ .text = "hi" }, .{}, "h", null);
+    try checkContinuation(.{ .continuation = true }, caps, "h", null);
+    try std.testing.expectError(error.InvalidParams, checkContinuation(.{ .continuation = true, .text = "hi" }, caps, "h", null));
+    try std.testing.expectError(error.InvalidParams, checkContinuation(.{ .continuation = true, .delivery = .steer }, caps, "h", null));
+    try std.testing.expectError(error.Unsupported, checkContinuation(.{ .continuation = true }, .{}, "h", null));
+}
+
 /// The stored session `cfg` continues or copies; empty for a new session.
 pub fn storedSessionId(cfg: types.Config) []const u8 {
     return if (cfg.fork) |f| f.id else cfg.resume_id;

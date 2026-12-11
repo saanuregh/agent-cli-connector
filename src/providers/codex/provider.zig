@@ -45,6 +45,7 @@ pub fn capabilities(opts: Options) types.Capabilities {
         .reasoning_stream = true,
         .images = true,
         .steer = true,
+        .continue_turn = true,
         .queue = true,
         .set_model = true,
         .set_effort = true,

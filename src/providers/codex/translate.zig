@@ -55,6 +55,10 @@ pub const Translator = struct {
     schema_turns: IdMap(void) = .empty,
     /// Set from before turn/start is sent until its turn is accepted.
     start_pending: bool = false,
+    /// The turn/start in flight is a continuation, which records no user
+    /// message; once it answered, `continuation_turn` is its turn.
+    start_continuation: bool = false,
+    continuation_turn: Id = .{},
     final_text: IdMap([]u8) = .empty,
     /// Started main-thread items, in start order.
     items: IdMap(*StoredItem) = .empty,
@@ -153,11 +157,13 @@ fn appendBounded(gpa: Allocator, list: *std.ArrayList(Id), id: []const u8, max: 
 // ---------------------------------------------------------------- starts
 
 /// Records, before turn/start is sent, whether the turn asks for an output
-/// schema: Codex can start and finish the turn before the reply arrives.
-pub fn beginStart(codex: *CodexSession, has_schema: bool) void {
+/// schema and whether it is a continuation: Codex can start and finish the
+/// turn before the reply arrives.
+pub fn beginStart(codex: *CodexSession, has_schema: bool, continuation: bool) void {
     lock(codex);
     defer unlock(codex);
     codex.translator.start_schema = has_schema;
+    codex.translator.start_continuation = continuation;
     codex.translator.start_pending = true;
 }
 
@@ -170,6 +176,8 @@ pub fn endStart(codex: *CodexSession, turn: []const u8) void {
     if (translator.start_schema and turn.len > 0) translator.schema_turns.put(codex.env.gpa, .of(turn), {}) catch
         outOfMemory("recording a turn's output schema");
     translator.start_schema = false;
+    if (translator.start_continuation and turn.len > 0) translator.continuation_turn = .of(turn);
+    translator.start_continuation = false;
     // A started turn stays pending until the runtime knows its ID.
     if (turn.len == 0) translator.start_pending = false;
 }
@@ -475,7 +483,9 @@ fn turnStarted(codex: *CodexSession, id: []const u8, raw: RawJson) void {
     // turn itself, such as for a compaction.
     const own = id.len > 0 and !translator.start_pending and !codex.rt().knowsTurn(id);
     const origin: []const u8 = if (!own) "" else if (codex.compacting) "compaction" else "codex";
-    if (!own and id.len > 0) translator.prompt_pending.put(gpa, .of(id), {}) catch outOfMemory("tracking a turn's prompt");
+    // A continuation has no prompt to drop.
+    const continuation = (translator.start_pending and translator.start_continuation) or translator.continuation_turn.eql(id);
+    if (!own and id.len > 0 and !continuation) translator.prompt_pending.put(gpa, .of(id), {}) catch outOfMemory("tracking a turn's prompt");
     // This turn is the start's, and runStarted below gives the runtime its
     // ID. Clearing the start here, not only when the caller's task handles
     // the turn/start reply, keeps a turn Codex starts right after it from

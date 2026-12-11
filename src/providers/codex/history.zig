@@ -56,7 +56,7 @@ pub fn listSessions(ptr: *anyopaque, a: Allocator, opts: types.ListSessionsOptio
             if (seen.contains(.of(summary.id))) continue;
             try seen.put(a, .of(summary.id), {});
             added += 1;
-            if (!matches(summary, opts.query)) continue;
+            if (!providerkit.matchesQuery(summary, opts.query)) continue;
             matched += 1;
             if (matched <= opts.offset) continue;
             // Codex reports no archived flag; the list holds one kind.
@@ -68,16 +68,6 @@ pub fn listSessions(ptr: *anyopaque, a: Allocator, opts: types.ListSessionsOptio
         cursor = response.str("nextCursor");
         if (added == 0 or cursor.len == 0) return out.items;
     }
-}
-
-/// Whether the title or the first or last prompt contains `query`,
-/// ignoring case. An empty query matches every thread.
-fn matches(summary: types.SessionSummary, query: []const u8) bool {
-    if (query.len == 0) return true;
-    for ([_][]const u8{ summary.title, summary.first_prompt, summary.last_prompt }) |text| {
-        if (decode.containsIgnoreCase(text, query)) return true;
-    }
-    return false;
 }
 
 /// Archives a thread with thread/archive, or restores it with

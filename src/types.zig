@@ -306,6 +306,10 @@ pub const Input = struct {
     /// `Item.input_turn_id`.
     turn_id: []const u8 = "",
     delivery: Delivery = .queue,
+    /// Continue where the conversation stopped without a new user message;
+    /// requires no text or parts and queue delivery
+    /// (`Capabilities.continue_turn`).
+    continuation: bool = false,
     /// Switch model from this turn on.
     model: []const u8 = "",
     effort: Effort = "",

@@ -182,6 +182,7 @@ pub const Session = struct {
     /// the input is queued, steered into it, or interrupts it.
     pub fn send(s: *Session, in: types.Input, diag: ?*Diagnostics) Error!Turn {
         try checkId(in.turn_id, diag);
+        try providerkit.checkContinuation(in, s.capabilities, s.rt.harness, diag);
         try s.rt.ensureOpen(diag);
         const turn: Id = if (in.turn_id.len > 0) .of(in.turn_id) else s.rt.env.uuid();
         if (s.rt.knowsTurn(turn.slice())) return errors.fail(diag, .invalid_params, "turn ID {s} is in use", .{turn.slice()});

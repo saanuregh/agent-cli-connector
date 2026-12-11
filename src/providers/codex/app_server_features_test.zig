@@ -1,7 +1,8 @@
 //! Behavior tests of session and provider features against the scripted
 //! app-server of app_server_test.zig: background terminals as tasks,
-//! rewind of legacy threads, goals, sign-in and the provider event stream,
-//! provider rate limits, and archived and searched session lists.
+//! continuations, rewind of legacy threads, goals, sign-in and the provider
+//! event stream, provider rate limits, and archived and searched session
+//! lists.
 const std = @import("std");
 const agent = @import("agent");
 const root = @import("root.zig");
@@ -234,4 +235,28 @@ test "a thread without turns has no subagents" {
     const provider = try root.create(fixture.env, .{ .path = fixture.path });
     defer provider.deinit();
     try std.testing.expectEqual(@as(usize, 0), (try provider.listSubagents(a, "empty1", .{}, null)).len);
+}
+
+test "a continuation starts a turn without input, and one interrupted early is not a dropped prompt" {
+    try skipOnWindows();
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    const provider = try root.create(fixture.env, .{ .path = fixture.path });
+    defer provider.deinit();
+    try std.testing.expect(provider.capabilities().continue_turn);
+    const session = try provider.start(.{}, null);
+    defer session.deinit();
+    try std.testing.expectError(error.InvalidParams, session.send(.{ .continuation = true, .text = "go on" }, null));
+    try std.testing.expectError(error.InvalidParams, session.send(.{ .continuation = true, .delivery = .steer }, null));
+
+    const turn = try session.send(.{ .continuation = true }, null);
+    (try waitFor(session, .turn_started)).destroy();
+    try turn.interrupt(null);
+    const result = try turn.wait(a, timeout, null);
+    try std.testing.expectEqual(types.TurnStatus.interrupted, result.status);
+    try std.testing.expectEqualStrings(types.error_code.interrupted, result.@"error".?.code);
+    const starts = try fixture.linesWith("wire.log", "\"turn/start\"");
+    try std.testing.expectEqual(@as(usize, 1), starts.len);
+    try std.testing.expect(std.mem.indexOf(u8, starts[0], "\"input\":[]") != null);
 }

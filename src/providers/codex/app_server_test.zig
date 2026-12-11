@@ -22,6 +22,7 @@ const types = agent.types;
 /// "bgterm" leaves background terminal pty-5 running until it is
 /// terminated; "spawn" leaves subagent thread ch1 running, which ends 0.5 s
 /// after its interrupt. A ChatGPT sign-in completes 0.3 s after it starts.
+/// A turn without input (a continuation) runs like "drop".
 const script =
     \\#!/bin/sh
     \\dir=$(dirname "$0")
@@ -70,7 +71,7 @@ const script =
     \\        *'"hist1"'*) r='{"thread":{"id":"hist1","turns":[{"id":"t1","status":"completed","items":[{"type":"commandExecution","id":"c1","command":"ls","cwd":"/w","status":"completed","startedAtMs":1000,"completedAtMs":1600}]}]}}';;
     \\        *) r='{"thread":{"id":"th1","historyMode":"legacy"}}';;
     \\      esac;;
-    \\    turn/start) turn=$((turn+1)); mode=$(printf '%s' "$l" | sed -n 's/.*"text":"\([a-z]*\).*/\1/p'); r='{"turn":{"id":"tu'"$turn"'","status":"inProgress","items":[]}}';;
+    \\    turn/start) turn=$((turn+1)); mode=$(printf '%s' "$l" | sed -n 's/.*"text":"\([a-z]*\).*/\1/p'); case "$l" in *'"input":[]'*) mode=drop;; esac; r='{"turn":{"id":"tu'"$turn"'","status":"inProgress","items":[]}}';;
     \\    turn/steer) r='{"turnId":"tu'"$turn"'"}';;
     \\    turn/interrupt)
     \\      r='{}'

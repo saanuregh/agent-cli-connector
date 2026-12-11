@@ -172,7 +172,7 @@ fn listModels(_: *anyopaque, a: Allocator, opts: types.ListModelsOptions, _: ?*D
 }
 
 /// The stored sessions newest first, filtered by `archived`, `cwd`, and
-/// `query` (a case-insensitive part of the ID, title, or cwd).
+/// `query` (`kit.matchesQuery`).
 fn listSessions(ptr: *anyopaque, a: Allocator, opts: types.ListSessionsOptions, _: ?*Diagnostics) errors.Error![]const types.SessionSummary {
     const p = Provider.of(ptr);
     const io = p.env.io;
@@ -187,7 +187,7 @@ fn listSessions(ptr: *anyopaque, a: Allocator, opts: types.ListSessionsOptions, 
         const sum = p.stored.items[i].value;
         if (sum.archived != opts.archived) continue;
         if (opts.cwd.len > 0 and !std.mem.eql(u8, sum.cwd, opts.cwd)) continue;
-        if (opts.query.len > 0 and !matches(sum, opts.query)) continue;
+        if (!kit.matchesQuery(sum, opts.query)) continue;
         if (skipped < opts.offset) {
             skipped += 1;
             continue;
@@ -195,13 +195,6 @@ fn listSessions(ptr: *anyopaque, a: Allocator, opts: types.ListSessionsOptions, 
         try out.append(a, try kit.clone(types.SessionSummary, a, sum));
     }
     return out.toOwnedSlice(a);
-}
-
-fn matches(sum: types.SessionSummary, query: []const u8) bool {
-    for ([_][]const u8{ sum.id, sum.title, sum.cwd }) |field| {
-        if (std.ascii.findIgnoreCase(field, query) != null) return true;
-    }
-    return false;
 }
 
 fn deleteSession(ptr: *anyopaque, session_id: []const u8, _: types.StoredSessionOptions, diag: ?*Diagnostics) errors.Error!void {

@@ -488,7 +488,7 @@ pub const CodexSession = struct {
         // Encoded before the start, so nothing fails between endStart and
         // accepted, which clears the start in flight.
         const sandbox: ?[]const u8 = if (params.map.get("sandboxPolicy")) |policy| (if (policy == .object) try agent.json.encodeValue(a, policy) else null) else null;
-        translate.beginStart(codex, params.has("outputSchema"));
+        translate.beginStart(codex, params.has("outputSchema"), in.continuation);
         // Once sent, the start is not abandoned: Codex may already run the
         // turn, and a later start could be mistaken for it.
         const response = codex.client.callJson(a, "turn/start", params.value(), .{ .owner = codex, .timeout_ms = start_timeout_ms }, diag) catch |e| {
@@ -618,7 +618,8 @@ fn send(session: *Session, in: types.Input, turn_id: []const u8, diag: ?*Diagnos
     var arena: std.heap.ArenaAllocator = .init(codex.env.gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    if ((try in.allParts(a)).len == 0) return errors.fail(diag, .invalid_params, "codex: input has no content", .{});
+    // A continuation, checked by Session.send, is a turn without input.
+    if (!in.continuation and (try in.allParts(a)).len == 0) return errors.fail(diag, .invalid_params, "codex: input has no content", .{});
     _ = try providerkit.options(options.TurnOptions, a, name, in.provider_options, diag);
     return codex.submit(in, turn_id, diag);
 }
