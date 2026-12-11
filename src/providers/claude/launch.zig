@@ -17,6 +17,7 @@ const options = @import("options.zig");
 const control = @import("control.zig");
 const permissions = @import("permissions.zig");
 const session_mod = @import("session.zig");
+const initialize = @import("initialize.zig");
 const ClaudeSession = session_mod.ClaudeSession;
 const name = @import("root.zig").name;
 
@@ -34,8 +35,11 @@ pub const drops_turn_rejected_text = "Resume rejected by --resume-drops-turn:";
 /// The error code launch reports for that refusal.
 pub const drops_turn_rejected_code = "resume_drops_turn_rejected";
 
-/// Hook events the effort hooks observe, in callback ID order.
-pub const effort_hook_events = [_][]const u8{ "PostToolUse", "PreToolUse", "SubagentStop" };
+/// Built-in tools allowed at launch in read_only, so reads outside the
+/// working directory are not refused.
+const read_only_tools = [_][]const u8{ "Read", "Glob", "Grep" };
+/// Bounds mcp_set_servers, which waits for every server to connect.
+const set_mcp_servers_timeout_ms = 90_000;
 
 pub const Init = struct {
     /// The initialize response.
@@ -49,7 +53,11 @@ pub const Init = struct {
 /// mcp_set_servers when needed. A provisional process does not end the
 /// session when it exits; a rewind restart adopts it once it worked.
 pub fn launch(claude: *ClaudeSession, a: Allocator, cfg: types.Config, session_options: options.SessionOptions, session_id: []const u8, provisional: bool, diag: ?*Diagnostics) errors.Error!Init {
-    const argv = try buildArgs(claude, a, cfg, session_options, session_id, diag);
+    // The probe runs the local CLI; behind a command prefix the session may
+    // run another one, so it keeps the command-line delivery every version reads.
+    const version = if (cfg.command_prefix.len > 0) "" else try claude.provider.version_probe.get(claude.provider, a);
+    const values = try initialize.pickValues(a, cfg, session_options, .of(version), diag);
+    const argv = try buildArgs(claude, a, cfg, session_options, session_id, values, diag);
     var unset: std.ArrayList([]const u8) = .empty;
     try unset.appendSlice(a, &parent_session_env);
     try unset.appendSlice(a, &sdk_unset_env);
@@ -75,7 +83,7 @@ pub fn launch(claude: *ClaudeSession, a: Allocator, cfg: types.Config, session_o
         return claude.rt().closedError(diag);
     }
 
-    const request = RawJson.of(try initializeRequest(claude, a, cfg, session_options));
+    const request = RawJson.of(try initialize.request(claude, a, cfg, session_options, values));
     const raw = control.control(claude, a, "initialize", request, .{ .timeout_ms = claude.provider.startupTimeoutMs() }, diag) catch |e| {
         const translator = next.translator;
         const exit = next.exitError();
@@ -94,6 +102,7 @@ pub fn launch(claude: *ClaudeSession, a: Allocator, cfg: types.Config, session_o
         return e;
     };
     try claude.setInitRaw(raw);
+    try initialize.checkApplied(claude, a, values, session_options, JsonView.parseBytes(a, raw), diag);
     var applied: []const u8 = "";
     if (!claude.skip_applied_effort) {
         // The CLI reports its effort only when a turn starts; its settings
@@ -103,7 +112,7 @@ pub fn launch(claude: *ClaudeSession, a: Allocator, cfg: types.Config, session_o
             applied = JsonView.parseBytes(a, settings).get("applied").str("effort");
         } else |_| {}
     }
-    try registerMcpServers(claude, a, cfg, session_options, diag);
+    if (!values.delivery.mcp_servers) try registerMcpServers(claude, a, cfg, session_options, diag);
     return .{ .raw = raw, .applied_effort = applied };
 }
 
@@ -121,13 +130,13 @@ fn registerMcpServers(claude: *ClaudeSession, a: Allocator, cfg: types.Config, s
     const failures = JsonView.parseBytes(a, raw).get("errors").object() orelse return;
     for (try kit.sortedKeys(a, failures.keys())) |k| {
         const message = try std.fmt.allocPrint(a, "{s}: {s}", .{ k, JsonView.of(failures.get(k)).string() });
-        claude.emit(.{ .payload = .{ .notice = .{ .level = .warning, .code = "mcp_server_failed", .message = message } } });
+        claude.emit(.{ .payload = .{ .notice = .{ .level = .warning, .code = types.notice_code.mcp_server_failed, .message = message } } });
     }
 }
 
 /// Replaces the dynamically added MCP servers (`servers` in the CLI's
-/// config shape). The in-process host tool server stays registered with its
-/// tool policies and timeout.
+/// config shape), waiting at most 90 s for them to connect. The in-process
+/// host tool server stays registered with its tool policies and timeout.
 pub fn setMcpServers(claude: *ClaudeSession, a: Allocator, servers_in: Value, diag: ?*Diagnostics) errors.Error![]const u8 {
     var servers = servers_in;
     if (claude.tools) |tools| {
@@ -141,18 +150,18 @@ pub fn setMcpServers(claude: *ClaudeSession, a: Allocator, servers_in: Value, di
     }
     var payload: ObjectBuilder = .init(a);
     try payload.put("servers", servers);
-    return control.control(claude, a, "mcp_set_servers", try payload.toRaw(), .{}, diag);
+    return control.control(claude, a, "mcp_set_servers", try payload.toRaw(), .{ .timeout_ms = set_mcp_servers_timeout_ms }, diag);
 }
 
 fn flag(a: Allocator, flag_name: []const u8, value: []const u8) Allocator.Error![]const u8 {
     return std.fmt.allocPrint(a, "--{s}={s}", .{ flag_name, value });
 }
 
-fn allSkills(skills: []const []const u8) bool {
+pub fn allSkills(skills: []const []const u8) bool {
     return skills.len == 1 and eql(skills[0], "all");
 }
 
-pub fn buildArgs(claude: *ClaudeSession, a: Allocator, cfg: types.Config, session_options: options.SessionOptions, session_id: []const u8, diag: ?*Diagnostics) errors.Error![]const []const u8 {
+fn buildArgs(claude: *ClaudeSession, a: Allocator, cfg: types.Config, session_options: options.SessionOptions, session_id: []const u8, values: initialize.Values, diag: ?*Diagnostics) errors.Error![]const []const u8 {
     var args: std.ArrayList([]const u8) = .empty;
     try args.append(a, claude.provider.path());
     try args.appendSlice(a, &.{ "--output-format", "stream-json", "--verbose", "--input-format", "stream-json" });
@@ -183,14 +192,17 @@ pub fn buildArgs(claude: *ClaudeSession, a: Allocator, cfg: types.Config, sessio
     if (session_options.no_permission_prompts) try args.append(a, try flag(a, "permission-prompts", "none"));
     if (kit.storedSessionId(cfg).len > 0) try args.append(a, try flag(a, "resume", kit.storedSessionId(cfg)));
 
+    const read_only = eql(cfg.permission_mode, types.permission_mode.read_only);
     var allowed: std.ArrayList([]const u8) = .empty;
     try allowed.appendSlice(a, cfg.allowed_tools);
+    if (read_only) try allowed.appendSlice(a, &read_only_tools);
     if (cfg.mcp_servers) |servers| {
         for (try kit.sortedKeys(a, servers.map.keys())) |k| for (servers.map.get(k).?.approved_tools) |tool| {
             try allowed.append(a, try std.fmt.allocPrint(a, "mcp__{s}__{s}", .{ k, tool }));
         };
     }
-    if (claude.tools) |server| for (cfg.tools) |tool| if (!tool.needs_approval) {
+    // In read_only, dontAsk refuses the host tools left out here.
+    if (claude.tools) |server| for (cfg.tools) |tool| if (!tool.needs_approval and (!read_only or tool.read_only)) {
         try allowed.append(a, try std.fmt.allocPrint(a, "mcp__{s}__{s}", .{ server.name, tool.name }));
     };
     if (session_options.skills) |skills| {
@@ -199,20 +211,17 @@ pub fn buildArgs(claude: *ClaudeSession, a: Allocator, cfg: types.Config, sessio
         } else for (skills) |skill| try allowed.append(a, try std.fmt.allocPrint(a, "Skill({s})", .{skill}));
     }
     if (allowed.items.len > 0) try args.append(a, try flag(a, "allowedTools", try std.mem.join(a, ",", allowed.items)));
-    if (cfg.disallowed_tools.len > 0) try args.append(a, try flag(a, "disallowedTools", try std.mem.join(a, ",", cfg.disallowed_tools)));
+    if (cfg.disallowed_tools.len > 0 and !values.disallowed_tools) try args.append(a, try flag(a, "disallowedTools", try std.mem.join(a, ",", cfg.disallowed_tools)));
     if (session_options.builtin_tools) |tools| try args.append(a, try flag(a, "tools", try std.mem.join(a, ",", tools)));
     const servers = try mcpConfig(a, cfg.mcp_servers);
-    if (servers.object.count() > 0 and !mcpViaControl(cfg, session_options)) {
+    if (servers.object.count() > 0 and !values.delivery.mcp_servers and !mcpViaControl(cfg, session_options)) {
         var wrap: ObjectBuilder = .init(a);
         try wrap.put("mcpServers", servers);
         try args.appendSlice(a, &.{ "--mcp-config", try agent.json.encodeValue(a, wrap.value()) });
     }
     if (session_options.setting_sources) |sources| try args.append(a, try flag(a, "setting-sources", try std.mem.join(a, ",", sources)));
     if (session_options.strict_mcp_config) try args.append(a, "--strict-mcp-config");
-    if (cfg.permission_mode.len > 0) {
-        const native = permissions.nativeMode(cfg.permission_mode) orelse return errors.unsupported(diag, name, "permission mode read_only");
-        try args.append(a, try flag(a, "permission-mode", native));
-    }
+    if (cfg.permission_mode.len > 0) try args.append(a, try flag(a, "permission-mode", permissions.nativeMode(cfg.permission_mode)));
     if (claude.bypassAllowed(cfg, session_options)) try args.append(a, "--allow-dangerously-skip-permissions");
     if (session_options.fallback_model.len > 0) {
         if (eql(session_options.fallback_model, cfg.model)) return errors.fail(diag, .invalid_params, "claude: fallback_model must differ from model", .{});
@@ -221,16 +230,28 @@ pub fn buildArgs(claude: *ClaudeSession, a: Allocator, cfg: types.Config, sessio
     if (session_options.include_hook_events) try args.append(a, "--include-hook-events");
     if (!session_options.no_partial_messages) try args.append(a, "--include-partial-messages");
     if (session_options.project_config_root.len > 0) try args.append(a, try flag(a, "project-config-root", session_options.project_config_root));
-    for (cfg.additional_directories) |dir| try args.append(a, try flag(a, "add-dir", dir));
+    if (!values.additional_directories) for (cfg.additional_directories) |dir| try args.append(a, try flag(a, "add-dir", dir));
     for (session_options.plugins) |plugin| try args.append(a, try flag(a, if (plugin.skip_mcp_discovery) "plugin-dir-no-mcp" else "plugin-dir", plugin.path));
     if (cfg.fork != null) try args.append(a, "--fork-session");
     if (session_options.resume_session_at.len > 0) try args.append(a, try flag(a, "resume-session-at", session_options.resume_session_at));
     if (session_options.resume_drops_turn.len > 0) try args.append(a, try flag(a, "resume-drops-turn", session_options.resume_drops_turn));
     if (cfg.resume_id.len == 0) try args.append(a, try flag(a, "session-id", session_id));
     if (cfg.ephemeral) try args.append(a, "--no-session-persistence");
-    if (session_options.managed_settings) |managed| try args.appendSlice(a, &.{ "--managed-settings", try settingsArg(a, managed) });
-    const settings = try mergedSettings(a, session_options.settings, session_options.sandbox, diag);
-    if (settings.len > 0) try args.appendSlice(a, &.{ "--settings", settings });
+    if (values.any()) try args.append(a, "--await-initialize");
+    if (values.fieldCount() > 0) {
+        var fields: std.ArrayList([]const u8) = .empty;
+        if (values.settings != null) try fields.append(a, "settings");
+        if (values.disallowed_tools) try fields.append(a, "disallowedTools");
+        if (values.additional_directories) try fields.append(a, "additionalDirectories");
+        try args.append(a, try flag(a, "initialize-fields", try std.mem.join(a, ",", fields.items)));
+    }
+    if (values.managed_settings != null) {
+        try args.append(a, "--managed-settings-in-initialize");
+    } else if (session_options.managed_settings) |managed| try args.appendSlice(a, &.{ "--managed-settings", try settingsArg(a, managed) });
+    if (values.settings == null) {
+        const settings = try mergedSettings(a, session_options.settings, session_options.sandbox, diag);
+        if (settings.len > 0) try args.appendSlice(a, &.{ "--settings", settings });
+    }
     try args.appendSlice(a, claude.provider.options.extra_args);
     try args.appendSlice(a, session_options.extra_args);
     return args.items;
@@ -238,7 +259,7 @@ pub fn buildArgs(claude: *ClaudeSession, a: Allocator, cfg: types.Config, sessio
 
 /// A settings value as a flag argument: a JSON string is a file path or
 /// inline JSON and passes as is; anything else is encoded.
-fn settingsArg(a: Allocator, raw: RawJson) Allocator.Error![]const u8 {
+pub fn settingsArg(a: Allocator, raw: RawJson) Allocator.Error![]const u8 {
     const value = agent.json.valueOf(a, raw) orelse .null;
     if (value == .string) return value.string;
     return raw.bytes;
@@ -247,7 +268,7 @@ fn settingsArg(a: Allocator, raw: RawJson) Allocator.Error![]const u8 {
 /// Combines the settings option with the sandbox option the way the
 /// TypeScript SDK does: the sandbox block is merged into inline settings; a
 /// settings file path cannot be combined with it.
-fn mergedSettings(a: Allocator, settings: ?RawJson, sandbox: ?RawJson, diag: ?*Diagnostics) errors.Error![]const u8 {
+pub fn mergedSettings(a: Allocator, settings: ?RawJson, sandbox: ?RawJson, diag: ?*Diagnostics) errors.Error![]const u8 {
     const sandbox_raw = sandbox orelse return if (settings) |raw| try settingsArg(a, raw) else "";
     var merged_settings: ObjectBuilder = .init(a);
     if (settings) |raw| {
@@ -292,6 +313,12 @@ pub fn mcpConfig(a: Allocator, servers: ?std.json.ArrayHashMap(types.McpServer))
                 try entry.str("type", @tagName(transport));
                 try entry.str("url", server.url);
                 if (server.headers) |headers| if (headers.map.count() > 0) try entry.put("headers", try kit.stringMapValue(a, headers));
+                if (server.oauth) |oauth| {
+                    var client: ObjectBuilder = .init(a);
+                    try client.str("clientId", oauth.client_id);
+                    try client.strIf("clientSecret", oauth.client_secret);
+                    try entry.put("oauth", client.value());
+                }
                 if (server.approved_tools.len > 0) {
                     var policies: std.json.Array = .init(a);
                     for (server.approved_tools) |tool| try policies.append(try toolPolicy(a, tool, "always_allow"));
@@ -317,8 +344,9 @@ fn toolPolicy(a: Allocator, tool: []const u8, policy: []const u8) Allocator.Erro
 }
 
 /// Whether `cfg.mcp_servers` are registered with mcp_set_servers instead of
-/// --mcp-config: when asked for, and whenever a server has values that may
-/// be secrets, which other local users could read from the command line.
+/// --mcp-config, on a CLI that cannot read them from initialize: when asked
+/// for, and whenever a server has values that may be secrets, which other
+/// local users could read from the command line.
 pub fn mcpViaControl(cfg: types.Config, session_options: options.SessionOptions) bool {
     if (session_options.mcp_via_control) return true;
     const map = cfg.mcp_servers orelse return false;
@@ -326,7 +354,7 @@ pub fn mcpViaControl(cfg: types.Config, session_options: options.SessionOptions)
         if (server.disabled) continue;
         const has_headers = if (server.headers) |h| h.map.count() > 0 else false;
         const has_env = if (server.env) |e| e.map.count() > 0 else false;
-        if (has_headers or has_env or server.args.len > 0 or urlMayHoldSecret(server.url)) return true;
+        if (has_headers or has_env or server.oauth != null or server.args.len > 0 or urlMayHoldSecret(server.url)) return true;
     }
     return false;
 }
@@ -368,6 +396,11 @@ fn buildEnv(claude: *ClaudeSession, a: Allocator, cfg: types.Config, session_opt
         startup = @max(startup, server.startup_timeout_ms);
     };
     if (startup > 0) try env.map.put(a, "MCP_TIMEOUT", try std.fmt.allocPrint(a, "{d}", .{startup}));
+    // A resumed session's first request otherwise goes out before its MCP
+    // servers connect, and the model is told they disconnected.
+    if (kit.storedSessionId(cfg).len > 0 and kit.getEnv(claude.env(), "MCP_CONNECTION_NONBLOCKING") == null) {
+        try env.map.put(a, "MCP_CONNECTION_NONBLOCKING", "0");
+    }
     if (session_options.tool_config) |tool_config| {
         const format = JsonView.parseBytes(a, tool_config.bytes).get("askUserQuestion").str("previewFormat");
         if (format.len > 0) try env.map.put(a, "CLAUDE_CODE_QUESTION_PREVIEW_FORMAT", format);
@@ -380,51 +413,4 @@ fn buildEnv(claude: *ClaudeSession, a: Allocator, cfg: types.Config, session_opt
 fn putAll(a: Allocator, env: *types.StringMap, extra: ?types.StringMap) Allocator.Error!void {
     const map = extra orelse return;
     for (map.map.keys(), map.map.values()) |k, v| try env.map.put(a, k, v);
-}
-
-/// The initialize request for the session's settings.
-pub fn initializeRequest(claude: *ClaudeSession, a: Allocator, cfg: types.Config, session_options: options.SessionOptions) Allocator.Error![]const u8 {
-    var request: ObjectBuilder = .init(a);
-    if (session_options.track_subagent_effort) {
-        // Observation-only hooks that read the effort a subagent runs at,
-        // which the CLI reports only to hooks.
-        var hooks: ObjectBuilder = .init(a);
-        for (effort_hook_events, 0..) |event, n| {
-            var entry: ObjectBuilder = .init(a);
-            try entry.put("hookCallbackIds", try agent.json.stringArray(a, &.{try std.fmt.allocPrint(a, "hook_{d}", .{n})}));
-            var list: std.json.Array = .init(a);
-            try list.append(entry.value());
-            try hooks.put(event, .{ .array = list });
-        }
-        try request.put("hooks", hooks.value());
-    }
-    if (claude.tools) |tools| {
-        try request.put("sdkMcpServers", try agent.json.stringArray(a, &.{tools.name}));
-        if (try toolServerSettings(claude, a)) |settings| {
-            var configs: ObjectBuilder = .init(a);
-            try configs.put(tools.name, settings);
-            try request.put("sdkMcpServerConfigs", configs.value());
-        }
-    }
-    if (cfg.output_schema) |schema| try request.put("jsonSchema", agent.json.valueOf(a, schema) orelse .null);
-    if (session_options.system_prompt_blocks.len > 0) {
-        try request.put("systemPrompt", try agent.json.stringArray(a, session_options.system_prompt_blocks));
-    } else if (cfg.system_prompt.len > 0) {
-        try request.put("systemPrompt", try agent.json.stringArray(a, &.{cfg.system_prompt}));
-    }
-    try request.strIf("appendSystemPrompt", cfg.append_system_prompt);
-    try request.strIf("planModeInstructions", session_options.plan_mode_instructions);
-    if (session_options.system_prompt_snapshot) |snapshot| try request.put("systemPromptSnapshot", .{ .bool = snapshot });
-    try request.strIf("appendSubagentSystemPrompt", session_options.append_subagent_system_prompt);
-    if (session_options.tool_aliases) |aliases| try request.put("toolAliases", agent.json.valueOf(a, aliases) orelse .null);
-    if (session_options.exclude_dynamic_sections) try request.put("excludeDynamicSections", .{ .bool = true });
-    if (session_options.agents) |agents| try request.put("agents", agent.json.valueOf(a, agents) orelse .null);
-    try request.strIf("title", cfg.title);
-    if (session_options.skills) |skills| if (!allSkills(skills)) try request.put("skills", try agent.json.stringArray(a, skills));
-    if (session_options.prompt_suggestions) try request.put("promptSuggestions", .{ .bool = true });
-    if (session_options.agent_progress_summaries) try request.put("agentProgressSummaries", .{ .bool = true });
-    try request.put("forwardSubagentText", .{ .bool = !session_options.hide_subagent_text });
-    if (!session_options.no_per_task_stop_affordance) try request.put("perTaskStopAffordance", .{ .bool = true });
-    if (session_options.supported_dialog_kinds.len > 0) try request.put("supportedDialogKinds", try agent.json.stringArray(a, session_options.supported_dialog_kinds));
-    return agent.json.mergeObject(a, try agent.json.encodeValue(a, request.value()), session_options.initialize_extra);
 }

@@ -6,9 +6,16 @@
 //!   - model, effort, permission_mode, system_prompt, append_system_prompt,
 //!     resume_id, fork, session_id, ephemeral, title, mcp_servers,
 //!     allowed_tools, disallowed_tools, and additional_directories map to
-//!     CLI flags or initialize fields. Uniform permission modes map to the
-//!     native ones (accept_edits is "acceptEdits", bypass is
-//!     "bypassPermissions", dont_ask is "dontAsk"); read_only is refused.
+//!     CLI flags or initialize fields. From Claude Code 2.1.326 (read with
+//!     `claude --version` once per provider) mcp_servers go in the
+//!     initialize request; from 2.1.327 also disallowed_tools,
+//!     additional_directories, and inline settings and managed settings.
+//!     `start` fails with code "initialize_fields_not_delivered" when the
+//!     CLI does not confirm one of them. Uniform permission modes map to
+//!     the native ones (accept_edits is "acceptEdits", bypass is
+//!     "bypassPermissions", dont_ask is "dontAsk"); read_only runs as
+//!     "dontAsk" with Read, Glob, and Grep allowed at launch, and the host
+//!     tool server refuses tools without `ToolDef.read_only` while in it.
 //!   - output_schema becomes --json-schema for every turn; a per-turn
 //!     `Input.output_schema` is refused.
 //!   - fork with resume_id becomes --fork-session, and fork_at_turn
@@ -42,6 +49,7 @@ pub const SessionOptions = options.SessionOptions;
 pub const TurnOptions = options.TurnOptions;
 pub const Thinking = options.Thinking;
 pub const Plugin = options.Plugin;
+pub const HookMatcher = options.HookMatcher;
 pub const protocol_version = options.protocol_version;
 
 /// Creates the provider. `options` is copied.
@@ -58,5 +66,6 @@ test {
     _ = @import("history.zig");
     _ = @import("subagents.zig");
     _ = @import("translate_test.zig");
+    _ = @import("launch_test.zig");
     _ = @import("live_test.zig");
 }

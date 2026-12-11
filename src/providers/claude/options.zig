@@ -40,6 +40,25 @@ pub const Thinking = struct {
     display: []const u8 = "",
 };
 
+/// A host hook: the CLI calls the host when `event` fires for a tool or
+/// subject matching `matcher`, as a `native_request` with method
+/// "hook_callback" and params {callback_id, input, tool_use_id}. The
+/// `NativeResponse.result` is the hook output (such as {"continue": false});
+/// an error answer is a hook failure.
+pub const HookMatcher = struct {
+    /// The hook event, such as "PreToolUse", "SubagentStart", or "Stop".
+    event: []const u8,
+    /// Matches the tool name or subject; empty matches all.
+    matcher: []const u8 = "",
+    /// Bounds the host's answer; zero means the CLI default. Rounded up to
+    /// whole seconds.
+    timeout_ms: i64 = 0,
+    /// A failed or erroring answer blocks what the event guards (a tool
+    /// call, a permission request, a prompt) instead of letting it go on.
+    /// `start` fails on a CLI that does not honor it.
+    block_on_failure: bool = false,
+};
+
 pub const Plugin = struct {
     path: []const u8 = "",
     /// Loads the plugin without its MCP servers.
@@ -94,7 +113,9 @@ pub const SessionOptions = struct {
     strict_mcp_config: bool = false,
     /// Registers `Config.mcp_servers` with the mcp_set_servers control
     /// request instead of --mcp-config. Always done when a server has
-    /// headers, env, args, or a URL with credentials or a query string.
+    /// headers, env, args, OAuth credentials, or a URL with credentials or
+    /// a query string. Only for Claude Code before 2.1.326; later versions
+    /// get the servers in the initialize request, off the command line.
     mcp_via_control: bool = false,
     /// Reads project configuration from this checkout.
     project_config_root: []const u8 = "",
@@ -114,6 +135,8 @@ pub const SessionOptions = struct {
     /// Registers observation-only hooks that report each subagent's
     /// effort in `Task.subagent.effort`.
     track_subagent_effort: bool = false,
+    /// Host hooks, registered after the library's own hooks.
+    hooks: []const HookMatcher = &.{},
     /// Delivers prompt text as written: no @path expansion and no
     /// slash-command dispatch.
     verbatim_prompts: bool = false,
@@ -131,6 +154,11 @@ pub const SessionOptions = struct {
     permission_prompt_tool: []const u8 = "",
     /// Denies anything that would ask, without asking.
     no_permission_prompts: bool = false,
+    /// Where auto mode's safety check is unavailable, asks the host
+    /// (`PermissionRequest.unchecked`) instead of refusing the call. Set it
+    /// only where a person answers: allowing everything runs the call with
+    /// no check.
+    ask_when_auto_mode_cannot_check: bool = false,
     /// Launches the CLI so that the bypass mode can be set later.
     allow_bypass_permissions: bool = false,
     /// Configures built-in tools, such as

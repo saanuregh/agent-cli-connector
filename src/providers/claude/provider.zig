@@ -33,6 +33,7 @@ pub const Provider = struct {
     /// Owns `options`.
     arena: std.heap.ArenaAllocator,
     options: options.Options,
+    version_probe: @import("initialize.zig").VersionProbe = .{},
 
     pub fn path(provider: *const Provider) []const u8 {
         return if (provider.options.path.len > 0) provider.options.path else "claude";

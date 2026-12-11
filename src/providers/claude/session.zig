@@ -43,8 +43,9 @@ pub const provider_capabilities: types.Capabilities = .{
     .set_model = true,
     .set_effort = true,
     .permission_modes = &.{
-        types.permission_mode.default, types.permission_mode.accept_edits, types.permission_mode.plan,
-        types.permission_mode.bypass,  types.permission_mode.dont_ask,     types.permission_mode.auto,
+        types.permission_mode.default,   types.permission_mode.accept_edits, types.permission_mode.plan,
+        types.permission_mode.bypass,    types.permission_mode.dont_ask,     types.permission_mode.auto,
+        types.permission_mode.read_only,
     },
     .permission_prompt = true,
     .user_questions = true,
@@ -77,7 +78,7 @@ pub const provider_capabilities: types.Capabilities = .{
     .requests_from_subagents = true,
     .background_turns = true,
     // Steered input waits for the running tool call ("next").
-    // Dialogs (request_user_dialog) of the declared kinds.
+    // Dialogs (request_user_dialog) of the declared kinds and host hooks.
     .native_requests = true,
     .check = true,
     .list_models = true,
@@ -322,7 +323,7 @@ pub const ClaudeSession = struct {
         .destroy = destroy,
         .set_model = setModel,
         .set_effort = setEffort,
-        .set_permission_mode = setPermissionMode,
+        .set_permission_mode = permissions.setPermissionMode,
         .set_title = setTitle,
         .compact = compact,
         .rewind = rewind_mod.rewind,
@@ -508,7 +509,6 @@ fn startSession(claude: *ClaudeSession, diag: ?*Diagnostics) errors.Error!void {
     const a = claude.arena.allocator();
     var cfg = &claude.cfg;
     const provider = claude.provider;
-    if (permissions.nativeMode(cfg.permission_mode) == null) return errors.unsupported(diag, name, "permission mode read_only");
     if (cfg.mcp_servers) |servers| {
         for (servers.map.keys(), servers.map.values()) |k, server| {
             if (server.enabled_tools.len > 0) return errors.fail(diag, .unsupported, "claude: mcp_servers[{s}].enabled_tools is not supported (use disallowed_tools)", .{k});
@@ -549,7 +549,14 @@ fn startSession(claude: *ClaudeSession, diag: ?*Diagnostics) errors.Error!void {
     if (needs_approval and version.len > 0 and kit.compareVersions(version, min_tool_policy_version) < 0) {
         return errors.fail(diag, .unsupported, "claude: host tools with needs_approval need Claude Code {s} or newer to be enforced (found {s})", .{ min_tool_policy_version, version });
     }
-    const native_mode = init_response.str("current_permission_mode");
+    // The CLI falls back to another mode when it cannot use the one asked
+    // for, such as auto mode where it is unavailable.
+    const mode = permissions.sessionMode(cfg.permission_mode, init_response.str("current_permission_mode"));
+    if (cfg.permission_mode.len > 0 and !eql(mode, cfg.permission_mode)) claude.emit(.{ .payload = .{ .notice = .{
+        .level = .warning,
+        .code = types.notice_code.permission_mode_fallback,
+        .message = try std.fmt.allocPrint(scratch_allocator, "claude: permission mode {s} is unavailable; the session runs in {s}", .{ cfg.permission_mode, mode }),
+    } } });
     var context_window: i64 = 0;
     if (!claude.skip_applied_effort) {
         // "summary" answers from local estimates, without token-count
@@ -565,10 +572,11 @@ fn startSession(claude: *ClaudeSession, diag: ?*Diagnostics) errors.Error!void {
         .cwd = cfg.cwd,
         .model = kit.firstOf(&.{ cfg.model, control.defaultModel(init_response) }),
         .effort = kit.firstOf(&.{ cfg.effort, init.applied_effort }),
-        .permission_mode = kit.firstOf(&.{ cfg.permission_mode, permissions.uniformMode(native_mode) }),
+        .permission_mode = mode,
         .title = cfg.title,
         .version = version,
         .commands = try control.slashCommands(scratch_allocator, init_response.get("commands")),
+        .native_capabilities = try init_response.get("capabilities").strings(scratch_allocator),
         .raw = RawJson.of(init.raw),
     };
     claude.rt().setContextWindow(context_window);
@@ -803,19 +811,6 @@ fn setEffort(s: *Session, effort: types.Effort, diag: ?*Diagnostics) errors.Erro
     try payload.put("settings", settings.value());
     _ = try control.control(claude, a, "apply_flag_settings", try payload.toRaw(), .{}, diag);
     claude.setInfoField("effort", effort);
-}
-
-fn setPermissionMode(s: *Session, mode: types.PermissionMode, diag: ?*Diagnostics) errors.Error!void {
-    const claude = ClaudeSession.of(s);
-    const native = permissions.nativeMode(mode) orelse return errors.unsupported(diag, name, "permission mode read_only");
-    if (permissions.isBypass(mode) and !claude.bypassAllowed(claude.cfg, claude.opts)) {
-        return errors.fail(diag, .invalid_params, "claude: the bypass mode needs SessionOptions.allow_bypass_permissions when the session starts in another mode", .{});
-    }
-    var arena: std.heap.ArenaAllocator = .init(claude.gpa());
-    defer arena.deinit();
-    const a = arena.allocator();
-    _ = try control.control(claude, a, "set_permission_mode", try RawJson.encode(a, .{ .mode = native }), .{}, diag);
-    claude.setInfoField("permission_mode", mode);
 }
 
 fn setTitle(s: *Session, title: []const u8, diag: ?*Diagnostics) errors.Error!void {

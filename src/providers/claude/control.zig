@@ -19,6 +19,7 @@ const eql = kit.eql;
 const session_mod = @import("session.zig");
 const permissions = @import("permissions.zig");
 const launch_mod = @import("launch.zig");
+const initialize = @import("initialize.zig");
 const rewind_mod = @import("rewind.zig");
 const ClaudeSession = session_mod.ClaudeSession;
 const Launch = session_mod.Launch;
@@ -179,16 +180,23 @@ pub fn handleLine(claude: *ClaudeSession, launch: *Launch, a: Allocator, line: [
     }
 }
 
-/// Handles the permission prompts and dialogs an initialize response
-/// carries again, such as ones a resumed session left open.
+/// The initialize response fields that list open CLI requests, and the
+/// request subtype each holds.
+const pending_fields = [_][2][]const u8{
+    .{ "pending_permission_requests", "can_use_tool" },
+    .{ "pending_user_dialog_requests", "request_user_dialog" },
+    .{ "pending_elicitation_requests", "elicitation" },
+};
+
+/// Handles the permission prompts, dialogs, and elicitations an initialize
+/// response carries again, such as ones a resumed session left open.
 fn redeliver(claude: *ClaudeSession, launch: *Launch, a: Allocator, response: JsonView) void {
-    for ([_][]const u8{ "pending_permission_requests", "pending_user_dialog_requests" }) |field| {
-        for (response.get(field).items()) |value| {
+    for (pending_fields) |field| {
+        for (response.get(field[0]).items()) |value| {
             const envelope = JsonView.of(value);
             const id = envelope.str("request_id");
             if (id.len == 0) continue;
-            const subtype = envelope.get("request").str("subtype");
-            if (!eql(subtype, "can_use_tool") and !eql(subtype, "request_user_dialog")) continue;
+            if (!eql(envelope.get("request").str("subtype"), field[1])) continue;
             const request = (envelope.get("request").raw(a) catch {
                 log.err("claude: out of memory: pending request {s} not delivered", .{id});
                 continue;
@@ -274,7 +282,9 @@ fn handleControlRequest(claude: *ClaudeSession, launch: *Launch, a: Allocator, i
     switch (subtype) {
         .can_use_tool => try permissions.handlePermission(claude, a, id, request, request_bytes, line),
         .elicitation => try permissions.handleElicitation(claude, a, id, request, line),
-        .hook_callback => if (handleHook(claude, request)) |payload| {
+        .hook_callback => if (isHostHook(claude, request.str("callback_id"))) {
+            try permissions.handleHostHook(claude, a, id, request, request_bytes, line);
+        } else if (handleHook(claude, request)) |payload| {
             answer(claude, a, id, payload, null);
         } else |_| answer(claude, a, id, null, try std.fmt.allocPrint(a, "no hook callback \"{s}\"", .{request.str("callback_id")})),
         .mcp_message => {
@@ -299,12 +309,19 @@ fn answer(claude: *ClaudeSession, a: Allocator, id: []const u8, payload: ?[]cons
     };
 }
 
+/// Whether `id` is the callback ID of one of `SessionOptions.hooks`.
+fn isHostHook(claude: *ClaudeSession, id: []const u8) bool {
+    if (!std.mem.startsWith(u8, id, initialize.host_hook_prefix)) return false;
+    const n = std.fmt.parseInt(usize, id[initialize.host_hook_prefix.len..], 10) catch return false;
+    return n < claude.opts.hooks.len;
+}
+
 /// Answers the hook callbacks the effort tracking registered. They change
 /// nothing; they read the effort level a subagent runs at.
 fn handleHook(claude: *ClaudeSession, request: JsonView) error{NoHookCallback}![]const u8 {
     const id = request.str("callback_id");
     const known = claude.opts.track_subagent_effort and std.mem.startsWith(u8, id, "hook_") and
-        (std.fmt.parseInt(usize, id[5..], 10) catch launch_mod.effort_hook_events.len) < launch_mod.effort_hook_events.len;
+        (std.fmt.parseInt(usize, id[5..], 10) catch initialize.effort_hook_events.len) < initialize.effort_hook_events.len;
     if (!known) return error.NoHookCallback;
     const input = request.get("input");
     const agent_id = input.str("agent_id");
@@ -313,12 +330,16 @@ fn handleHook(claude: *ClaudeSession, request: JsonView) error{NoHookCallback}![
     return "{}";
 }
 
+/// Passes a host tool server message to the server. While the session is
+/// in read_only, it refuses tools that are not read-only, so a mode set
+/// after launch, whose allowed tools still include them, stays safe.
 fn handleMcp(claude: *ClaudeSession, a: Allocator, request: JsonView) error{ OutOfMemory, NotFound }![]const u8 {
     const server = claude.tools orelse return error.NotFound;
     if (!eql(request.str("server_name"), server.name)) return error.NotFound;
     const message = (try request.get("message").raw(a)) orelse RawJson.of("{}");
     const session_id = try claude.sessionId(a);
-    const response = (try server.handle(a, message.bytes, session_id, &claude.session)) orelse "{\"jsonrpc\":\"2.0\",\"result\":{},\"id\":0}";
+    const read_only = eql((try claude.rt().sessionInfo(a)).permission_mode, types.permission_mode.read_only);
+    const response = (try server.handle(a, message.bytes, session_id, &claude.session, read_only)) orelse "{\"jsonrpc\":\"2.0\",\"result\":{},\"id\":0}";
     return std.fmt.allocPrint(a, "{{\"mcp_response\":{s}}}", .{response});
 }
 
@@ -397,11 +418,13 @@ const NativeMethod = enum {
     rename_session,
     set_cwd,
     initialize,
+    mcp_set_servers,
 };
 
 /// Sends control request `method` with `params` and returns the response
 /// payload. Requests whose answers change session state update it too;
-/// "rewind" (params {"turn_id"}) runs a rewind and returns its result.
+/// "rewind" (params {"turn_id"}) runs a rewind and returns its result, and
+/// "mcp_set_servers" keeps the host tool server.
 pub fn call(s: *Session, method: []const u8, params: ?RawJson, a: Allocator, diag: ?*Diagnostics) errors.Error!?RawJson {
     const claude = ClaudeSession.of(s);
     const native = std.meta.stringToEnum(NativeMethod, method) orelse return sendRequest(claude, a, method, params, diag);
@@ -424,7 +447,8 @@ pub fn call(s: *Session, method: []const u8, params: ?RawJson, a: Allocator, dia
         },
         .set_permission_mode => {
             const response = try sendRequest(claude, a, method, params, diag);
-            claude.setInfoField("permission_mode", permissions.uniformMode(fields.str("mode")));
+            const reply = JsonView.parseBytes(a, if (response) |r| r.bytes else "{}");
+            claude.setInfoField("permission_mode", permissions.sessionMode(permissions.uniformMode(fields.str("mode")), reply.str("mode")));
             return response;
         },
         .rename_session => {
@@ -441,6 +465,11 @@ pub fn call(s: *Session, method: []const u8, params: ?RawJson, a: Allocator, dia
             const response = try sendRequest(claude, a, method, params, diag);
             try claude.setInitRaw(if (response) |r| r.bytes else "");
             return response;
+        },
+        .mcp_set_servers => {
+            const servers = if (fields.get("servers").object() != null) fields.get("servers").v.? else ObjectBuilder.init(a).value();
+            const raw = try launch_mod.setMcpServers(claude, a, servers, diag);
+            return if (raw.len == 0) null else RawJson.of(raw);
         },
     }
 }

@@ -1254,8 +1254,8 @@ pub const Translator = struct {
     fn systemStatus(translator: *Translator, a: Allocator, message: JsonView, meta: Meta) !void {
         const mode = message.str("permissionMode");
         if (mode.len > 0) {
-            const uniform = permissions.uniformMode(mode);
             const info = try translator.claude.rt().sessionInfo(a);
+            const uniform = permissions.sessionMode(info.permission_mode, mode);
             if (!eql(uniform, info.permission_mode)) translator.claude.setInfoField("permission_mode", uniform);
         }
         if (eql(message.get("status").string(), "compacting")) {
@@ -1302,14 +1302,16 @@ pub const Translator = struct {
         servers: []const types.McpServerStatus,
         version: []const u8,
         effort: ?[]const u8,
+        capabilities: ?[]const []const u8,
 
         fn apply(message_init: InitInfo, info: *types.SessionInfo, a: Allocator) Allocator.Error!void {
             const init = try clone(InitInfo, a, message_init);
             if (init.model.len > 0) info.model = init.model;
-            if (init.mode.len > 0) info.permission_mode = permissions.uniformMode(init.mode);
+            if (init.mode.len > 0) info.permission_mode = permissions.sessionMode(info.permission_mode, init.mode);
             if (init.cwd.len > 0) info.cwd = init.cwd;
             if (init.version.len > 0) info.version = init.version;
             if (init.effort) |effort| info.effort = effort;
+            if (init.capabilities) |capabilities| info.native_capabilities = capabilities;
             info.tools = init.tools;
             info.mcp_servers = init.servers;
         }
@@ -1327,6 +1329,7 @@ pub const Translator = struct {
             .servers = servers,
             .version = message.str("claude_code_version"),
             .effort = if (message.get("effort").isNull()) null else message.str("effort"),
+            .capabilities = if (message.get("capabilities").isNull()) null else try message.get("capabilities").strings(a),
         };
         const key = try RawJson.encode(a, init);
         if (eql(key.bytes, translator.last_init)) return;
