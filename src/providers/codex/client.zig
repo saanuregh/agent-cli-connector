@@ -40,6 +40,13 @@ pub const Hook = struct {
     run: *const fn (context: *anyopaque, failed: bool) void,
 };
 
+/// Receives, on the reader task, the notifications that name no thread,
+/// such as account/login/completed. It must not block.
+pub const Listener = struct {
+    context: *anyopaque,
+    run: *const fn (context: *anyopaque, a: Allocator, method: []const u8, params: JsonView) void,
+};
+
 pub const CallOptions = struct {
     /// Zero waits until the reply arrives or the app-server exits.
     timeout_ms: i64 = 0,
@@ -69,6 +76,7 @@ pub const StartConfig = struct {
     command_prefix: []const []const u8 = &.{},
     /// Receives every protocol line as wire events.
     tap: ?*agent.providerkit.runtime.Runtime = null,
+    listener: ?Listener = null,
 };
 
 pub const Client = struct {
@@ -79,6 +87,7 @@ pub const Client = struct {
     proc: *agent.providerkit.process.Process = undefined,
     user_agent: []const u8 = "",
     tap: ?*agent.providerkit.runtime.Runtime,
+    listener: ?Listener,
     refs: std.atomic.Value(u32) = .init(1),
     next_id: std.atomic.Value(i64) = .init(0),
     closing: std.atomic.Value(bool) = .init(false),
@@ -106,7 +115,7 @@ pub const Client = struct {
     pub fn start(env: agent.Env, opts: Options, config: StartConfig, diag: ?*Diagnostics) errors.Error!*Client {
         const gpa = env.gpa;
         const client = try gpa.create(Client);
-        client.* = .{ .env = env, .arena = .init(gpa), .opts = undefined, .tap = config.tap, .end_arena = .init(gpa), .line_arena = .init(gpa) };
+        client.* = .{ .env = env, .arena = .init(gpa), .opts = undefined, .tap = config.tap, .listener = config.listener, .end_arena = .init(gpa), .line_arena = .init(gpa) };
         errdefer {
             client.arena.deinit();
             client.end_arena.deinit();
@@ -557,6 +566,7 @@ pub const Client = struct {
             const all = a.dupe(*CodexSession, client.threads.values()) catch &.{};
             client.mutex.unlock(io);
             for (all) |codex| translate.notify(codex, a, method, params, line);
+            if (client.listener) |listener| listener.run(listener.context, a, method, params);
             return;
         }
         var owner: ?*CodexSession = null;

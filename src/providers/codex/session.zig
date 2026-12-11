@@ -8,6 +8,7 @@ const control = @import("control.zig");
 const translate = @import("translate.zig");
 const requests = @import("requests.zig");
 const interrupt_module = @import("interrupt.zig");
+const terminals = @import("terminals.zig");
 const options = @import("options.zig");
 const wire = @import("wire.zig");
 const Client = @import("client.zig").Client;
@@ -64,6 +65,7 @@ pub const CodexSession = struct {
     compact_generation: u64 = 0,
     compact_condition: Io.Condition = .init,
     translator: translate.Translator = .{},
+    terminals: terminals.State = .{},
 
     closed: std.atomic.Value(bool) = .init(false),
 
@@ -77,6 +79,7 @@ pub const CodexSession = struct {
         .set_effort = control.setEffort,
         .set_permission_mode = control.setPermissionMode,
         .set_title = control.setTitle,
+        .set_goal = control.setGoal,
         .compact = control.compact,
         .rewind = control.rewind,
         .stop_task = control.stopTask,
@@ -125,6 +128,7 @@ pub const CodexSession = struct {
     fn freeState(codex: *CodexSession) void {
         const gpa = codex.env.gpa;
         codex.translator.deinit(gpa);
+        codex.terminals.deinit(gpa);
         for ([_]?[]u8{ codex.sandbox, codex.workspace_write, codex.context }) |buffer| if (buffer) |bytes| gpa.free(bytes);
         codex.cfg_arena.deinit();
         gpa.destroy(codex);
@@ -675,6 +679,11 @@ pub fn isNoRollout(info: types.ErrorInfo) bool {
 fn isArchived(info: types.ErrorInfo) bool {
     const message = protocolMessage(info);
     return decode.containsIgnoreCase(message, "is archived") or decode.containsIgnoreCase(message, "codex unarchive");
+}
+
+/// An unarchive refused because the thread is not archived.
+pub fn isNotArchived(info: types.ErrorInfo) bool {
+    return decode.containsIgnoreCase(protocolMessage(info), "no archived rollout found");
 }
 
 /// A resume refused because the thread runs elsewhere, such as in another

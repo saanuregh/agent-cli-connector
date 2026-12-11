@@ -1,10 +1,14 @@
 //! The Codex provider: starts sessions on dedicated or shared app-servers,
-//! checks the installation, and lists models. Persisted threads are read
-//! in `history.zig`.
+//! checks the installation, lists models, and reads rate limits. Persisted
+//! threads are in `history.zig`, sign-in and the provider event stream in
+//! `login.zig`.
 const std = @import("std");
 const agent = @import("agent");
 const session = @import("session.zig");
 const history = @import("history.zig");
+const login = @import("login.zig");
+const control = @import("control.zig");
+const decode = @import("decode.zig");
 const options = @import("options.zig");
 const Client = @import("client.zig").Client;
 const CodexSession = session.CodexSession;
@@ -29,6 +33,9 @@ pub const Provider = struct {
     vtable: agent.providerkit.ProviderVTable,
     mutex: Io.Mutex = .init,
     shared: ?*Client = null,
+    /// Events that belong to no session (`Provider.nextEvent`).
+    events: providerkit.ProviderEvents,
+    logins: login.Logins = .{},
 };
 
 pub fn capabilities(opts: Options) types.Capabilities {
@@ -66,8 +73,8 @@ pub fn capabilities(opts: Options) types.Capabilities {
         .goals = true,
         .tool_output_stream = true,
         .plan_stream = true,
-        // A rewind reverts the thread in place.
-        .rewind_changes_session_id = false,
+        // A rewind of a legacy thread continues on a fork of it.
+        .rewind_changes_session_id = true,
         .requests_from_subagents = true,
         .background_turns = true,
         .native_requests = true,
@@ -85,7 +92,7 @@ pub fn capabilities(opts: Options) types.Capabilities {
 pub fn create(env: agent.Env, provider_options: Options) !agent.Provider {
     const provider = try env.gpa.create(Provider);
     errdefer env.gpa.destroy(provider);
-    provider.* = .{ .env = env, .arena = .init(env.gpa), .opts = undefined, .vtable = undefined };
+    provider.* = .{ .env = env, .arena = .init(env.gpa), .opts = undefined, .vtable = undefined, .events = .init(env, name) };
     errdefer provider.arena.deinit();
     provider.opts = try agent.providerkit.clone(Options, provider.arena.allocator(), provider_options);
     provider.vtable = .{
@@ -99,8 +106,14 @@ pub fn create(env: agent.Env, provider_options: Options) !agent.Provider {
         .list_sessions = history.listSessions,
         .read_history = history.readHistory,
         .delete_session = history.deleteSession,
+        .set_session_archived = history.setSessionArchived,
         .list_subagents = history.listSubagents,
         .call = call,
+        .rate_limits = rateLimits,
+        .next_event = nextEvent,
+        .login = login.login,
+        .cancel_login = login.cancelLogin,
+        .logout = login.logout,
     };
     return .{ .ptr = provider, .vtable = &provider.vtable };
 }
@@ -109,13 +122,17 @@ pub fn of(ptr: *anyopaque) *Provider {
     return @ptrCast(@alignCast(ptr));
 }
 
-/// Stops the shared app-server, if any, ending its sessions.
+/// Ends the event stream and stops the shared app-server, if any, ending
+/// its sessions, and the app-server of sign-ins in progress.
 fn deinit(ptr: *anyopaque) void {
     const provider = of(ptr);
+    provider.events.close();
+    login.deinit(provider);
     if (provider.shared) |client| {
         client.close();
         client.release();
     }
+    provider.events.deinit();
     provider.arena.deinit();
     provider.env.gpa.destroy(provider);
 }
@@ -152,15 +169,16 @@ fn start(ptr: *anyopaque, opts: agent.StartOptions, diag: ?*Diagnostics) Error!*
 }
 
 /// The shared app-server with a reference for the caller, started when
-/// missing or exited.
-fn sharedClient(provider: *Provider, diag: ?*Diagnostics) Error!*Client {
+/// missing or exited. Its thread-less notifications reach the provider
+/// stream.
+pub fn sharedClient(provider: *Provider, diag: ?*Diagnostics) Error!*Client {
     provider.mutex.lockUncancelable(provider.env.io);
     defer provider.mutex.unlock(provider.env.io);
     if (provider.shared) |client| if (client.hasEnded()) {
         client.release();
         provider.shared = null;
     };
-    if (provider.shared == null) provider.shared = try Client.start(provider.env, provider.opts, .{}, diag);
+    if (provider.shared == null) provider.shared = try Client.start(provider.env, provider.opts, .{ .listener = login.listener(provider) }, diag);
     provider.shared.?.retain();
     return provider.shared.?;
 }
@@ -178,6 +196,26 @@ fn call(ptr: *anyopaque, a: Allocator, method: []const u8, params: ?agent.json.R
     const client = try acquire(of(ptr), diag);
     defer client.release();
     return try client.callRaw(a, method, if (params) |raw| raw.bytes else null, .{}, diag);
+}
+
+fn nextEvent(ptr: *anyopaque, timeout: Io.Timeout) agent.providerkit.runtime.NextEventError!*agent.providerkit.runtime.OwnedEvent {
+    return of(ptr).events.next(timeout);
+}
+
+/// Reads the account's usage windows with account/rateLimits/read on the
+/// shared app-server or a short-lived one: the main Codex allowance first,
+/// then model-specific ones, each with `limit_id` set. `opts.cwd` is
+/// unused.
+fn rateLimits(ptr: *anyopaque, a: Allocator, _: types.CallOptions, diag: ?*Diagnostics) Error![]const types.RateLimit {
+    const client = try acquire(of(ptr), diag);
+    defer client.release();
+    const snapshots = try control.limitSnapshots(a, try client.callJson(a, "account/rateLimits/read", null, .{}, diag));
+    var out: std.ArrayList(types.RateLimit) = .empty;
+    for (snapshots.ids) |id| {
+        const snapshot = JsonView.of(snapshots.by_id.map.get(id).?);
+        try out.appendSlice(a, try decode.rateLimits(a, snapshot, providerkit.firstOf(&.{ snapshot.str("limitId"), id })));
+    }
+    return out.items;
 }
 
 /// Reports the installed version from "codex --version" and the sign-in

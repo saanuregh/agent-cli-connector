@@ -1,5 +1,5 @@
 //! Persisted Codex threads, read through an app-server without starting a
-//! session: listing, history, deletion, and subagents.
+//! session: listing, history, deletion, archiving, and subagents.
 const std = @import("std");
 const agent = @import("agent");
 const decode = @import("decode.zig");
@@ -24,20 +24,27 @@ const name = @import("root.zig").name;
 const max_subagent_threads = 100;
 
 /// Persisted threads, newest first, reading thread/list pages until offset
-/// and limit are covered. When `Options.config` sets model_provider, only
-/// threads of that provider are listed, because Codex otherwise lists only
-/// threads of its configured default provider.
+/// and limit are covered: active ones, or archived ones with
+/// `opts.archived`. `opts.query` keeps the threads whose title or first or
+/// last prompt contains it, ignoring case, before offset and limit apply.
+/// When `Options.config` sets model_provider, only threads of that
+/// provider are listed, because Codex otherwise lists only threads of its
+/// configured default provider.
 pub fn listSessions(ptr: *anyopaque, a: Allocator, opts: types.ListSessionsOptions, diag: ?*Diagnostics) Error![]const types.SessionSummary {
     const provider = provider_module.of(ptr);
     const client = try provider_module.acquire(provider, diag);
     defer client.release();
     var seen: IdMap(void) = .empty;
+    // Matching threads, counted towards the offset.
+    var matched: usize = 0;
     var out: std.ArrayList(types.SessionSummary) = .empty;
     var cursor: []const u8 = "";
     while (true) {
         var params: ObjectBuilder = .init(a);
         try params.str("sortKey", "updated_at");
-        if (opts.limit > 0) try params.put("limit", .{ .integer = @as(i64, opts.offset) + opts.limit - @as(i64, @intCast(seen.count())) });
+        // With a query, an unknown share of each page matches.
+        if (opts.limit > 0 and opts.query.len == 0) try params.put("limit", .{ .integer = @as(i64, opts.offset) + opts.limit - @as(i64, @intCast(seen.count())) });
+        if (opts.archived) try params.put("archived", .{ .bool = true });
         if (opts.cwd.len > 0) try params.str("cwd", providerkit.absDir(provider.env, a, opts.cwd));
         const model_provider = modelProvider(provider.opts);
         if (model_provider.len > 0) try params.put("modelProviders", try agent.json.stringArray(a, &.{model_provider}));
@@ -45,11 +52,15 @@ pub fn listSessions(ptr: *anyopaque, a: Allocator, opts: types.ListSessionsOptio
         const response = try client.callJson(a, "thread/list", params.value(), .{}, diag);
         var added: usize = 0;
         for (response.get("data").items()) |thread| {
-            const summary = try sessionSummary(a, JsonView.of(thread)) orelse continue;
+            var summary = try sessionSummary(a, JsonView.of(thread)) orelse continue;
             if (seen.contains(.of(summary.id))) continue;
             try seen.put(a, .of(summary.id), {});
             added += 1;
-            if (seen.count() <= opts.offset) continue;
+            if (!matches(summary, opts.query)) continue;
+            matched += 1;
+            if (matched <= opts.offset) continue;
+            // Codex reports no archived flag; the list holds one kind.
+            summary.archived = opts.archived;
             try out.append(a, summary);
             if (opts.limit > 0 and out.items.len >= opts.limit) return out.items;
         }
@@ -57,6 +68,36 @@ pub fn listSessions(ptr: *anyopaque, a: Allocator, opts: types.ListSessionsOptio
         cursor = response.str("nextCursor");
         if (added == 0 or cursor.len == 0) return out.items;
     }
+}
+
+/// Whether the title or the first or last prompt contains `query`,
+/// ignoring case. An empty query matches every thread.
+fn matches(summary: types.SessionSummary, query: []const u8) bool {
+    if (query.len == 0) return true;
+    for ([_][]const u8{ summary.title, summary.first_prompt, summary.last_prompt }) |text| {
+        if (decode.containsIgnoreCase(text, query)) return true;
+    }
+    return false;
+}
+
+/// Archives a thread with thread/archive, or restores it with
+/// thread/unarchive. Restoring a thread that is not archived is not an
+/// error. `opts.cwd` is unused: Codex finds threads by ID.
+pub fn setSessionArchived(ptr: *anyopaque, session_id: []const u8, _: types.StoredSessionOptions, archived: bool, diag: ?*Diagnostics) Error!void {
+    const provider = provider_module.of(ptr);
+    var arena: std.heap.ArenaAllocator = .init(provider.env.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const client = try provider_module.acquire(provider, diag);
+    defer client.release();
+    var call_diag: Diagnostics = .{};
+    const method = if (archived) "thread/archive" else "thread/unarchive";
+    _ = client.call(a, method, try agent.json.toValue(a, .{ .threadId = session_id }), .{}, &call_diag) catch |e| {
+        const info = Diagnostics.of(&call_diag, e);
+        if (!archived and session.isNotArchived(info)) return;
+        if (session.isNoRollout(info)) return notFound(a, session_id, info, diag);
+        return session.forward(diag, info, e);
+    };
 }
 
 /// model_provider from `Options.config`, without TOML quotes.
@@ -277,6 +318,8 @@ pub fn listSubagents(ptr: *anyopaque, a: Allocator, session_id: []const u8, _: t
         const current = queue.items[head];
         head += 1;
         const turns = readTurns(client, a, current.thread, &read_diag) catch |e| {
+            // A thread without turns started no subagents.
+            if (isUnmaterialized(Diagnostics.of(&read_diag, e))) continue;
             if (head == 1) return missingThread(a, current.thread, Diagnostics.of(&read_diag, e), e, diag);
             continue;
         };

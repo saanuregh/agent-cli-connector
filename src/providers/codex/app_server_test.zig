@@ -1,9 +1,10 @@
 //! Behavior tests against a scripted app-server: requests the library does
-//! not know, close on a shared app-server, rewind of a legacy thread, turn
-//! and thread parameters, item details, approvals, host tools, interrupts,
-//! steers, compaction, history, provider calls, and launch wrappers. The
-//! script logs every line it reads to wire.log and its arguments to
-//! argv.log.
+//! not know, close on a shared app-server, turn and thread parameters, item
+//! details, approvals, host tools, interrupts, steers, compaction, history,
+//! provider calls, and launch wrappers. The script logs every line it reads
+//! to wire.log and its arguments to argv.log. Session and provider features
+//! (terminals, rewind, goals, sign-in, archive) are tested in
+//! app_server_features_test.zig with the same script.
 const std = @import("std");
 const agent = @import("agent");
 const root = @import("root.zig");
@@ -18,6 +19,9 @@ const types = agent.types;
 /// "unauth" fail, and "stuck", "long", and "drop" run until interrupted. A
 /// "stuck" turn's interrupt is refused naming the running turn "real". A
 /// steer whose text starts with "keep" is recorded as a user message.
+/// "bgterm" leaves background terminal pty-5 running until it is
+/// terminated; "spawn" leaves subagent thread ch1 running, which ends 0.5 s
+/// after its interrupt. A ChatGPT sign-in completes 0.3 s after it starts.
 const script =
     \\#!/bin/sh
     \\dir=$(dirname "$0")
@@ -40,6 +44,20 @@ const script =
     \\  e=
     \\  case "$method" in
     \\    initialize) r='{"userAgent":"codex_cli_rs/'"$version"' (Linux)"}';;
+    \\    thread/fork) r='{"thread":{"id":"th2"},"model":"m1","cwd":"/w"}';;
+    \\    thread/list) r='{"data":[{"id":"l1","name":"Fix Bug in parser","preview":"fix it"},{"id":"l2","preview":"write docs"},{"id":"l3","preview":"PARSER cleanup"}],"nextCursor":null}';;
+    \\    thread/backgroundTerminals/list)
+    \\      r='{"data":[]}'
+    \\      [ "$mode" = bgterm ] && [ ! -e "$dir/terminated" ] && r='{"data":[{"processId":"pty-5","itemId":"c5","command":"npm run dev","cwd":"/w"}]}';;
+    \\    thread/backgroundTerminals/terminate) : > "$dir/terminated"; r='{"terminated":true}';;
+    \\    account/login/start)
+    \\      case "$l" in
+    \\        *'"apiKey"'*) r='{"type":"apiKey"}';;
+    \\        *'"chatgptDeviceCode"'*) r='{"type":"chatgptDeviceCode","loginId":"lg2","userCode":"ABCD","verificationUrl":"https://auth.invalid/device"}';;
+    \\        *) r='{"type":"chatgpt","loginId":"lg1","authUrl":"https://auth.invalid/login"}';;
+    \\      esac;;
+    \\    account/login/cancel) r='{"status":"canceled"}';;
+    \\    account/rateLimits/read) r='{"rateLimits":{"limitId":"codex","primary":{"usedPercent":40,"windowDurationMins":300,"resetsAt":1700000000}}}';;
     \\    thread/start|thread/resume)
     \\      r='{"thread":{"id":"th1"},"model":"m1","cwd":"/w"}'
     \\      case "$l" in *'"busy1"'*) e='{"code":-32600,"message":"cannot resume running thread busy1"}';; esac;;
@@ -67,7 +85,20 @@ const script =
     \\      cid=$(printf '%s' "$l" | sed -n 's/.*"clientUserMessageId":"\([^"]*\)".*/\1/p')
     \\      case "$l" in *'"text":"keep'*) note item/completed '"item":{"type":"userMessage","id":"u-'"$cid"'","clientId":"'"$cid"'","content":[]}';; esac
     \\      continue;;
-    \\    turn/interrupt) done_turn "tu$turn" interrupted; continue;;
+    \\    turn/interrupt)
+    \\      case "$l" in
+    \\        *'"threadId":"ch1"'*) sleep 0.5; say '{"method":"turn/completed","params":{"threadId":"ch1","turn":{"id":"ct1","status":"interrupted","items":[]}}}';;
+    \\        *) done_turn "tu$turn" interrupted;;
+    \\      esac
+    \\      continue;;
+    \\    account/login/start)
+    \\      case "$l" in *'"type":"chatgpt"'*) (sleep 0.3; say '{"method":"account/login/completed","params":{"loginId":"lg1","success":true}}') & ;; esac
+    \\      continue;;
+    \\    account/rateLimits/read)
+    \\      say '{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":41,"windowDurationMins":300,"resetsAt":1700000000}}}}'
+    \\      say '{"method":"mcpServer/oauthLogin/completed","params":{"name":"docs","success":true}}'
+    \\      continue;;
+    \\    account/logout) say '{"method":"account/updated","params":{"authMode":null,"planType":null}}'; continue;;
     \\    thread/compact/start)
     \\      note item/started '"item":{"type":"contextCompaction","id":"cc1"}'
     \\      note item/completed '"item":{"type":"contextCompaction","id":"cc1"}'
@@ -99,6 +130,12 @@ const script =
     \\    spend) fail_turn projectSpendLimitExceeded;;
     \\    unauth) fail_turn unauthorized;;
     \\    stuck) say '{"method":"item/started","params":{"threadId":"th1","turnId":"real","item":{"type":"commandExecution","id":"c9","command":"sleep 99","cwd":"/w","status":"inProgress","processId":"pty-9"}}}';;
+    \\    bgterm)
+    \\      note item/started '"item":{"type":"commandExecution","id":"c5","command":"npm run dev","cwd":"/w","status":"inProgress","processId":"pty-5"}'
+    \\      done_turn "tu$turn";;
+    \\    spawn)
+    \\      say '{"method":"turn/started","params":{"threadId":"ch1","turn":{"id":"ct1","status":"inProgress","items":[],"rootTurnId":"tu'"$turn"'"}}}'
+    \\      done_turn "tu$turn";;
     \\    long|drop) ;;
     \\    *) done_turn "tu$turn";;
     \\  esac
@@ -114,16 +151,20 @@ const wrapper =
     \\exec "$@"
 ;
 
-const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } };
+test {
+    _ = @import("app_server_features_test.zig");
+}
 
-const Fixture = struct {
+pub const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } };
+
+pub const Fixture = struct {
     tmp: std.testing.TmpDir,
     arena: std.heap.ArenaAllocator,
     env: agent.Env,
     path: []const u8,
     wrapper_path: []const u8,
 
-    fn init() !Fixture {
+    pub fn init() !Fixture {
         const io = std.testing.io;
         var fixture: Fixture = .{
             .tmp = std.testing.tmpDir(.{}),
@@ -141,23 +182,23 @@ const Fixture = struct {
         return fixture;
     }
 
-    fn deinit(fixture: *Fixture) void {
+    pub fn deinit(fixture: *Fixture) void {
         fixture.arena.deinit();
         fixture.tmp.cleanup();
     }
 
     /// The lines the script logged to `name`.
-    fn log(fixture: *Fixture, name: []const u8) ![]const u8 {
+    pub fn log(fixture: *Fixture, name: []const u8) ![]const u8 {
         return fixture.tmp.dir.readFileAlloc(std.testing.io, name, fixture.arena.allocator(), .limited(1 << 20));
     }
 
     /// Makes app-servers started from now on report `version`.
-    fn setVersion(fixture: *Fixture, version: []const u8) !void {
+    pub fn setVersion(fixture: *Fixture, version: []const u8) !void {
         try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "version", .data = version });
     }
 
     /// Waits up to the test timeout until a logged line holds `needle`.
-    fn waitForLine(fixture: *Fixture, name: []const u8, needle: []const u8) ![]const u8 {
+    pub fn waitForLine(fixture: *Fixture, name: []const u8, needle: []const u8) ![]const u8 {
         for (0..200) |_| {
             const lines = fixture.linesWith(name, needle) catch &.{};
             if (lines.len > 0) return lines[0];
@@ -167,7 +208,7 @@ const Fixture = struct {
     }
 
     /// The logged lines holding `needle`.
-    fn linesWith(fixture: *Fixture, name: []const u8, needle: []const u8) ![]const []const u8 {
+    pub fn linesWith(fixture: *Fixture, name: []const u8, needle: []const u8) ![]const []const u8 {
         const a = fixture.arena.allocator();
         var out: std.ArrayList([]const u8) = .empty;
         var lines = std.mem.splitScalar(u8, try fixture.log(name), '\n');
@@ -177,7 +218,7 @@ const Fixture = struct {
 };
 
 /// Reads events until one of kind `tag`, which the caller destroys.
-fn waitFor(session: *agent.Session, tag: std.meta.Tag(types.Event.Payload)) !*agent.providerkit.runtime.OwnedEvent {
+pub fn waitFor(session: *agent.Session, tag: std.meta.Tag(types.Event.Payload)) !*agent.providerkit.runtime.OwnedEvent {
     while (true) {
         const owned = try session.nextEvent(timeout);
         if (owned.event.kind() == tag) return owned;
@@ -250,26 +291,6 @@ test "closing on a shared app-server interrupts the turn, unsubscribes, and with
     const wire = try fixture.log("wire.log");
     try std.testing.expect(std.mem.indexOf(u8, wire, "\"turn/interrupt\"").? < std.mem.indexOf(u8, wire, "\"thread/unsubscribe\"").?);
     try std.testing.expectEqual(@as(usize, 0), (try fixture.linesWith("wire.log", "\"srv1\"")).len);
-}
-
-test "rewinding a thread without paginated history fails" {
-    if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
-    var fixture: Fixture = try .init();
-    defer fixture.deinit();
-    const a = fixture.arena.allocator();
-    const provider = try root.create(fixture.env, .{ .path = fixture.path });
-    defer provider.deinit();
-    try std.testing.expect(!provider.capabilities().rewind_changes_session_id);
-    const session = try provider.start(.{}, null);
-    defer session.deinit();
-    const turn = try session.send(.{ .text = "hello" }, null);
-    _ = try turn.wait(a, timeout, null);
-
-    var diag: agent.Diagnostics = .{};
-    try std.testing.expectError(error.Unsupported, session.rewind(turn.id.slice(), a, &diag));
-    try std.testing.expectEqualStrings("codex: rewind needs a paginated thread", diag.info.?.message);
-    try std.testing.expectEqual(@as(usize, 0), (try fixture.linesWith("wire.log", "\"thread/fork\"")).len);
-    try std.testing.expectEqual(@as(usize, 0), (try fixture.linesWith("wire.log", "\"thread/revert\"")).len);
 }
 
 test "turns ask for detailed reasoning summaries unless an option sets one" {

@@ -6,6 +6,7 @@ const std = @import("std");
 const agent = @import("agent");
 const session_module = @import("session.zig");
 const translate = @import("translate.zig");
+const terminals = @import("terminals.zig");
 const CodexSession = session_module.CodexSession;
 const CallOptions = @import("client.zig").CallOptions;
 const Allocator = std.mem.Allocator;
@@ -16,8 +17,6 @@ const Diagnostics = agent.Diagnostics;
 const Error = errors.Error;
 const log = std.log.scoped(.agent);
 
-/// Bounds each thread/backgroundTerminals/terminate call.
-const terminate_timeout_ms = 2_000;
 /// Bounds the turn/interrupt of a turn whose turn/start was in flight.
 const started_interrupt_timeout_ms = 10_000;
 
@@ -71,7 +70,7 @@ pub fn interruptTurn(codex: *CodexSession, want: []const u8, diag: ?*Diagnostics
         }
         if (stopped.isEmpty() and !session_module.isInvalidRequest(info, "no active turn to interrupt")) result = session_module.forward(diag, info, failure);
     }
-    if (!stopped.isEmpty()) endTerminalsLater(codex, stopped);
+    if (!stopped.isEmpty()) terminals.endLater(codex, stopped);
     for (children) |child| {
         const child_params = try agent.json.toValue(a, .{ .threadId = child.thread, .turnId = child.turn });
         _ = codex.client.call(a, "turn/interrupt", child_params, .{ .owner = codex, .timeout_ms = providerkit.interrupt_ack_timeout_ms }, null) catch |e|
@@ -94,7 +93,7 @@ pub fn interruptStarted(codex: *CodexSession, id: Id) void {
         codex.rt().emitPayload(.{ .notice = .{ .level = .@"error", .code = agent.types.notice_code.interrupt_failed, .message = info.message } }, null);
         return;
     };
-    endTerminals(codex, id);
+    terminals.end(codex, id);
 }
 
 fn sendInterrupt(codex: *CodexSession, a: Allocator, turn: []const u8, timeout_ms: i64, diag: ?*Diagnostics) Error!void {
@@ -108,27 +107,6 @@ fn sendInterrupt(codex: *CodexSession, a: Allocator, turn: []const u8, timeout_m
 fn mismatchedTurn(info: agent.types.ErrorInfo) ?[]const u8 {
     if (info.kind != .protocol or info.rpc_code != -32600) return null;
     return session_module.mismatchedTurn(info.message);
-}
-
-/// Terminates the background terminals of interrupted turn `turn` on a
-/// session task, so the interrupt returns once Codex acknowledged it.
-fn endTerminalsLater(codex: *CodexSession, turn: Id) void {
-    codex.rt().spawn(endTerminals, .{ codex, turn }) catch endTerminals(codex, turn);
-}
-
-/// Terminates, best effort, the background terminals that turn `turn`
-/// started and that did not finish. A terminal that already exited is
-/// not an error.
-fn endTerminals(codex: *CodexSession, turn: Id) void {
-    var arena: std.heap.ArenaAllocator = .init(codex.env.gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const thread = a.dupe(u8, codex.threadId().slice()) catch return;
-    for (translate.takeTurnProcesses(codex, a, turn.slice())) |process| {
-        const params = agent.json.toValue(a, .{ .threadId = thread, .processId = process }) catch return;
-        _ = codex.client.call(a, "thread/backgroundTerminals/terminate", params, .{ .owner = codex, .timeout_ms = terminate_timeout_ms }, null) catch |e|
-            log.debug("codex: terminating background terminal {s} failed: {t}", .{ process, e });
-    }
 }
 
 /// Asks Codex, without waiting for the answer, to stop the session's turn

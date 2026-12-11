@@ -1,5 +1,5 @@
-//! Session operations beyond sending input: settings, title, compaction,
-//! rewind, fork, subagent stops, rate limits, and native calls.
+//! Session operations beyond sending input: settings, title, goal,
+//! compaction, rewind, fork, task stops, rate limits, and native calls.
 const std = @import("std");
 const agent = @import("agent");
 const decode = @import("decode.zig");
@@ -7,6 +7,7 @@ const session_module = @import("session.zig");
 const translate = @import("translate.zig");
 const wire = @import("wire.zig");
 const prompts = @import("prompts.zig");
+const terminals = @import("terminals.zig");
 const CodexSession = session_module.CodexSession;
 const Allocator = std.mem.Allocator;
 const types = agent.types;
@@ -20,6 +21,10 @@ const Id = agent.Id;
 const Diagnostics = agent.Diagnostics;
 const Error = errors.Error;
 const log = std.log.scoped(.agent);
+
+/// Bounds how long a rewind waits for the subagent turns it interrupted.
+const child_stop_timeout_ms = 10_000;
+const child_stop_step_ms = 100;
 
 /// Changes thread settings with thread/settings/update.
 fn updateSettings(codex: *CodexSession, a: Allocator, settings: ObjectBuilder, diag: ?*Diagnostics) Error!void {
@@ -102,6 +107,27 @@ pub fn setTitle(session: *Session, title: []const u8, diag: ?*Diagnostics) Error
     codex.updateInfo(.{ .title = title });
 }
 
+/// Sets the thread goal with thread/goal/set, or clears it with
+/// thread/goal/clear when `goal` is null. Empty fields are not sent, so
+/// Codex keeps its own values. Needs Codex 0.128 or later.
+pub fn setGoal(session: *Session, goal: ?types.GoalUpdate, diag: ?*Diagnostics) Error!void {
+    const codex = CodexSession.of(session);
+    if (!codex.client.atLeast("0.128.0")) return errors.fail(diag, .unsupported, "codex: setting a goal needs Codex 0.128 or later", .{});
+    var arena: std.heap.ArenaAllocator = .init(codex.env.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var params = try codex.threadIdParams(a);
+    if (goal) |update| {
+        try params.strIf("objective", update.objective);
+        try params.strIf("status", update.status);
+        if (update.token_budget > 0) try params.put("tokenBudget", .{ .integer = update.token_budget });
+    }
+    // Codex reads a goal change without an origin as not authorized by
+    // the user.
+    try params.str("origin", "user");
+    _ = try codex.threadCall(a, if (goal != null) "thread/goal/set" else "thread/goal/clear", params.value(), 0, diag);
+}
+
 /// Compacts the thread's context and waits until the compaction ends.
 /// Codex takes no summary instructions, so `instructions` is ignored.
 pub fn compact(session: *Session, instructions: []const u8, diag: ?*Diagnostics) Error!void {
@@ -136,11 +162,12 @@ pub fn compact(session: *Session, instructions: []const u8, diag: ?*Diagnostics)
     }
 }
 
-/// Interrupts a subagent's running turn. `task_id` is the subagent's
-/// thread ID. A subagent that is not running is not an error; an unknown
-/// one is.
+/// Terminates a background terminal (its process ID), or interrupts a
+/// subagent's running turn (its thread ID). A subagent that is not running
+/// is not an error; an unknown task is.
 pub fn stopTask(session: *Session, task_id: []const u8, diag: ?*Diagnostics) Error!void {
     const codex = CodexSession.of(session);
+    if (terminals.isListed(codex, task_id)) return terminals.stop(codex, task_id, diag);
     var arena: std.heap.ArenaAllocator = .init(codex.env.gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -154,9 +181,12 @@ pub fn stopTask(session: *Session, task_id: []const u8, diag: ?*Diagnostics) Err
     _ = try codex.threadCall(a, "turn/interrupt", params, 0, diag);
 }
 
-/// Removes `turn_id` and every later turn from the thread history with
-/// thread/revert. The session ID does not change. A thread without
-/// paginated history cannot be reverted, so its rewind fails.
+/// Removes `turn_id` and every later turn from the conversation. Running
+/// subagent turns are interrupted first, and the rewind fails with
+/// `timeout` when they do not end within `child_stop_timeout_ms`. A thread
+/// with paginated history is reverted in place with thread/revert; a
+/// legacy thread cannot be, so it is forked before `turn_id` and the
+/// session continues on the fork under its new ID.
 pub fn rewind(session: *Session, turn_id: []const u8, out: Allocator, diag: ?*Diagnostics) Error!types.RewindResult {
     const codex = CodexSession.of(session);
     var arena: std.heap.ArenaAllocator = .init(codex.env.gpa);
@@ -166,10 +196,13 @@ pub fn rewind(session: *Session, turn_id: []const u8, out: Allocator, diag: ?*Di
     var read = try codex.threadIdParams(a);
     try read.put("includeTurns", .{ .bool = false });
     // When the thread cannot be read, the revert decides.
+    var legacy = false;
     if (codex.threadCall(a, "thread/read", read.value(), 0, null)) |response| {
         const mode = providerkit.firstOf(&.{ response.get("thread").str("historyMode"), "legacy" });
-        if (!std.mem.eql(u8, mode, "paginated")) return errors.fail(diag, .unsupported, "codex: rewind needs a paginated thread", .{});
+        legacy = !std.mem.eql(u8, mode, "paginated");
     } else |_| {}
+    try stopChildren(codex, a, diag);
+    if (legacy) return forkBefore(codex, a, out, turn_id, diag);
     var params = try codex.threadIdParams(a);
     try params.str("beforeTurnId", turn_id);
     var revert_diag: Diagnostics = .{};
@@ -179,6 +212,83 @@ pub fn rewind(session: *Session, turn_id: []const u8, out: Allocator, diag: ?*Di
         return errors.failWith(diag, info);
     };
     return .{ .removed_item_ids = try translate.rewound(codex, out, turn_id) };
+}
+
+/// Interrupts the running subagent turns and waits until they ended, so
+/// none changes the workspace after the rewind.
+fn stopChildren(codex: *CodexSession, a: Allocator, diag: ?*Diagnostics) Error!void {
+    const io = codex.env.io;
+    codex.mutex.lockUncancelable(io);
+    const children = translate.childTurnsLocked(codex, a);
+    codex.mutex.unlock(io);
+    if (children.len == 0) return;
+    for (children) |child| {
+        const params = try agent.json.toValue(a, .{ .threadId = child.thread, .turnId = child.turn });
+        _ = codex.client.call(a, "turn/interrupt", params, .{ .owner = codex, .timeout_ms = providerkit.interrupt_ack_timeout_ms }, null) catch |e|
+            log.debug("codex: interrupting subagent turn of {s} failed: {t}", .{ child.thread, e });
+    }
+    var waited: i64 = 0;
+    while (true) : (waited += child_stop_step_ms) {
+        codex.mutex.lockUncancelable(io);
+        const running = for (children) |child| {
+            if (codex.translator.child_turns.contains(.of(child.thread))) break true;
+        } else false;
+        codex.mutex.unlock(io);
+        if (!running) return;
+        try codex.rt().ensureOpen(diag);
+        if (waited >= child_stop_timeout_ms) return errors.fail(diag, .timeout, "codex: rewind: subagents still run {d} ms after their interrupt", .{child_stop_timeout_ms});
+        io.sleep(.fromMilliseconds(child_stop_step_ms), .awake) catch return errors.fail(diag, .cancelled, "codex: rewind was cancelled", .{});
+    }
+}
+
+/// Forks the thread before `turn_id` with thread/fork and moves the
+/// session to the fork, with the session's current model and permission
+/// mode.
+fn forkBefore(codex: *CodexSession, a: Allocator, out: Allocator, turn_id: []const u8, diag: ?*Diagnostics) Error!types.RewindResult {
+    try codex.rt().ensureOpen(diag);
+    const old = try a.dupe(u8, codex.threadId().slice());
+    const info = try codex.rt().sessionInfo(a);
+    var cfg = codex.cfg;
+    cfg.resume_id = "";
+    cfg.fork = .{ .id = old };
+    cfg.model = providerkit.firstOf(&.{ info.model, cfg.model });
+    cfg.permission_mode = providerkit.firstOf(&.{ info.permission_mode, cfg.permission_mode });
+    var params = try codex.threadParams(a, cfg, codex.opts);
+    try params.str("threadId", old);
+    try params.str("beforeTurnId", turn_id);
+    var fork_diag: Diagnostics = .{};
+    const result = codex.client.call(a, "thread/fork", params.value(), .{ .owner = codex }, &fork_diag) catch |e| {
+        var failure = Diagnostics.of(&fork_diag, e);
+        failure.message = try std.fmt.allocPrint(a, "codex: rewind: {s}", .{failure.message});
+        return errors.failWith(diag, failure);
+    };
+    const id = JsonView.parseBytes(a, result.bytes).get("thread").str("id");
+    if (id.len == 0) return errors.fail(diag, .protocol, "codex: rewind: thread/fork returned no thread ID", .{});
+    const removed = try translate.rewound(codex, out, turn_id);
+    rebind(codex, a, id, result);
+    return .{ .session_id = try out.dupe(u8, id), .forked = true, .removed_item_ids = removed };
+}
+
+/// Moves the session to thread `id`, which continues its thread, such
+/// as a fork a rewind made, and reports the new session ID with
+/// `session_id_changed` (reason rewind). The old thread is
+/// unsubscribed, best effort. `raw` is the answer that named `id`.
+fn rebind(codex: *CodexSession, a: Allocator, id: []const u8, raw: RawJson) void {
+    codex.mutex.lockUncancelable(codex.env.io);
+    const old = codex.thread;
+    codex.thread = .of(id);
+    codex.mutex.unlock(codex.env.io);
+    codex.client.unregister(old.slice());
+    codex.client.register(codex, id);
+    if (agent.json.toValue(a, .{ .threadId = old.slice() })) |params| {
+        _ = codex.client.call(a, "thread/unsubscribe", params, .{ .owner = codex, .timeout_ms = codex.client.shutdownGraceMs() }, null) catch |e|
+            log.debug("codex: unsubscribing rewound thread {s} failed: {t}", .{ old.slice(), e });
+    } else |_| {}
+    codex.client.forget(old.slice());
+    var info = codex.rt().sessionInfo(a) catch return log.err("codex: recording the session ID after a rewind failed: out of memory", .{});
+    info.id = id;
+    info.raw = raw;
+    codex.rt().setInfoFor(info, true, .rewind);
 }
 
 /// Copies the thread into a new session on the same app-server. Empty
@@ -209,6 +319,24 @@ pub fn fork(session: *Session, opts: agent.StartOptions, at_turn: []const u8, di
 pub fn rateLimits(session: *Session, a: Allocator, diag: ?*Diagnostics) Error![]const types.RateLimit {
     const codex = CodexSession.of(session);
     const response = try codex.threadCall(a, "account/rateLimits/read", null, 0, diag);
+    const snapshots = try limitSnapshots(a, response);
+    var out: std.ArrayList(types.RateLimit) = .empty;
+    codex.mutex.lockUncancelable(codex.env.io);
+    defer codex.mutex.unlock(codex.env.io);
+    for (snapshots.ids) |id| {
+        try translate.storeRateLimitLocked(codex, id, try agent.json.encodeValue(a, snapshots.by_id.map.get(id).?));
+        const snapshot = translate.rateLimitSnapshotLocked(codex, a, id);
+        try out.appendSlice(a, try decode.rateLimits(a, snapshot, providerkit.firstOf(&.{ snapshot.str("limitId"), id })));
+    }
+    return out.items;
+}
+
+/// The native snapshots of an account/rateLimits/read answer by limit ID,
+/// and their IDs with the main Codex allowance first, then the others in
+/// order.
+pub const LimitSnapshots = struct { ids: []const []const u8, by_id: ObjectBuilder };
+
+pub fn limitSnapshots(a: Allocator, response: JsonView) Allocator.Error!LimitSnapshots {
     var snapshots: ObjectBuilder = .init(a);
     if (response.get("rateLimitsByLimitId").object()) |by_limit| try snapshots.putAll(by_limit);
     if (snapshots.map.count() == 0) if (response.get("rateLimits").v) |main| if (main == .object) {
@@ -223,15 +351,7 @@ pub fn rateLimits(session: *Session, a: Allocator, diag: ?*Diagnostics) Error![]
             return std.mem.lessThan(u8, x, y);
         }
     }.less);
-    var out: std.ArrayList(types.RateLimit) = .empty;
-    codex.mutex.lockUncancelable(codex.env.io);
-    defer codex.mutex.unlock(codex.env.io);
-    for (ids) |id| {
-        try translate.storeRateLimitLocked(codex, id, try agent.json.encodeValue(a, snapshots.map.get(id).?));
-        const snapshot = translate.rateLimitSnapshotLocked(codex, a, id);
-        try out.appendSlice(a, try decode.rateLimits(a, snapshot, providerkit.firstOf(&.{ snapshot.str("limitId"), id })));
-    }
-    return out.items;
+    return .{ .ids = ids, .by_id = snapshots };
 }
 
 /// Sends any app-server method with `params` and returns the result.
@@ -355,7 +475,7 @@ pub fn unarchive(codex: *CodexSession, a: Allocator, thread: []const u8, diag: ?
     var call_diag: Diagnostics = .{};
     _ = codex.client.call(a, "thread/unarchive", try agent.json.toValue(a, .{ .threadId = thread }), .{ .owner = codex }, &call_diag) catch |e| {
         const info = Diagnostics.of(&call_diag, e);
-        if (decode.containsIgnoreCase(session_module.protocolMessage(info), "no archived rollout found")) return;
+        if (session_module.isNotArchived(info)) return;
         return session_module.forward(diag, info, e);
     };
 }

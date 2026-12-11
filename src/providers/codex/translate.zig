@@ -6,6 +6,7 @@ const agent = @import("agent");
 const decode = @import("decode.zig");
 const requests = @import("requests.zig");
 const session_module = @import("session.zig");
+const terminals = @import("terminals.zig");
 const CodexSession = session_module.CodexSession;
 const Allocator = std.mem.Allocator;
 const types = agent.types;
@@ -31,10 +32,6 @@ const max_turn_order = 256;
 const max_children = 256;
 /// Bounds the recent stopped turns whose late subagent turns are stopped.
 const max_stopped_turns = 32;
-/// Bound the turns whose background terminals are remembered, and the
-/// terminals remembered per turn.
-const max_process_turns = 32;
-const max_turn_processes = 32;
 /// Bounds the remembered auto-review denials of items not completed yet.
 const max_denials = 64;
 
@@ -88,9 +85,6 @@ pub const Translator = struct {
     turn_item_ids: IdMap(std.ArrayList(Id)) = .empty,
     /// Pending async question requests → their turn.
     async_turns: IdMap(Id) = .empty,
-    /// Turn → the background terminals (commandExecution processId) it
-    /// started that did not finish, oldest turn first.
-    turn_processes: IdMap(std.ArrayList(Id)) = .empty,
     /// Steered input by its turn ID.
     steers: IdMap(Steer) = .empty,
     /// Turns this session started whose user message Codex has not
@@ -120,8 +114,6 @@ pub const Translator = struct {
         for (translator.turn_item_ids.values()) |*list| list.deinit(gpa);
         translator.turn_item_ids.deinit(gpa);
         translator.async_turns.deinit(gpa);
-        for (translator.turn_processes.values()) |*list| list.deinit(gpa);
-        translator.turn_processes.deinit(gpa);
         translator.steers.deinit(gpa);
         translator.prompt_pending.deinit(gpa);
         for (translator.denials.values()) |text| gpa.free(text);
@@ -563,6 +555,7 @@ fn turnCompleted(codex: *CodexSession, a: Allocator, params: JsonView, raw: RawJ
     // Steered input Codex never recorded did not run; the rest ends with
     // the turn it joined.
     dropSteers(codex, a, id);
+    terminals.turnEnded(codex, id);
     // A turn unknown while a turn/start is in flight may be that start's:
     // the runtime holds its result until the start is accepted.
     codex.rt().finishTurn(id, result);
@@ -641,49 +634,6 @@ fn dropSteers(codex: *CodexSession, a: Allocator, turn: []const u8) void {
     }
     unlock(codex);
     for (dropped.items) |id| if (id.len > 0) codex.rt().steerDropped(id);
-}
-
-// ---------------------------------------------------------------- terminals
-
-/// Records a main-thread command's background terminal for its turn while
-/// the command runs, and forgets it once it completed.
-fn noteProcessLocked(codex: *CodexSession, turn: []const u8, thread_item: JsonView, completed: bool) void {
-    const process = thread_item.str("processId");
-    if (turn.len == 0 or process.len == 0 or !eql(thread_item.str("type"), "commandExecution")) return;
-    const gpa = codex.env.gpa;
-    const turns = &codex.translator.turn_processes;
-    if (completed) {
-        // A failed command can still run: Codex reports the live command of
-        // an interrupted turn as failed.
-        if (!eql(thread_item.str("status"), "completed")) return;
-        const list = turns.getPtr(.of(turn)) orelse return;
-        for (list.items, 0..) |*id, i| if (id.eql(process)) {
-            _ = list.orderedRemove(i);
-            break;
-        };
-        return;
-    }
-    const gop = turns.getOrPut(gpa, .of(turn)) catch return outOfMemory("remembering a background terminal");
-    if (!gop.found_existing) gop.value_ptr.* = .empty;
-    if (gop.value_ptr.items.len < max_turn_processes and !containsId(gop.value_ptr.items, process))
-        gop.value_ptr.append(gpa, .of(process)) catch outOfMemory("remembering a background terminal");
-    if (turns.count() > max_process_turns) {
-        var list = turns.values()[0];
-        list.deinit(gpa);
-        turns.orderedRemoveAt(0);
-    }
-}
-
-/// Takes the background terminals of turn `turn` that did not finish,
-/// allocated from `a`.
-pub fn takeTurnProcesses(codex: *CodexSession, a: Allocator, turn: []const u8) []const []const u8 {
-    var out: std.ArrayList([]const u8) = .empty;
-    lock(codex);
-    defer unlock(codex);
-    var list = (codex.translator.turn_processes.fetchOrderedRemove(.of(turn)) orelse return &.{}).value;
-    defer list.deinit(codex.env.gpa);
-    for (list.items) |*id| out.append(a, a.dupe(u8, id.slice()) catch continue) catch outOfMemory("listing background terminals");
-    return out.items;
 }
 
 // ---------------------------------------------------------------- auto review
@@ -801,7 +751,7 @@ fn onItem(codex: *CodexSession, a: Allocator, completed: bool, params: JsonView,
     var restore: ?[]u8 = null;
     lock(codex);
     noteItemLocked(codex, turn, item.id);
-    noteProcessLocked(codex, turn, params.get("item"), completed);
+    terminals.noteProcessLocked(codex, turn, params.get("item"), completed);
     if (item.kind == .user_message) _ = translator.prompt_pending.orderedRemove(.of(turn));
     if (completed) {
         applyDenialLocked(codex, a, &item);
