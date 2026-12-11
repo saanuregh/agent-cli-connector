@@ -477,7 +477,9 @@ arrive before the reply; the bindings do this.
 ### Breaking changes in protocol 2
 
 - One `interrupt(turn_id)`; `interruptTurn` and `session/interruptTurn` are gone. `interrupt` can fail with
-  `timeout`.
+  `timeout`. On Codex, interrupting a named turn fails with `protocol` when Codex runs another turn;
+  `interrupt("")` stops whatever runs.
+- `session/wait` `timeout_ms` is optional: absent waits forever, `0` does not wait.
 - One wait contract: `wait` never interrupts, `run` interrupts on timeout, and a turn that ran is not an error (Go
   `TurnResult.Err()`; Rust `Turn::wait(Option<Duration>)` replaces `wait_timeout`, and `run` takes a timeout).
 - `session/respond {session, request_id, response}` with the tagged `Response` replaces `request/respond`; generated
