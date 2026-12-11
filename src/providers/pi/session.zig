@@ -329,7 +329,10 @@ pub const PiSession = struct {
         const pi: *PiSession = @ptrCast(@alignCast(context));
         pi.wait_mutex.lockUncancelable(pi.io);
         pi.exited = true;
-        const commands_waiting = pi.waiters.items.len > 0;
+        // An answered command's caller may not have removed its waiter yet.
+        const commands_waiting = for (pi.waiters.items) |waiter| {
+            if (waiter.line == null) break true;
+        } else false;
         for (pi.waiters.items) |waiter| waiter.done.set(pi.io);
         pi.wait_mutex.unlock(pi.io);
         pi.lock();
