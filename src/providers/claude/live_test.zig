@@ -8,7 +8,15 @@ const std = @import("std");
 const agent = @import("agent");
 const claude = @import("root.zig");
 const history = @import("history.zig");
+const ClaudeProvider = @import("provider.zig").Provider;
 const types = agent.types;
+
+/// The folder the CLI keeps `dir`'s transcripts in, under its config
+/// directory (`CLAUDE_CONFIG_DIR` or ~/.claude).
+fn projectFolder(a: std.mem.Allocator, provider: agent.Provider, dir: []const u8) ![]const u8 {
+    const impl: *const ClaudeProvider = @ptrCast(@alignCast(provider.ptr));
+    return std.fs.path.join(a, &.{ try impl.configDir(a, .{}, null), "projects", try history.projectDirName(a, dir) });
+}
 
 const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(180), .clock = .awake } };
 
@@ -31,12 +39,10 @@ test "live claude fork persists before its first turn" {
 
     const dir = "/tmp/claude-live-fork-check";
     std.Io.Dir.cwd().createDirPath(io, dir) catch {};
-    const home = std.testing.environ.getPosix("HOME").?;
-    const project = try std.fs.path.join(a, &.{ home, ".claude", "projects", try history.projectDirName(a, dir) });
-    const project_existed = if (std.Io.Dir.cwd().access(io, project, .{})) |_| true else |_| false;
-
     const provider = try claude.create(env, .{});
     defer provider.deinit();
+    const project = try projectFolder(a, provider, dir);
+    const project_existed = if (std.Io.Dir.cwd().access(io, project, .{})) |_| true else |_| false;
     var created: std.ArrayList([]const u8) = .empty;
     defer {
         for (created.items) |id| provider.deleteSession(id, .{ .cwd = dir }, null) catch |e| std.debug.print("  delete {s}: {t}\n", .{ id, e });
@@ -242,8 +248,7 @@ fn checkTranscript(c: *Ctx, _: []const u8) !void {
     c.r.expect(echoed, "D59 Input.turn_id -> Item.input_turn_id", "sent {s}, found={}", .{ host_turn, echoed });
 
     // Whether the CLI wrote a /model row at all decides if F2 was exercised.
-    const home = c.env.environ.getPosix("HOME") orelse "";
-    const file = try std.fmt.allocPrint(c.a, "{s}/.claude/projects/{s}/{s}.jsonl", .{ home, try history.projectDirName(c.a, check_dir), id });
+    const file = try std.fmt.allocPrint(c.a, "{s}/{s}.jsonl", .{ try projectFolder(c.a, c.provider, check_dir), id });
     const transcript = std.Io.Dir.cwd().readFileAlloc(c.env.io, file, c.a, .limited(64 << 20)) catch "";
     if (std.mem.indexOf(u8, transcript, "/model") == null)
         c.r.observed("F2 /model row", "the transcript has no /model row; not exercised ({d} prompts)", .{prompts})
@@ -305,12 +310,10 @@ test "live claude checks" {
     const a = arena.allocator();
 
     std.Io.Dir.cwd().createDirPath(io, check_dir) catch {};
-    const home = std.testing.environ.getPosix("HOME").?;
-    const project = try std.fs.path.join(a, &.{ home, ".claude", "projects", try history.projectDirName(a, check_dir) });
-    const project_existed = if (std.Io.Dir.cwd().access(io, project, .{})) |_| true else |_| false;
-
     const provider = try claude.create(env, .{});
     defer provider.deinit();
+    const project = try projectFolder(a, provider, check_dir);
+    const project_existed = if (std.Io.Dir.cwd().access(io, project, .{})) |_| true else |_| false;
     var c: Ctx = .{ .env = env, .a = a, .provider = provider };
     defer {
         for (c.created.items) |id| provider.deleteSession(id, .{ .cwd = check_dir }, null) catch |e| std.debug.print("  delete {s}: {t}\n", .{ id, e });

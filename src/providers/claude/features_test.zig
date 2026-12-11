@@ -108,6 +108,17 @@ test "rewind files restores files first and reports them; it needs checkpointing
         try std.testing.expectEqualStrings("b.txt", files.files_changed[1]);
         try std.testing.expectEqualStrings(session_id, files.session_id);
         try std.testing.expect(!contains(try h.file("out.txt"), "rewind_conversation"));
+        // Only a dry run lists the files, so one runs before the rewind.
+        var dry_runs: usize = 0;
+        var rewinds: usize = 0;
+        for (try h.fileLines("out.txt")) |line| if (contains(line, "\"subtype\":\"rewind_files\"")) {
+            if (contains(line, "\"dry_run\":true")) {
+                try std.testing.expectEqual(@as(usize, 0), rewinds);
+                dry_runs += 1;
+            } else if (contains(line, "\"dry_run\":false")) rewinds += 1;
+        };
+        try std.testing.expectEqual(@as(usize, 1), dry_runs);
+        try std.testing.expectEqual(@as(usize, 1), rewinds);
 
         const both = try s.rewind("p1", .{ .what = .both }, a, null);
         try std.testing.expectEqualStrings("a.txt", both.files_changed[0]);

@@ -66,6 +66,7 @@ test "live codex" {
 
     const dir = "/tmp/codex-live-check";
     std.Io.Dir.cwd().createDirPath(env.io, dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(env.io, dir) catch {};
 
     const shared = std.testing.environ.getPosix("CODEX_SHARED") != null;
     const provider = try codex.create(env, .{ .client_name = "agent-cli-connector-check", .shared_server = shared, .path = std.testing.environ.getPosix("CODEX_PATH") orelse "" });
@@ -86,6 +87,7 @@ test "live codex" {
     const info = try session.info(a);
     std.debug.print("started: id={s} model={s} effort={s} mode={s} version={s}\n", .{ info.id, info.model, info.effort, info.permission_mode, info.version });
     const id = try session.id(a);
+    defer provider.deleteSession(id, .{ .cwd = dir }, null) catch |e| std.debug.print("  delete {s}: {t}\n", .{ id, e });
 
     std.debug.print("turn 1 (streaming text):\n", .{});
     var turn = try session.send(.{ .text = "Reply with exactly the word: pong" }, null);
@@ -133,6 +135,7 @@ test "live codex" {
     std.debug.print("fork:\n", .{});
     const forked = try session.fork(.{}, "", null);
     const fork_info = try forked.info(a);
+    defer provider.deleteSession(fork_info.id, .{ .cwd = dir }, null) catch |e| std.debug.print("  delete {s}: {t}\n", .{ fork_info.id, e });
     turn = try forked.send(.{ .text = "Reply with exactly: forked" }, null);
     try drive(forked, turn.id.slice(), .deny, false);
     result = try turn.wait(a, timeout, null);

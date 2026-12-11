@@ -70,7 +70,9 @@
 //!   - Plans from todo tools are `plan` items, one per run, updated in
 //!     place; a compaction's item starts `in_progress` with the
 //!     compaction. readHistory has no plan items, and its compaction
-//!     items carry Pi's entry IDs, which live items do not know.
+//!     items carry Pi's entry IDs, which live items do not know. Pi's
+//!     session file does not keep `Input.turn_id`, so only live user items
+//!     have `input_turn_id`.
 //!   - Session switches (the new_session, switch_session, clone, and fork
 //!     commands through `call`) and compact hold the session like a turn:
 //!     they fail while a turn runs or input is queued, and input sent while

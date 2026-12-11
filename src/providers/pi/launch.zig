@@ -217,7 +217,12 @@ fn buildArgs(pi: *PiSession, a: Allocator, env_map: *types.StringMap, diag: ?*Di
     if (cfg.disallowed_tools.len > 0) try args.appendSlice(a, &.{ "--exclude-tools", try std.mem.join(a, ",", cfg.disallowed_tools) });
     if (session_options.no_mcp) try args.append(a, "--no-mcp");
     const dir = kit.firstOf(&.{ session_options.session_dir, pi.provider.options.session_dir });
-    if (dir.len > 0) try args.appendSlice(a, &.{ "--session-dir", dir });
+    if (dir.len > 0) {
+        try args.appendSlice(a, &.{ "--session-dir", dir });
+        // Extensions such as pi-subagents store their sessions under this
+        // variable, not --session-dir.
+        try env_map.map.put(a, "PI_CODING_AGENT_SESSION_DIR", dir);
+    }
     if (session_options.trust_project) |trust| try args.append(a, if (trust) "--approve" else "--no-approve");
     if (session_options.offline) try args.append(a, "--offline");
     try args.appendSlice(a, pi.provider.options.extra_args);

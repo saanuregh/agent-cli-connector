@@ -48,6 +48,8 @@ const Ctx = struct {
     /// The answer to the last mid-run send: its turn, or the error.
     midrun: ?(agent.Error!agent.Turn) = null,
     compaction_items: u32 = 0,
+    /// `input_turn_id` of the last live user message item.
+    user_input_turn_id: []const u8 = "",
     nested_tasks: u32 = 0,
     tasks: u32 = 0,
 
@@ -58,8 +60,10 @@ const Ctx = struct {
 
     fn note(c: *Ctx, event: types.Event) void {
         switch (event.payload) {
-            .item_completed => |completed| if (completed.item.kind == .compaction) {
-                c.compaction_items += 1;
+            .item_completed => |completed| switch (completed.item.kind) {
+                .compaction => c.compaction_items += 1,
+                .user_message => c.user_input_turn_id = c.a.dupe(u8, completed.item.input_turn_id) catch "",
+                else => {},
             },
             .task_updated => |updated| if (updated.task.status == .running) {
                 c.tasks += 1;
@@ -97,14 +101,17 @@ const Ctx = struct {
 
 fn checkTurnId(c: *Ctx, name: []const u8) !void {
     const host_turn = try std.fmt.allocPrint(c.a, "host:turn/{d}", .{std.Io.Clock.real.now(c.env.io).toMilliseconds()});
+    c.user_input_turn_id = "";
     const result = try c.drive(.{ .text = "Reply with just OK.", .turn_id = host_turn }, .none);
+    c.r.expect(std.mem.eql(u8, result.turn_id, host_turn) and std.mem.eql(u8, c.user_input_turn_id, host_turn), name, "sent {s}; result turn {s}; live user item input_turn_id {s}", .{ host_turn, result.turn_id, c.user_input_turn_id });
+    // Pi's session file has no field for the ID, so history cannot carry it.
     const id = try c.session.id(c.a);
     const items = try c.provider.readHistory(c.a, id, .{ .cwd = check_dir }, &c.diag);
     var found = false;
     for (items) |item| if (item.kind == .user_message and std.mem.eql(u8, item.input_turn_id, host_turn)) {
         found = true;
     };
-    c.r.expect(std.mem.eql(u8, result.turn_id, host_turn) and found, name, "sent {s}; result turn {s}; history input_turn_id found={}", .{ host_turn, result.turn_id, found });
+    c.r.observed("D59 Input.turn_id in history", "history input_turn_id found={}", .{found});
 }
 
 fn checkSteer(c: *Ctx, name: []const u8) !void {
@@ -137,15 +144,14 @@ fn checkTierMidrun(c: *Ctx, name: []const u8) !void {
 }
 
 fn checkSubagents(c: *Ctx, name: []const u8) !void {
-    const info = try c.session.info(c.a);
-    var installed = false;
-    for (info.tools) |tool| if (std.mem.eql(u8, tool, "subagent")) {
-        installed = true;
-    };
-    if (!installed) return c.r.skip(name, "no subagent tool; pi-subagents is not installed", .{});
+    // SessionInfo.tools lists only host tools on Pi, so the extension's
+    // command list tells whether it is loaded.
+    const raw = try c.provider.call(c.a, "get_commands", null, .{}, &c.diag);
+    const commands = if (raw) |r| r.bytes else "";
+    if (std.mem.indexOf(u8, commands, "@tintinweb/pi-subagents") == null) return c.r.skip(name, "@tintinweb/pi-subagents is not installed", .{});
     c.tasks = 0;
     c.nested_tasks = 0;
-    const result = try c.drive(.{ .text = "Use the subagent tool to run one agent whose task is: use the subagent tool to run one agent that replies OK. Reply with just done." }, .none);
+    const result = try c.drive(.{ .text = "Use the Agent tool to run one agent whose task is: use the Agent tool to run one agent that replies OK. Reply with just done." }, .none);
     // Agents report finished after the turn.
     while (c.session.nextEvent(.{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } })) |owned| {
         defer owned.destroy();
@@ -155,6 +161,13 @@ fn checkSubagents(c: *Ctx, name: []const u8) !void {
 }
 
 fn checkCompaction(c: *Ctx, name: []const u8) !void {
+    // Pi compacts only what lies before its last keepRecentTokens (20000
+    // by default, estimated at four characters a token), so one large
+    // prompt puts the earlier turns past that.
+    const filler = try c.a.alloc(u8, 100_000);
+    @memset(filler, 'a');
+    for (0..filler.len / 10) |i| filler[i * 10] = ' ';
+    _ = try c.drive(.{ .text = try std.fmt.allocPrint(c.a, "{s}\nIgnore the text above. Reply with just OK.", .{filler}) }, .none);
     c.compaction_items = 0;
     try c.session.compact("", &c.diag);
     while (c.session.nextEvent(.{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } })) |owned| {

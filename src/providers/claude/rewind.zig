@@ -68,7 +68,10 @@ pub fn rewind(s: *Session, turn_id: []const u8, opts: types.RewindOptions, a: Al
 
 /// Undoes the file changes made since the prompt of `turn_id` and returns
 /// the files the CLI restored. A refusal (`canRewind` false) fails with
-/// `protocol`, code "rewind_files_refused", and the CLI's reason.
+/// `protocol`, code "rewind_files_refused", and the CLI's reason. Only a dry
+/// run lists `filesChanged`, so the list comes from one before the rewind;
+/// it still names files the rewind then skips for link safety, which the
+/// CLI only counts (`skippedLinks`).
 pub fn rewindFiles(claude: *ClaudeSession, a: Allocator, turn_id: []const u8, diag: ?*Diagnostics) errors.Error![]const []const u8 {
     const io = claude.io();
     claude.swap_lock.lockSharedUncancelable(io);
@@ -76,14 +79,20 @@ pub fn rewindFiles(claude: *ClaudeSession, a: Allocator, turn_id: []const u8, di
     try claude.rt().ensureOpen(diag);
     if (claude.rt().busy()) return errors.fail(diag, .invalid_params, "claude: cannot rewind files while a turn runs", .{});
     const target = try resolveTarget(claude, a, turn_id, diag);
-    const raw = try control.control(claude, a, "rewind_files", try RawJson.encode(a, .{ .user_message_id = target.uuid }), .{}, diag);
+    const preview = try requestRewindFiles(claude, a, target.uuid, true, diag);
+    _ = try requestRewindFiles(claude, a, target.uuid, false, diag);
+    return preview.get("filesChanged").strings(a);
+}
+
+fn requestRewindFiles(claude: *ClaudeSession, a: Allocator, uuid: []const u8, dry_run: bool, diag: ?*Diagnostics) errors.Error!JsonView {
+    const raw = try control.control(claude, a, "rewind_files", try RawJson.encode(a, .{ .user_message_id = uuid, .dry_run = dry_run }), .{}, diag);
     const response = JsonView.parseBytes(a, raw);
     if (!response.flag("canRewind")) return errors.failWith(diag, .{
         .kind = .protocol,
         .code = "rewind_files_refused",
         .message = try std.fmt.allocPrint(a, "claude: rewind files refused: {s}", .{kit.firstOf(&.{ response.str("error"), "no reason given" })}),
     });
-    return response.get("filesChanged").strings(a);
+    return response;
 }
 
 /// The prompt UUID a rewind starts at, with the transcript it was found in

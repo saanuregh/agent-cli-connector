@@ -24,7 +24,9 @@ pub const Options = struct {
     /// Where sessions are stored and looked up. Empty means Pi's own
     /// resolution: PI_CODING_AGENT_SESSION_DIR, then sessionDir in the
     /// project's .pi/settings.json, then in the agent directory's
-    /// settings.json, then the agent directory's sessions folder.
+    /// settings.json, then the agent directory's sessions folder. Set, it
+    /// is also exported as PI_CODING_AGENT_SESSION_DIR, so extensions that
+    /// store sessions (pi-subagents) use it too.
     session_dir: []const u8 = "",
 };
 

@@ -137,8 +137,11 @@ test "nested subagents name their parent and report their own usage" {
         \\    status event '{\"event\":\"created\",\"payload\":{\"id\":\"p1\",\"type\":\"general-purpose\",\"depth\":1,\"isBackground\":true}}'
         \\    status event '{\"event\":\"started\",\"payload\":{\"id\":\"n1\",\"type\":\"Explore\",\"depth\":2,\"parentAgentId\":\"p1\"}}'
         \\    status event '{\"event\":\"completed\",\"payload\":{\"id\":\"n1\",\"status\":\"completed\",\"depth\":2,\"parentAgentId\":\"p1\",\"result\":\"found\",\"usage\":{\"totalTokens\":30},\"ownUsage\":{\"totalTokens\":10}}}';;
-    ), .{});
+        \\  *'"type":"get_state"'*) data="{\"sessionId\":\"s1\",\"sessionFile\":\"\",\"sessionName\":\"$PI_CODING_AGENT_SESSION_DIR\"}";;
+    ), .{ .provider_options = .of("{\"session_dir\":\"/tmp/pi-sessions\"}") });
     defer f.deinit();
+    // pi-subagents stores agent sessions where this variable points.
+    try testing.expectEqualStrings("/tmp/pi-sessions", (try f.session.info(f.arena.allocator())).title);
     try f.call("emit");
     const parent = try f.nextTask();
     try testing.expectEqualStrings("p1", parent.id);

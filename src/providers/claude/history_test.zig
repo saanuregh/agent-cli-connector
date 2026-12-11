@@ -55,7 +55,11 @@ test "a /model row is not a prompt in history, summaries, or rewind" {
 
     const items = try store.provider.readHistory(a, session_id, .{ .cwd = cwd }, null);
     var users: std.ArrayList([]const u8) = .empty;
-    for (items) |item| if (item.kind == .user_message) try users.append(a, item.text);
+    for (items) |item| if (item.kind == .user_message) {
+        try users.append(a, item.text);
+        // The CLI stores a prompt under the uuid it was sent with: its turn ID.
+        try std.testing.expectEqualStrings(item.turn_id, item.input_turn_id);
+    };
     try std.testing.expectEqual(@as(usize, 2), users.items.len);
     try std.testing.expectEqualStrings("first", users.items[0]);
     try std.testing.expectEqualStrings("second", users.items[1]);

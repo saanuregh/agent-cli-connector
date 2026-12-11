@@ -137,6 +137,14 @@ pub fn build(b: *std.Build) void {
         agent.addImport(name, if (on) mod else no_provider);
 
         const run = b.addRunArtifact(b.addTest(.{ .root_module = mod }));
+        // The live tests read <PROVIDER>_LIVE at run time, which the build
+        // cache does not see; without this a cached offline run is reused.
+        const live_var = comptime blk: {
+            var upper: [name.len]u8 = undefined;
+            _ = std.ascii.upperString(&upper, name);
+            break :blk upper ++ "_LIVE";
+        };
+        if (b.graph.environ_map.get(live_var) != null) run.has_side_effects = true;
         b.step("test-" ++ name, "Run the " ++ name ++ " provider tests").dependOn(&run.step);
         if (on) test_step.dependOn(&run.step);
     }

@@ -657,6 +657,8 @@ const Builder = struct {
         var item: types.Item = .{ .id = id, .kind = kind, .text = block_text, .raw = try block.raw(a) };
         if (eql(entry.type, "user")) {
             item.text = try decode.normalizeCommand(a, block_text);
+            // The CLI keeps the uuid the message was sent with, which is its turn ID.
+            item.input_turn_id = entry.uuid;
             item.synthetic = entry.is_synthetic or std.mem.startsWith(u8, std.mem.trim(u8, block_text, " \t\r\n"), "<task-notification>");
         } else {
             if (entry.aborted) item.status = .cancelled;
