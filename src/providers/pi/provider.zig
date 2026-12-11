@@ -8,12 +8,14 @@ const types = agent.types;
 const errors = agent.providerkit.errors;
 const kit = agent.providerkit;
 const JsonView = agent.json.JsonView;
+const RawJson = agent.json.RawJson;
 const Error = errors.Error;
 const Diagnostics = errors.Diagnostics;
 const decode = @import("decode.zig");
 const history = @import("history.zig");
 const options = @import("options.zig");
 const pi_session = @import("session.zig");
+const launch = @import("launch.zig");
 
 const name = @import("root.zig").name;
 
@@ -100,8 +102,9 @@ pub fn capabilities(with_bridge: bool) types.Capabilities {
         .set_title = true,
         .system_prompt = true,
         .cost_reporting = true,
-        // Subagent extensions, such as Pi's example subagent tool, report
-        // their runs in tool results.
+        // Subagent extensions report their runs in tool results, such as
+        // Pi's example subagent tool, or on the extension event bus, as
+        // pi-subagents does (subagents.zig).
         .subagents = true,
         .tasks = true,
         // With a todo extension, such as Pi's example todo tool.
@@ -117,8 +120,7 @@ pub fn capabilities(with_bridge: bool) types.Capabilities {
         // Not set: plans arrive whole from todo tool results
         // (plan_updated, no plan_delta); requests come from the main
         // agent only; Pi delivers steering after running tool calls
-        // finish; Pi has no dialogs, other native requests, or calls
-        // without a session.
+        // finish; Pi has no dialogs or other native requests.
         .check = true,
         .list_models = true,
         .list_sessions = true,
@@ -140,7 +142,7 @@ fn vtableFor(comptime with_bridge: bool) agent.providerkit.ProviderVTable {
     return .{
         .name = name,
         .capabilities = capabilities(with_bridge),
-        .session = &pi_session.PiSession.vtable,
+        .session = if (with_bridge) &pi_session.PiSession.vtable else &pi_session.PiSession.vtable_without_bridge,
         .start = start,
         .deinit = deinit,
         .check = check,
@@ -149,6 +151,7 @@ fn vtableFor(comptime with_bridge: bool) agent.providerkit.ProviderVTable {
         .read_history = readHistory,
         .delete_session = deleteSession,
         .list_subagents = listSubagents,
+        .call = call,
     };
 }
 
@@ -191,7 +194,7 @@ fn deinit(ptr: *anyopaque) void {
 }
 
 fn start(ptr: *anyopaque, opts: agent.StartOptions, diag: ?*Diagnostics) Error!*agent.Session {
-    return pi_session.start(of(ptr), opts, diag);
+    return launch.start(of(ptr), opts, diag);
 }
 
 /// Runs "pi --version" (once per provider), requires `minimum_version`,
@@ -211,23 +214,57 @@ fn check(ptr: *anyopaque, a: Allocator, _: ?*Diagnostics) Error!types.ProviderSt
     return status;
 }
 
-/// The configured models, as "provider/id". Extensions load, since they
-/// can register model providers.
-fn listModels(ptr: *anyopaque, a: Allocator, _: types.ListModelsOptions, diag: ?*Diagnostics) Error![]const types.Model {
-    const provider = of(ptr);
-    const io = provider.env.io;
-    const dir = try kit.tempDir(provider.env, a, "agent-pi-models", diag);
-    // Best effort: a left-over directory under TMPDIR is harmless.
-    defer Io.Dir.cwd().deleteTree(io, dir) catch {};
-    const session = try start(ptr, .{ .config = .{
-        .cwd = dir,
-        .ephemeral = true,
-        .provider_options = .of("{\"disable_bridge\":true,\"no_skills\":true,\"no_prompt_templates\":true,\"no_context_files\":true,\"no_mcp\":true}"),
-    } }, diag);
-    defer session.deinit();
-    const pi = pi_session.PiSession.of(session);
-    const data = try pi.command(a, "get_available_models", .{}, diag);
-    const info = try session.info(a);
+/// A short-lived "pi --mode rpc --offline --no-session" without the
+/// bridge, for commands that need no session. It runs in `cwd`, whose
+/// project settings, extensions, skills, and prompts then apply, or in an
+/// empty temporary directory when `cwd` is empty. `provider_options` adds
+/// to the session options.
+const Scratch = struct {
+    session: *agent.Session,
+    temp_dir: []const u8,
+    io: Io,
+
+    fn start(ptr: *anyopaque, a: Allocator, cwd: []const u8, provider_options: []const u8, diag: ?*Diagnostics) Error!Scratch {
+        const provider = of(ptr);
+        const io = provider.env.io;
+        const temp_dir = if (cwd.len > 0) "" else try kit.tempDir(provider.env, a, "agent-pi", diag);
+        // Best effort: a left-over directory under TMPDIR is harmless.
+        errdefer if (temp_dir.len > 0) Io.Dir.cwd().deleteTree(io, temp_dir) catch {};
+        const session = try launch.start(provider, .{ .config = .{
+            .cwd = kit.firstOf(&.{ cwd, temp_dir }),
+            .ephemeral = true,
+            .provider_options = .of(try std.fmt.allocPrint(a, "{{\"disable_bridge\":true,\"offline\":true{s}}}", .{provider_options})),
+        } }, diag);
+        return .{ .session = session, .temp_dir = temp_dir, .io = io };
+    }
+
+    fn command(scratch: Scratch, a: Allocator, method: []const u8, params: ?RawJson, diag: ?*Diagnostics) Error!JsonView {
+        return pi_session.PiSession.of(scratch.session).command(a, method, params, diag);
+    }
+
+    fn deinit(scratch: Scratch) void {
+        scratch.session.deinit();
+        if (scratch.temp_dir.len > 0) Io.Dir.cwd().deleteTree(scratch.io, scratch.temp_dir) catch {};
+    }
+};
+
+/// Sends Pi RPC command `method`, such as get_commands or
+/// get_available_models, to a short-lived Pi in `opts.cwd` (see `Scratch`)
+/// and returns its data.
+fn call(ptr: *anyopaque, a: Allocator, method: []const u8, params: ?RawJson, opts: types.CallOptions, diag: ?*Diagnostics) Error!?RawJson {
+    const scratch = try Scratch.start(ptr, a, opts.cwd, "", diag);
+    defer scratch.deinit();
+    return (try scratch.command(a, method, params, diag)).raw(a);
+}
+
+/// The configured models, as "provider/id", for a Pi in `opts.cwd` (see
+/// `Scratch`). Extensions load, since they can register model providers;
+/// skills, prompts, context files, and MCP servers do not.
+fn listModels(ptr: *anyopaque, a: Allocator, opts: types.ListModelsOptions, diag: ?*Diagnostics) Error![]const types.Model {
+    const scratch = try Scratch.start(ptr, a, opts.cwd, ",\"no_skills\":true,\"no_prompt_templates\":true,\"no_context_files\":true,\"no_mcp\":true", diag);
+    defer scratch.deinit();
+    const data = try scratch.command(a, "get_available_models", null, diag);
+    const info = try scratch.session.info(a);
     var out: std.ArrayList(types.Model) = .empty;
     for (data.get("models").items()) |v| {
         const model = JsonView.of(v);
@@ -243,6 +280,7 @@ fn listModels(ptr: *anyopaque, a: Allocator, _: types.ListModelsOptions, diag: ?
             .input_modalities = try model.get("input").strings(a),
             .efforts = efforts,
             .default_effort = decode.clampEffort(info.effort, efforts),
+            .service_tiers = try decode.serviceTiers(a, model),
         });
     }
     return out.toOwnedSlice(a);

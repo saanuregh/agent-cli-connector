@@ -281,7 +281,7 @@ pub fn subagentTasks(a: Allocator, call_id: []const u8, result: JsonView, args: 
         var task: types.Task = .{
             .id = try std.fmt.allocPrint(a, "{s}:subagent:0", .{call_id}),
             .kind = .subagent,
-            .native_kind = "subagent-tool",
+            .native_kind = types.task_native_kind.subagent_tool,
             .status = .running,
             .description = kit.firstOf(&.{ details.str("description"), args.str("description"), args.str("prompt") }),
             .tool_call_id = call_id,
@@ -310,7 +310,7 @@ pub fn subagentTasks(a: Allocator, call_id: []const u8, result: JsonView, args: 
         var task: types.Task = .{
             .id = try std.fmt.allocPrint(a, "{s}:subagent:{d}", .{ call_id, step }),
             .kind = .subagent,
-            .native_kind = "subagent-tool",
+            .native_kind = types.task_native_kind.subagent_tool,
             .status = .running,
             .description = prompt,
             .tool_call_id = call_id,
@@ -404,7 +404,35 @@ pub fn todoSteps(a: Allocator, result: JsonView) Allocator.Error!?[]const types.
     return try steps.toOwnedSlice(a);
 }
 
+/// A plan as item text: one "- [x] step" line per step, "x" for done,
+/// "-" for in progress.
+pub fn planText(a: Allocator, steps: []const types.PlanStep) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (steps, 0..) |step, i| {
+        const mark: u8 = switch (step.status) {
+            .completed => 'x',
+            .in_progress => '-',
+            .pending => ' ',
+        };
+        if (i > 0) try out.append(a, '\n');
+        try out.print(a, "- [{c}] {s}", .{ mark, step.text });
+    }
+    return out.toOwnedSlice(a);
+}
+
 // ---------------------------------------------------------------- models and thinking
+
+/// The IDs of the service tiers a model offers (its serviceTiers, a list of
+/// {id, name} objects or of IDs).
+pub fn serviceTiers(a: Allocator, model: JsonView) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (model.get("serviceTiers").items()) |v| {
+        const tier = JsonView.of(v);
+        const id = if (v == .string) v.string else tier.str("id");
+        if (id.len > 0 and !kit.contains(out.items, id)) try out.append(a, id);
+    }
+    return out.toOwnedSlice(a);
+}
 
 /// Pi's thinking level for a uniform effort.
 pub fn thinkingLevel(effort: []const u8) []const u8 {

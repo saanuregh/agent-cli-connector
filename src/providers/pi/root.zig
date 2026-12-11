@@ -34,6 +34,12 @@
 //!   - On resume, model is not passed on the command line. It is applied
 //!     after start with set_model, and only when get_available_models lists
 //!     it; otherwise the session keeps its recorded model.
+//!   - service_tier (and `Input.service_tier`, from that turn on) is
+//!     applied by the bridge to each provider request: as "service_tier"
+//!     when the model lists the tier in its serviceTiers (`Model.
+//!     service_tiers`), and "fast" as Anthropic's "speed" field on
+//!     anthropic-messages models; other tiers send nothing. Without the
+//!     bridge it is ignored with a "config_ignored" notice.
 //!   - mcp_servers are registered by the bridge. Names may contain only
 //!     letters, digits, "_", and "-", and names that differ only in "-" and
 //!     "_" collide. always_load maps to Pi's "direct" exposure;
@@ -54,7 +60,15 @@
 //!   - Interrupt clears Pi's queued steering and follow-up messages before
 //!     it aborts; input queued by this library still runs afterwards.
 //!   - A steer that Pi queues into the running run gets its own turn ID,
-//!     which ends with the running turn's result.
+//!     which ends with the running turn's result. Its own `turn_started`
+//!     (with `joined_turn_id`) comes when Pi echoes its text; a steer an
+//!     interrupt clears from Pi's queue ends with code "prompt_dropped".
+//!   - A deny answer's `PermissionResponse.message` reaches the model as
+//!     the blocked tool call's result.
+//!   - Plans from todo tools are `plan` items, one per run, updated in
+//!     place; a compaction's item starts `in_progress` with the
+//!     compaction. readHistory has no plan items, and its compaction
+//!     items carry Pi's entry IDs, which live items do not know.
 //!   - Session switches (the new_session, switch_session, clone, and fork
 //!     commands through `call`) and compact hold the session like a turn:
 //!     they fail while a turn runs or input is queued, and input sent while
@@ -67,6 +81,16 @@
 //!     "value" property unless it is an object schema); a turn that ends
 //!     without calling it fails with code "no_structured_output".
 //!     Config.output_schema applies the same way to every turn without one.
+//!   - pi-subagents agents and workflow runs are tasks (native kinds
+//!     "pi-subagent", "pi-workflow"); nested and workflow agents name
+//!     their parent in `parent_task_id`, and report their own usage.
+//!     Agents stay running past the turn until pi-subagents reports them
+//!     finished. stopTask stops a top-level agent through pi-subagents'
+//!     RPC; `Capabilities.stop_task` says whether pi-subagents answered it
+//!     when the session started.
+//!   - `Provider.call` and listModels run a short-lived
+//!     "pi --mode rpc --offline --no-session" without the bridge in the
+//!     given cwd, or in an empty temporary directory.
 //!   - Pi-specific events arrive as `native` events: "pi/queue_updated",
 //!     "pi/ui_update", "pi/extension_error", "pi/entry_appended", and Pi's
 //!     own type for unmapped messages.
@@ -91,7 +115,12 @@ test {
     _ = @import("history.zig");
     _ = @import("translate.zig");
     _ = @import("session.zig");
+    _ = @import("input.zig");
+    _ = @import("launch.zig");
+    _ = @import("bridge_events.zig");
+    _ = @import("subagents.zig");
     _ = @import("control.zig");
+    _ = @import("tests.zig");
     _ = provider;
 }
 

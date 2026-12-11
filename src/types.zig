@@ -106,6 +106,7 @@ pub const task_native_kind = struct {
     pub const local_workflow = "local_workflow";
     pub const monitor = "monitor";
     pub const pi_subagent = "pi-subagent";
+    pub const pi_workflow = "pi-workflow";
     pub const subagent_tool = "subagent-tool";
     pub const thread = "thread";
     pub const wakeup = "wakeup";

@@ -19,6 +19,9 @@ const decode = @import("decode.zig");
 const history = @import("history.zig");
 const pi_session = @import("session.zig");
 const PiSession = pi_session.PiSession;
+const bridge_events = @import("bridge_events.zig");
+const input = @import("input.zig");
+const launch = @import("launch.zig");
 
 const name = @import("root.zig").name;
 
@@ -109,7 +112,7 @@ fn commands(pi: *PiSession, a: Allocator, diag: ?*Diagnostics) Error![]const typ
     var loaded = false;
     for (data.get("commands").items()) |v| {
         const command = JsonView.of(v);
-        if (eql(command.str("name"), pi_session.rewind_command) and eql(command.str("source"), "extension")) {
+        if (eql(command.str("name"), bridge_events.control_command) and eql(command.str("source"), "extension")) {
             loaded = true;
             continue;
         }
@@ -143,7 +146,7 @@ fn refreshSwitched(pi: *PiSession, a: Allocator, reason: types.SessionIdChangedR
     var gate_diag: Diagnostics = .{};
     pi.checkGate(pi.permissionMode(), &gate_diag) catch |e| {
         const message = Diagnostics.of(&gate_diag, e).message;
-        pi.rt().emitPayload(.{ .notice = .{ .level = .@"error", .code = "bridge_unloaded", .message = try std.fmt.allocPrint(a, "{s}; send refuses turns until the bridge loads again or the mode gates nothing", .{message}) } }, null);
+        pi.rt().emitPayload(.{ .notice = .{ .level = .@"error", .code = types.notice_code.bridge_unloaded, .message = try std.fmt.allocPrint(a, "{s}; send refuses turns until the bridge loads again or the mode gates nothing", .{message}) } }, null);
     };
 }
 
@@ -174,7 +177,7 @@ pub fn applyResumeModel(pi: *PiSession, a: Allocator) Allocator.Error!void {
     } else {
         const info = try pi.rt().sessionInfo(a);
         log.warn("pi: requested model {s} is not available; keeping the session's model", .{pi.cfg.model});
-        pi.rt().emitPayload(.{ .notice = .{ .level = .warning, .code = "model_unavailable", .message = try std.fmt.allocPrint(a, "model {s} is not available; the session keeps {s}", .{ pi.cfg.model, info.model }) } }, null);
+        pi.rt().emitPayload(.{ .notice = .{ .level = .warning, .code = types.notice_code.model_unavailable, .message = try std.fmt.allocPrint(a, "model {s} is not available; the session keeps {s}", .{ pi.cfg.model, info.model }) } }, null);
         return;
     };
     const full = try std.fmt.allocPrint(a, "{s}/{s}", .{ found.str("provider"), found.str("id") });
@@ -187,13 +190,31 @@ pub fn applyResumeModel(pi: *PiSession, a: Allocator) Allocator.Error!void {
         log.warn("pi: cannot apply thinking level {s}: {s}", .{ want.level, Diagnostics.of(&diag, e).message });
 }
 
-/// Switches to the input's model and effort, when set, as the input starts.
+/// Switches to the input's model, effort, and service tier, when set, as
+/// the input starts.
 pub fn applyInputSettings(pi: *PiSession, in: types.Input, diag: ?*Diagnostics) Error!void {
-    if (in.model.len == 0 and in.effort.len == 0) return;
+    if (in.model.len == 0 and in.effort.len == 0 and in.service_tier.len == 0) return;
     var arena: std.heap.ArenaAllocator = .init(pi.gpa);
     defer arena.deinit();
     if (in.model.len > 0) try setModelOn(pi, arena.allocator(), in.model, diag);
     if (in.effort.len > 0) try setEffortOn(pi, arena.allocator(), in.effort, diag);
+    if (in.service_tier.len > 0) try setServiceTier(pi, arena.allocator(), in.service_tier, diag);
+}
+
+/// Has the bridge put `tier` into the provider requests from now on. The
+/// bridge sends it only for models that list it in their serviceTiers,
+/// except "fast" on Anthropic models, which it sends as their "speed"
+/// field; any other tier, such as "standard", sends none.
+fn setServiceTier(pi: *PiSession, a: Allocator, tier: []const u8, diag: ?*Diagnostics) Error!void {
+    pi.lock();
+    const same = pi.service_tier.eql(tier);
+    pi.unlock();
+    if (same) return;
+    const answer = try bridge_events.runControl(pi, a, .{ .action = "service_tier", .tier = tier }, 0, diag);
+    if (!answer.ok) return errors.fail(diag, .protocol, "pi: service tier {s}: {s}", .{ tier, answer.err });
+    pi.lock();
+    pi.service_tier = .of(tier);
+    pi.unlock();
 }
 
 // ---------------------------------------------------------------- settings
@@ -325,35 +346,9 @@ fn rewindTo(pi: *PiSession, a: Allocator, entry: []const u8, verb: []const u8, d
     if (data.flag("cancelled")) return errors.fail(diag, .cancelled, "pi: an extension cancelled the {s}", .{verb});
 }
 
-/// Runs the bridge's rewind command. Pi runs extension commands at once
-/// and answers "handled" after the command finished, and the bridge's
-/// answer arrives before that response.
+/// Rewinds through the bridge's control command.
 fn rewindInPlace(pi: *PiSession, a: Allocator, entry: []const u8, diag: ?*Diagnostics) Error!void {
-    const nonce = pi.env().uuid();
-    const payload = try RawJson.encode(a, .{ .token = pi.token, .nonce = nonce.slice(), .targetId = entry });
-    const encoder = std.base64.url_safe_no_pad.Encoder;
-    const encoded = try a.alloc(u8, encoder.calcSize(payload.bytes.len));
-    _ = encoder.encode(encoded, payload.bytes);
-    var slot: pi_session.RewindSlot = .{ .nonce = nonce };
-    {
-        pi.lock();
-        defer pi.unlock();
-        try pi.rewinds.append(pi.gpa, &slot);
-    }
-    defer {
-        pi.lock();
-        for (pi.rewinds.items, 0..) |x, i| if (x == &slot) {
-            _ = pi.rewinds.swapRemove(i);
-            break;
-        };
-        pi.unlock();
-        pi.gpa.free(slot.err);
-    }
-    const data = try pi.command(a, "prompt", .{ .message = try std.fmt.allocPrint(a, "/{s} {s}", .{ pi_session.rewind_command, encoded }) }, diag);
-    pi.lock();
-    const answer = slot;
-    pi.unlock();
-    if (!answer.done) return errors.fail(diag, .protocol, "pi: the bridge did not answer the rewind (disposition \"{s}\")", .{data.str("disposition")});
+    const answer = try bridge_events.runControl(pi, a, .{ .action = "rewind", .targetId = entry }, 0, diag);
     if (answer.cancelled) return errors.fail(diag, .cancelled, "pi: an extension cancelled the rewind", .{});
     if (!answer.ok) return errors.fail(diag, .protocol, "pi: rewind: {s}", .{answer.err});
     return refresh(pi, a, diag);
@@ -414,7 +409,7 @@ pub fn fork(session: *Session, opts: agent.StartOptions, at_turn: []const u8, di
     cfg.fork = .{ .id = try session.id(a), .at_turn = entry };
     var start_opts = opts;
     start_opts.config = cfg;
-    return pi_session.start(pi.provider, start_opts, diag);
+    return launch.start(pi.provider, start_opts, diag);
 }
 
 // ---------------------------------------------------------------- exclusive operations
@@ -449,8 +444,8 @@ fn endExclusive(pi: *PiSession, id: Id, result: Error!Outcome, result_diag: *con
 /// The result of built-in command turn `id` that failed: interrupted when
 /// an interrupt stopped it, else failed.
 fn builtinFailure(pi: *PiSession, id: []const u8, info: types.ErrorInfo) types.TurnResult {
-    if (pi.interrupting()[0].eql(id)) return .{ .status = .interrupted, .stop_reason = "aborted", .@"error" = .{ .kind = .interrupted, .code = "aborted", .message = "turn interrupted" } };
-    return .{ .status = .failed, .stop_reason = "error", .@"error" = .{ .kind = .turn_failed, .code = "error", .message = info.message } };
+    if (pi.interrupting()[0].eql(id)) return .{ .status = .interrupted, .stop_reason = "aborted", .@"error" = .{ .kind = .interrupted, .code = types.error_code.aborted, .message = "turn interrupted" } };
+    return .{ .status = .failed, .stop_reason = "error", .@"error" = .{ .kind = .turn_failed, .code = types.error_code.@"error", .message = info.message } };
 }
 
 /// Runs Pi's compact command for built-in turn `id`.
@@ -474,7 +469,7 @@ pub fn compact(session: *Session, instructions: []const u8, diag: ?*Diagnostics)
 }
 
 /// Runs a built-in command for turn `id` (a worker).
-pub fn runBuiltin(pi: *PiSession, id: Id, kind: PiSession.BuiltinKind, args: []u8) void {
+pub fn runBuiltin(pi: *PiSession, id: Id, kind: input.BuiltinKind, args: []u8) void {
     defer pi.gpa.free(args);
     var arena: std.heap.ArenaAllocator = .init(pi.gpa);
     defer arena.deinit();

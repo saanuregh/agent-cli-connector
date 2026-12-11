@@ -1,19 +1,22 @@
 // Bridge extension loaded by the pi provider. It serves host-defined
-// tools, gates tool calls through the host's permission flow, and registers
-// MCP servers. It talks to the host through the RPC extension UI channel:
-// an input dialog whose title is a per-session token carries one JSON
-// request, and the host answers with one JSON value.
+// tools, gates tool calls through the host's permission flow, registers
+// MCP servers, and applies the service tier. It talks to the host through
+// the RPC extension UI channel: an input dialog whose title is a
+// per-session token carries one JSON request, and the host answers with
+// one JSON value.
 //
 // Configuration comes from the AGENT_CLI_BRIDGE environment variable:
-// {"token": string, "tools": [{name, description,
-// parameters, readOnly}], "mcpServers": {name: config}}
+// {"token": string, "tools": [{name, description, parameters, readOnly,
+// outputSchema}], "mcpServers": {name: config}, "serviceTier": string}
 //
 // Messages that need no answer travel as status updates whose key starts
-// with the token: "<token>:event" forwards subagent events, "<token>:user"
-// reports the session entry of each user message, and "<token>:rewind"
-// answers the rewind command. The host runs the rewind command by sending
-// the prompt "/agent-cli-rewind <base64url JSON>"; Pi runs extension
-// commands at once and records no turn for them.
+// with the token: "<token>:event" forwards subagent and workflow events,
+// "<token>:subagents" reports that pi-subagents answers its RPC channels,
+// "<token>:user" reports the session entry of each user message, and
+// "<token>:control" answers the control command. The host runs the
+// control command by sending the prompt "/agent-cli-control <JSON>"; Pi
+// runs extension commands at once, even during a run, and records no turn
+// for them. Its actions are "rewind", "service_tier", and "stop_subagent".
 //
 // A prompt that needs an answer matching a JSON Schema ends with the line
 // "<token>:output:<base64url JSON {schema}>". The input handler strips it
@@ -49,10 +52,15 @@ export default function (pi: any) {
 			label: tool.name,
 			description: tool.description ?? "",
 			parameters: tool.parameters ?? { type: "object", properties: {} },
+			// Pi versions without output schemas ignore the field.
+			outputSchema: tool.outputSchema ?? undefined,
 			annotations: tool.readOnly ? { readOnlyHint: true } : undefined,
 			async execute(toolCallId: string, params: unknown, _signal: unknown, _onUpdate: unknown, ctx: any) {
 				const answer = await ask(ctx, { kind: "tool", name: tool.name, id: toolCallId, arguments: params });
 				const result: any = { content: answer.content ?? [], details: answer.structured ?? undefined };
+				// Pi passes structuredContent to scripts, such as codemode's,
+				// only for tools that declare an output schema.
+				if (tool.outputSchema && answer.structured != null) result.structuredContent = answer.structured;
 				if (answer.isError) result.isError = true;
 				return result;
 			},
@@ -127,33 +135,87 @@ export default function (pi: any) {
 		submitted.length = 0;
 	});
 
-	// Rewind in place: move the session leaf to before the target user
-	// message, then append an entry so that reopening the session keeps
-	// the new branch, since Pi reopens a session at its last entry.
-	pi.registerCommand?.("agent-cli-rewind", {
+	// Requests on the extension event bus, such as pi-subagents' RPC
+	// channels, answer on "<channel>:reply:<requestId>".
+	function busRequest(channel: string, params: object, timeoutMs: number): Promise<any> {
+		const requestId = globalThis.crypto.randomUUID();
+		return new Promise((resolve) => {
+			let unsubscribe: (() => void) | undefined;
+			const timer = setTimeout(() => {
+				unsubscribe?.();
+				resolve({ success: false, error: `no answer on ${channel} within ${timeoutMs} ms` });
+			}, timeoutMs);
+			unsubscribe = pi.events?.on?.(`${channel}:reply:${requestId}`, (reply: any) => {
+				clearTimeout(timer);
+				unsubscribe?.();
+				resolve(reply ?? { success: false, error: "empty reply" });
+			});
+			pi.events?.emit?.(channel, { requestId, ...params });
+		});
+	}
+
+	// The host's control command. Rewind moves the session leaf to before
+	// the target user message, then appends an entry so that reopening the
+	// session keeps the new branch, since Pi reopens a session at its last
+	// entry.
+	pi.registerCommand?.("agent-cli-control", {
 		description: "Internal command of the agent-cli-connector host",
 		handler: async (args: string, ctx: any) => {
 			let request: any;
 			try {
-				request = JSON.parse(Buffer.from(args.trim(), "base64url").toString("utf8"));
+				request = JSON.parse(args.trim());
 			} catch {
 				return;
 			}
 			if (request?.token !== token) return;
 			const report = (result: unknown) =>
-				ctx.ui?.setStatus?.(`${token}:rewind`, JSON.stringify({ nonce: request.nonce, ...(result as object) }));
+				ctx.ui?.setStatus?.(`${token}:control`, JSON.stringify({ nonce: request.nonce, ...(result as object) }));
 			try {
-				const result = await ctx.navigateTree(request.targetId, { summarize: false });
-				if (result?.cancelled) {
-					report({ ok: false, cancelled: true });
-					return;
+				switch (request.action) {
+					case "rewind": {
+						const result = await ctx.navigateTree(request.targetId, { summarize: false });
+						if (result?.cancelled) {
+							report({ ok: false, cancelled: true });
+							return;
+						}
+						pi.appendEntry("agent-cli-rewind", { targetId: request.targetId });
+						report({ ok: true });
+						return;
+					}
+					case "service_tier":
+						config.serviceTier = request.tier || undefined;
+						report({ ok: true });
+						return;
+					case "stop_subagent": {
+						// pi-subagents waits up to 5 s for the agent to settle.
+						const reply = await busRequest("subagents:rpc:stop", { agentId: request.agentId }, 10_000);
+						report(reply.success ? { ok: true } : { ok: false, error: String(reply.error ?? "stop failed") });
+						return;
+					}
+					default:
+						report({ ok: false, error: `unknown action ${request.action}` });
 				}
-				pi.appendEntry("agent-cli-rewind", { targetId: request.targetId });
-				report({ ok: true });
 			} catch (err) {
 				report({ ok: false, error: err instanceof Error ? err.message : String(err) });
 			}
 		},
+	});
+
+	// Pi has no service tier setting; the tier goes into each provider
+	// request when the model offers it. Anthropic's fast mode is the
+	// "speed" field there, since its "service_tier" means Priority Tier.
+	pi.on("before_provider_request", (event: any, ctx: any) => {
+		const tier: string | undefined = config.serviceTier;
+		const payload = event?.payload;
+		if (!tier || typeof payload !== "object" || payload === null || Array.isArray(payload)) return undefined;
+		const tiers = ctx?.model?.serviceTiers;
+		const offered = Array.isArray(tiers) && tiers.some((t: any) => (typeof t === "string" ? t : t?.id) === tier);
+		if (tier === "fast" && ctx?.model?.api === "anthropic-messages") {
+			if (offered || tiers == null) return { ...payload, speed: "fast" };
+			return undefined;
+		}
+		if (offered) return { ...payload, service_tier: tier };
+		return undefined;
 	});
 
 	const outputTool = "structured_output";
@@ -231,20 +293,33 @@ export default function (pi: any) {
 		return undefined;
 	});
 
-	// Forward subagent lifecycle events that subagent extensions publish on
-	// the extension event bus. They travel as status updates keyed by the
-	// token, which need no answer.
+	// Forward subagent lifecycle and workflow events that subagent
+	// extensions publish on the extension event bus. They travel as status
+	// updates keyed by the token, which need no answer.
 	let uiCtx: any;
+	// Reports that wait for a UI context: pi-subagents announces itself in
+	// its session_start handler, which may run before this one.
+	const pendingReports: [string, string][] = [];
+	function reportStatus(key: string, text: string) {
+		if (uiCtx?.ui?.setStatus) uiCtx.ui.setStatus(`${token}:${key}`, text);
+		else pendingReports.push([key, text]);
+	}
 	pi.on("session_start", async (_event: unknown, ctx: any) => {
 		uiCtx = ctx;
 		for (const message of mcpErrors.splice(0)) ctx.ui?.notify?.(message, "error");
+		for (const [key, text] of pendingReports.splice(0)) reportStatus(key, text);
 	});
 	pi.on("agent_start", async (_event: unknown, ctx: any) => {
 		uiCtx = ctx;
 	});
-	for (const name of ["created", "started", "completed", "failed", "steered", "compacted"]) {
-		pi.events?.on?.(`subagents:${name}`, (payload: unknown) => {
-			uiCtx?.ui?.setStatus?.(`${token}:event`, JSON.stringify({ event: name, payload }));
-		});
+	for (const name of ["created", "started", "completed", "failed", "steered", "compacted", "workflow_started", "workflow_settled"]) {
+		pi.events?.on?.(`subagents:${name}`, (payload: unknown) => reportStatus("event", JSON.stringify({ event: name, payload })));
 	}
+	// pi-subagents announces its RPC channels once they answer; the stop
+	// channel is part of its protocol version 2.
+	pi.events?.on?.("subagents:ready", async () => {
+		const reply = await busRequest("subagents:rpc:ping", {}, 2_000);
+		if (!reply.success || !(reply.data?.version >= 2)) return;
+		reportStatus("subagents", JSON.stringify({ version: reply.data.version, features: reply.data.features ?? [] }));
+	});
 }

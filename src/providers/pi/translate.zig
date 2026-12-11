@@ -11,13 +11,11 @@ const eql = kit.eql;
 const log = std.log.scoped(.agent);
 const decode = @import("decode.zig");
 const tool_output = @import("tool_output.zig");
+const subagents = @import("subagents.zig");
 const PiSession = @import("session.zig").PiSession;
 
 /// A tool call item with the memory it points to.
 const ToolEntry = kit.Owned(types.Item);
-
-/// A running subagent task of a tool call, which is its `tool_call_id`.
-const Subtask = kit.Owned(types.Task);
 
 /// A user message item waiting for the bridge to report its entry ID.
 const PendingUser = kit.Owned(struct {
@@ -39,6 +37,10 @@ const Run = struct {
     stop_reason: []const u8 = "",
     /// The arguments of the run's structured_output call.
     output: ?RawJson = null,
+    /// The ID of the run's plan item, once a todo tool reported a plan.
+    plan_id: []const u8 = "",
+    /// The plan item's latest text.
+    plan_text: []const u8 = "",
 };
 
 /// The Pi session events the translator maps; others become `native`
@@ -101,7 +103,11 @@ pub const Translator = struct {
     /// retries finish.
     summary_attempt: u32 = 0,
     pending_users: std.ArrayList(*PendingUser) = .empty,
-    subtasks: std.ArrayList(*Subtask) = .empty,
+    subtasks: std.ArrayList(*subagents.Subtask) = .empty,
+    /// Numbers the compactions, whose item IDs Pi does not report live.
+    compactions: u64 = 0,
+    /// The running compaction's item ID; empty when none runs.
+    compaction_id: Id = .{},
 
     pub fn init(pi: *PiSession) Translator {
         var prefix: [32]u8 = undefined;
@@ -181,7 +187,7 @@ pub const Translator = struct {
             .auto_retry_start => translator.emit(raw, .{ .retry = .{ .attempt = event.uint32("attempt"), .max_attempts = event.uint32("maxAttempts"), .delay_ms = event.int("delayMs"), .message = event.str("errorMessage") } }),
             .auto_retry_end => if (event.flag("success")) {
                 translator.emit(raw, .{ .retry = .{ .attempt = event.uint32("attempt"), .done = true } });
-            } else translator.emit(raw, .{ .notice = .{ .level = .@"error", .code = "retry_failed", .message = event.str("finalError") } }),
+            } else translator.emit(raw, .{ .notice = .{ .level = .@"error", .code = types.notice_code.retry_failed, .message = event.str("finalError") } }),
             .summarization_retry_scheduled => {
                 // Compaction and branch summaries retry like model requests;
                 // a failure that ends the retries arrives as compaction_end.
@@ -203,7 +209,7 @@ pub const Translator = struct {
             .extension_error => {
                 const data = try RawJson.encode(a, .{ .extension_path = event.str("extensionPath"), .event = event.str("event"), .@"error" = event.str("error") });
                 translator.emit(raw, .{ .native = .{ .name = "pi/extension_error", .data = data } });
-                translator.emit(raw, .{ .notice = .{ .level = .@"error", .code = "extension_error", .message = try std.fmt.allocPrint(a, "{s}: {s}", .{ event.str("extensionPath"), event.str("error") }) } });
+                translator.emit(raw, .{ .notice = .{ .level = .@"error", .code = types.notice_code.extension_error, .message = try std.fmt.allocPrint(a, "{s}: {s}", .{ event.str("extensionPath"), event.str("error") }) } });
             },
             .entry_appended => {
                 const data = try RawJson.encode(a, .{ .entry = try event.get("entry").raw(a) });
@@ -230,7 +236,7 @@ pub const Translator = struct {
         const delta = try tool_output.delta(a, previous, &current);
         try translator.partial.put(translator.gpa, call_id, try current.dupe(translator.gpa));
         if (delta.len > 0) translator.emit(raw, .{ .tool_output_delta = .{ .item_id = call_id, .delta = delta } });
-        if (eql(event.str("toolName"), "subagent")) try translator.subagentToolTasks(a, call_id, result, translator.toolArgs(a, call_id), false, raw);
+        if (eql(event.str("toolName"), "subagent")) try subagents.toolTasks(translator, a, call_id, result, translator.toolArgs(a, call_id), false, raw);
     }
 
     fn toolExecutionEnd(translator: *Translator, a: Allocator, event: JsonView, raw: RawJson) !void {
@@ -240,20 +246,33 @@ pub const Translator = struct {
         const is_error = event.flag("isError");
         const args = translator.toolArgs(a, call_id);
         try translator.toolEnd(a, event, raw);
-        if (eql(tool_name, "subagent")) try translator.subagentToolTasks(a, call_id, result, args, true, raw);
+        if (eql(tool_name, "subagent")) try subagents.toolTasks(translator, a, call_id, result, args, true, raw);
         // Tasks the result did not report finished, as when the tool
         // failed or was aborted, end with it.
         if (is_error) {
             const text = try decode.resultText(a, result);
-            translator.closeSubtasks(call_id, .failed, kit.firstOf(&.{ text, "the subagent tool failed" }), raw);
-        } else translator.closeSubtasks(call_id, .stopped, "", raw);
+            subagents.closeToolTasks(translator, call_id, .failed, kit.firstOf(&.{ text, "the subagent tool failed" }), raw);
+        } else subagents.closeToolTasks(translator, call_id, .stopped, "", raw);
         if (eql(tool_name, decode.output_tool) and !is_error) {
             const details = result.get("details");
             if (!details.isNull()) translator.run.output = .of(try translator.run_arena.allocator().dupe(u8, (try details.raw(a)).?.bytes));
         }
         if (eql(tool_name, "todo") and !is_error) {
-            if (try decode.todoSteps(a, result)) |steps| translator.emit(raw, .{ .plan_updated = .{ .steps = steps, .item_id = call_id } });
+            if (try decode.todoSteps(a, result)) |steps| try translator.plan(a, call_id, steps, raw);
         }
+    }
+
+    /// Reports a todo tool's plan: `plan_updated`, and the run's plan item,
+    /// which later plans of the run update in place and the run's end
+    /// completes.
+    fn plan(translator: *Translator, a: Allocator, call_id: []const u8, steps: []const types.PlanStep, raw: RawJson) !void {
+        translator.emit(raw, .{ .plan_updated = .{ .steps = steps, .item_id = call_id } });
+        const run_allocator = translator.run_arena.allocator();
+        const new = translator.run.plan_id.len == 0;
+        if (new) translator.run.plan_id = try std.fmt.allocPrint(run_allocator, "{s}/plan", .{call_id});
+        translator.run.plan_text = try decode.planText(run_allocator, steps);
+        const item: types.Item = .{ .id = translator.run.plan_id, .kind = .plan, .status = .in_progress, .text = translator.run.plan_text, .raw = try RawJson.encode(a, steps) };
+        translator.emit(raw, if (new) .{ .item_started = .{ .item = item } } else .{ .item_updated = .{ .item = item } });
     }
 
     fn compactionStart(translator: *Translator, event: JsonView, raw: RawJson) void {
@@ -268,6 +287,13 @@ pub const Translator = struct {
         }
         translator.emit(raw, .{ .compaction = .{ .trigger = event.str("reason") } });
         translator.emit(raw, .{ .status_changed = .{ .status = .compacting } });
+        // The compaction's item shows it running; Pi reports its entry ID
+        // only to extensions, so the item has an ID of its own.
+        translator.compactions += 1;
+        var buf: [96]u8 = undefined;
+        const item_id = std.fmt.bufPrint(&buf, "compaction-{s}{d}", .{ translator.id_prefix.slice()["msg-".len..], translator.compactions }) catch unreachable;
+        translator.compaction_id = .of(item_id);
+        translator.emit(raw, .{ .item_started = .{ .item = .{ .id = item_id, .kind = .compaction, .status = .in_progress } } });
     }
 
     /// Aborts the running compaction. Runs as a worker.
@@ -298,6 +324,11 @@ pub const Translator = struct {
             compaction.@"error" = "compaction aborted";
         } else compaction.@"error" = kit.firstOf(&.{ event.str("errorMessage"), "compaction failed" });
         translator.emit(raw, .{ .compaction = compaction });
+        if (!translator.compaction_id.isEmpty()) {
+            const status: types.ItemStatus = if (result.object() != null) .completed else if (event.flag("aborted")) .cancelled else .failed;
+            translator.emit(raw, .{ .item_completed = .{ .item = .{ .id = translator.compaction_id.slice(), .kind = .compaction, .status = status, .text = compaction.summary } } });
+            translator.compaction_id = .{};
+        }
         translator.emit(raw, .{ .status_changed = .{ .status = if (user_run) .running else .idle } });
         // Best effort: the usage refresh only corrects the context estimate.
         if (result.object() != null) _ = pi.spawn(refreshContextUsage, .{ current, translator.turnUsage() });
@@ -337,12 +368,25 @@ pub const Translator = struct {
         const kind = std.meta.stringToEnum(UpdateKind, update.str("type")) orelse return;
         const index = update.int("contentIndex");
         switch (kind) {
-            .text_start, .thinking_start => {
+            // A text item starts with its first text: some models send
+            // empty text blocks, which get no item.
+            .text_start => {},
+            .thinking_start => {
                 const id = try translator.blockKey(a, index);
                 try translator.blocks.put(translator.gpa, index, .of(id));
-                translator.emit(raw, .{ .item_started = .{ .item = .{ .id = id, .kind = if (kind == .text_start) .assistant_message else .reasoning, .status = .in_progress } } });
+                translator.emit(raw, .{ .item_started = .{ .item = .{ .id = id, .kind = .reasoning, .status = .in_progress } } });
             },
-            .text_delta => translator.emit(raw, .{ .text_delta = .{ .item_id = try translator.blockId(a, index), .delta = update.str("delta") } }),
+            .text_delta => {
+                const delta = update.str("delta");
+                if (delta.len == 0) return;
+                const id = if (translator.blocks.get(index)) |known| try a.dupe(u8, known.slice()) else blk: {
+                    const id = try translator.blockKey(a, index);
+                    try translator.blocks.put(translator.gpa, index, .of(id));
+                    translator.emit(raw, .{ .item_started = .{ .item = .{ .id = id, .kind = .assistant_message, .status = .in_progress } } });
+                    break :blk id;
+                };
+                translator.emit(raw, .{ .text_delta = .{ .item_id = id, .delta = delta } });
+            },
             .thinking_delta => translator.emit(raw, .{ .reasoning_delta = .{ .item_id = try translator.blockId(a, index), .delta = update.str("delta") } }),
             .toolcall_start => {
                 try translator.blocks.put(translator.gpa, index, .of(update.str("id")));
@@ -448,6 +492,7 @@ pub const Translator = struct {
                     const thinking = block.kind() == .thinking;
                     const kind: types.ItemKind = if (thinking) .reasoning else .assistant_message;
                     const text = if (thinking) block.thinking else block.text;
+                    if (!thinking and text.len == 0 and translator.blocks.get(index) == null) continue;
                     if (!thinking and text.len > 0) try texts.append(a, text);
                     const id = if (translator.blocks.get(index)) |known| try a.dupe(u8, known.slice()) else blk: {
                         const id = try translator.blockKey(a, index);
@@ -476,7 +521,7 @@ pub const Translator = struct {
         if (eql(stop, "error")) {
             translator.run.error_message = try run_allocator.dupe(u8, message.str("errorMessage"));
             translator.run.error_detail = try run_allocator.dupe(u8, try decode.errorDetail(a, message));
-            translator.emit(raw, .{ .notice = .{ .level = .@"error", .code = "model_error", .message = message.str("errorMessage") } });
+            translator.emit(raw, .{ .notice = .{ .level = .@"error", .code = types.notice_code.model_error, .message = message.str("errorMessage") } });
         } else if (!eql(stop, "aborted")) {
             translator.run.error_message = "";
             translator.run.error_detail = "";
@@ -490,12 +535,15 @@ pub const Translator = struct {
         const current = pi.rt().runningTurn()[0];
         const stamp = message.int("timestamp");
         const first = !current.isEmpty() and try pi.recordTurnStamp(current.slice(), stamp);
+        const echo = try pi.takeEcho(a, text);
+        // A steer Pi queued into the running run is in once Pi echoes it.
+        if (!echo.turn_id.isEmpty() and !current.eql(echo.turn_id.slice())) pi.rt().steerConsumed(echo.turn_id.slice());
         const item: types.Item = .{
             .id = try std.fmt.allocPrint(a, "user-{d}-{d}", .{ translator.users, stamp }),
             .kind = .user_message,
             .text = text,
             .turn_id = current.slice(),
-            .input_turn_id = try pi.takeClientId(a, text),
+            .input_turn_id = echo.client_id,
             .started_at_ms = stamp,
             .raw = raw,
         };
@@ -554,15 +602,17 @@ pub const Translator = struct {
         };
         if (aborted) {
             result.status = .interrupted;
-            result.@"error" = .{ .kind = .interrupted, .code = "aborted", .message = "turn interrupted" };
+            result.@"error" = .{ .kind = .interrupted, .code = types.error_code.aborted, .message = "turn interrupted" };
         } else if (translator.run.error_message.len > 0 or eql(translator.run.stop_reason, "error")) {
             result.status = .failed;
             var message = kit.firstOf(&.{ translator.run.error_message, "the model request failed" });
             if (translator.run.error_detail.len > 0) message = try std.fmt.allocPrint(a, "{s} ({s})", .{ message, translator.run.error_detail });
-            result.@"error" = .{ .kind = .turn_failed, .code = "error", .message = try a.dupe(u8, message) };
+            result.@"error" = .{ .kind = .turn_failed, .code = types.error_code.@"error", .message = try a.dupe(u8, message) };
         }
         const wanted, const wrapped = pi.takeOutput(current.slice());
         if (wanted) try translator.structuredOutput(a, &result, wrapped);
+        if (translator.run.plan_id.len > 0)
+            translator.emit(raw, .{ .item_completed = .{ .item = .{ .id = translator.run.plan_id, .kind = .plan, .text = translator.run.plan_text } } });
         _ = translator.run_arena.reset(.retain_capacity);
         translator.run = .{};
         // Tool calls that never finished, such as ones the abort cut off.
@@ -576,7 +626,7 @@ pub const Translator = struct {
         translator.tools.clearRetainingCapacity();
         while (translator.subtasks.items.len > 0) {
             const call_id = try a.dupe(u8, translator.subtasks.items[0].value.tool_call_id);
-            translator.closeSubtasks(call_id, .stopped, "", raw);
+            subagents.closeToolTasks(translator, call_id, .stopped, "", raw);
         }
 
         if (!current.isEmpty()) {
@@ -604,45 +654,7 @@ pub const Translator = struct {
         }
         if (result.status == .completed) {
             result.status = .failed;
-            result.@"error" = .{ .kind = .turn_failed, .code = "no_structured_output", .message = "the model did not call " ++ decode.output_tool };
-        }
-    }
-
-    /// Reports the runs of a subagent tool as subagent tasks and remembers
-    /// their session files.
-    fn subagentToolTasks(translator: *Translator, a: Allocator, call_id: []const u8, result: JsonView, args: JsonView, done: bool, raw: RawJson) !void {
-        const found = try decode.subagentTasks(a, call_id, result, args, done);
-        try translator.pi.addSubagentFiles(found.files);
-        for (found.tasks) |task| {
-            const existing = for (translator.subtasks.items, 0..) |subtask, i| {
-                if (eql(subtask.value.tool_call_id, call_id) and eql(subtask.value.id, task.id)) break i;
-            } else null;
-            if (existing) |i| translator.subtasks.orderedRemove(i).destroy(translator.gpa);
-            if (task.status == .running) {
-                const subtask = try Subtask.create(translator.gpa, task);
-                errdefer subtask.destroy(translator.gpa);
-                try translator.subtasks.append(translator.gpa, subtask);
-            }
-            translator.emit(raw, .{ .task_updated = .{ .task = task } });
-        }
-    }
-
-    /// Ends the subagent tasks of tool call `call_id` still running with
-    /// `status`.
-    fn closeSubtasks(translator: *Translator, call_id: []const u8, status: types.TaskStatus, err_text: []const u8, raw: RawJson) void {
-        var i: usize = 0;
-        while (i < translator.subtasks.items.len) {
-            const subtask = translator.subtasks.items[i];
-            if (!eql(subtask.value.tool_call_id, call_id)) {
-                i += 1;
-                continue;
-            }
-            _ = translator.subtasks.orderedRemove(i);
-            var task = subtask.value;
-            task.status = status;
-            task.@"error" = err_text;
-            translator.emit(raw, .{ .task_updated = .{ .task = task } });
-            subtask.destroy(translator.gpa);
+            result.@"error" = .{ .kind = .turn_failed, .code = types.error_code.no_structured_output, .message = "the model did not call " ++ decode.output_tool };
         }
     }
 };
