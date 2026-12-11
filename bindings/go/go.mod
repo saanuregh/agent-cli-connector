@@ -3,7 +3,7 @@ module github.com/saanuregh/agent-cli-connector/bindings/go
 go 1.26
 
 require (
-	github.com/ebitengine/purego v0.11.2
+	github.com/ebitengine/purego v0.11.3
 	github.com/saanuregh/agent-cli-connector/bindings/go/lib/darwin-amd64 v0.4.1
 	github.com/saanuregh/agent-cli-connector/bindings/go/lib/darwin-arm64 v0.4.1
 	github.com/saanuregh/agent-cli-connector/bindings/go/lib/linux-amd64 v0.4.1
