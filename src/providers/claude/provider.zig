@@ -6,7 +6,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const agent = @import("agent");
 const types = agent.types;
-const errors = agent.errors;
+const errors = agent.providerkit.errors;
 const JsonView = agent.json.JsonView;
 const RawJson = agent.json.RawJson;
 const Diagnostics = agent.Diagnostics;
@@ -59,7 +59,7 @@ pub const Provider = struct {
 pub fn create(env: agent.Env, provider_options: options.Options) !agent.Provider {
     const provider = try env.gpa.create(Provider);
     provider.* = .{ .env = env, .arena = .init(env.gpa), .options = undefined };
-    provider.options = agent.clone(options.Options, provider.arena.allocator(), provider_options) catch |e| {
+    provider.options = agent.providerkit.clone(options.Options, provider.arena.allocator(), provider_options) catch |e| {
         provider.arena.deinit();
         env.gpa.destroy(provider);
         return e;
@@ -67,6 +67,7 @@ pub fn create(env: agent.Env, provider_options: options.Options) !agent.Provider
     return .{ .ptr = provider, .vtable = &.{
         .name = name,
         .capabilities = session_mod.provider_capabilities,
+        .session = &ClaudeSession.vtable,
         .start = start,
         .deinit = deinit,
         .check = check,

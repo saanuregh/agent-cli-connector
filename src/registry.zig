@@ -1,7 +1,7 @@
 //! Creates providers by name, with options given as JSON.
 const std = @import("std");
 const agent = @import("root.zig");
-const errors = agent.errors;
+const errors = agent.providerkit.errors;
 const RawJson = agent.json.RawJson;
 
 const modules = .{ agent.claude, agent.codex, agent.pi, agent.fake };

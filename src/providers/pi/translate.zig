@@ -384,7 +384,7 @@ pub const Translator = struct {
         call.input = try args.raw(entry_arena);
         try decode.fillToolDetails(entry_arena, &call, args);
         item.tool = call;
-        entry.value = try agent.clone(types.Item, entry_arena, item);
+        entry.value = try agent.providerkit.clone(types.Item, entry_arena, item);
         translator.emit(raw, .{ .item_updated = .{ .item = entry.value } });
     }
 
@@ -495,7 +495,7 @@ pub const Translator = struct {
             .kind = .user_message,
             .text = text,
             .turn_id = current.slice(),
-            .client_id = try pi.takeClientId(a, text),
+            .input_turn_id = try pi.takeClientId(a, text),
             .time_ms = stamp,
             .raw = raw,
         };

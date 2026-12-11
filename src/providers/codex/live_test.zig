@@ -31,7 +31,7 @@ fn drive(session: *agent.Session, turn: []const u8, decision: types.PermissionDe
             .notice => |notice| std.debug.print("  notice {t} {s}: {s}\n", .{ notice.level, notice.code, notice.message }),
             .text_delta => if (interrupt_after_delta and !interrupted) {
                 interrupted = true;
-                try session.interrupt(null);
+                try session.interrupt("", null);
                 std.debug.print("  interrupt sent\n", .{});
             },
             .native => |native| std.debug.print("  native {s}\n", .{native.name}),
@@ -128,7 +128,7 @@ test "live codex" {
     const last_turn = result.turn_id;
 
     std.debug.print("fork:\n", .{});
-    const forked = try session.fork(.{}, null);
+    const forked = try session.fork(.{}, "", null);
     const fork_info = try forked.info(a);
     turn = try forked.send(.{ .text = "Reply with exactly: forked" }, null);
     try drive(forked, turn.id.slice(), .deny, false);

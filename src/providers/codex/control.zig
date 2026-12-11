@@ -8,7 +8,7 @@ const translate = @import("translate.zig");
 const CodexSession = session_module.CodexSession;
 const Allocator = std.mem.Allocator;
 const types = agent.types;
-const errors = agent.errors;
+const errors = agent.providerkit.errors;
 const providerkit = agent.providerkit;
 const Session = agent.Session;
 const JsonView = agent.json.JsonView;
@@ -182,15 +182,14 @@ pub fn rewind(session: *Session, turn_id: []const u8, out: Allocator, diag: ?*Di
 /// Copies the thread into a new session on the same app-server. Empty
 /// fields of `opts.config` are taken from this session, because Codex does
 /// not carry a thread's MCP servers, prompts, or model into a fork.
-pub fn fork(session: *Session, opts: agent.StartOptions, diag: ?*Diagnostics) Error!*Session {
+pub fn fork(session: *Session, opts: agent.StartOptions, at_turn: []const u8, diag: ?*Diagnostics) Error!*Session {
     const codex = CodexSession.of(session);
     var arena: std.heap.ArenaAllocator = .init(codex.env.gpa);
     defer arena.deinit();
     const a = arena.allocator();
     var start = opts;
     start.config = providerkit.inheritConfig(opts.config, codex.cfg, try codex.rt().sessionInfo(a));
-    start.config.resume_id = try a.dupe(u8, codex.threadId().slice());
-    start.config.fork = true;
+    start.config.fork = .{ .id = try a.dupe(u8, codex.threadId().slice()), .at_turn = at_turn };
     if (start.tool_handler == null) start.tool_handler = codex.session.tool_handler;
     const child = try CodexSession.create(codex.env, start, false, codex.experimental, codex.session.capabilities, diag);
     codex.client.retain();

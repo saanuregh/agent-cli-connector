@@ -14,7 +14,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const agent = @import("root.zig");
 const types = agent.types;
-const errors = agent.errors;
+const errors = agent.providerkit.errors;
 const json = agent.json;
 const registry = @import("registry.zig");
 const RawJson = json.RawJson;
@@ -63,6 +63,9 @@ pub const StartParams = struct {
 pub const ForkParams = struct {
     session: []const u8,
     config: types.Config = .{},
+    /// Cut the copy after this turn (a library or native turn ID); empty
+    /// copies the whole conversation.
+    at_turn: []const u8 = "",
     /// As in `StartParams`, for the new session.
     handle: []const u8 = "",
 };
@@ -103,7 +106,6 @@ pub const RespondParams = struct {
     permission: ?types.PermissionResponse = null,
     user_input: ?types.UserInputResponse = null,
     elicitation: ?types.ElicitationResponse = null,
-    dialog: ?types.DialogResponse = null,
     native: ?types.NativeResponse = null,
 };
 
@@ -183,7 +185,7 @@ pub const Server = struct {
     shut_down: bool = false,
     /// Requests being handled. Each is counted under the mutex, with the
     /// `closed` check, so `shutdown` waits for every request it let in.
-    tasks: agent.runtime.TaskScope = .{},
+    tasks: agent.providerkit.runtime.TaskScope = .{},
 
     providers: std.StringArrayHashMapUnmanaged(agent.Provider) = .empty,
     initialized: bool = false,
@@ -557,7 +559,7 @@ pub const Server = struct {
     }
 
     /// Where a new session comes from.
-    const Origin = union(enum) { provider: agent.Provider, fork: *Session };
+    const Origin = union(enum) { provider: agent.Provider, fork: struct { from: *Session, at_turn: []const u8 } };
 
     fn register(s: *Server, opts: agent.StartOptions, origin: Origin, handle: []const u8, diag: ?*Diagnostics) agent.Error!*Entry {
         const gpa = s.env.gpa;
@@ -595,7 +597,7 @@ pub const Server = struct {
         o.tool_handler = .{ .context = e, .call = Entry.onToolCall, .cancel = Entry.onToolCancel };
         e.session = switch (origin) {
             .provider => |p| try p.start(o, diag),
-            .fork => |from| try from.fork(o, diag),
+            .fork => |f| try f.from.fork(o, f.at_turn, diag),
         };
 
         s.mutex.lockUncancelable(s.env.io);
@@ -843,12 +845,14 @@ const Job = struct {
             },
             .@"session/fork" => {
                 const p = try job.param(ForkParams);
-                const e = try s.register(.{ .config = p.config }, .{ .fork = sess }, p.handle, diag);
+                const e = try s.register(.{ .config = p.config }, .{ .fork = .{ .from = sess, .at_turn = p.at_turn } }, p.handle, diag);
                 job.reply(try Server.startResult(e, a));
             },
             .@"session/send" => {
                 const p = try job.param(SendParams);
-                const turn = if (p.turn_id.len > 0) try sess.sendAs(p.turn_id, p.input, diag) else try sess.send(p.input, diag);
+                var input = p.input;
+                if (p.turn_id.len > 0) input.turn_id = p.turn_id;
+                const turn = try sess.send(input, diag);
                 job.reply(SendResult{ .turn_id = turn.id.slice() });
             },
             .@"session/wait" => {
@@ -859,11 +863,11 @@ const Job = struct {
             .@"session/info" => job.reply(try sess.info(a)),
             .@"session/state" => job.reply(try sess.state(a)),
             .@"session/interrupt" => {
-                try sess.interrupt(diag);
+                try sess.interrupt("", diag);
                 job.reply(no_result);
             },
             .@"session/interruptTurn" => {
-                try sess.interruptTurn((try job.param(TurnParams)).turn_id, diag);
+                try sess.interrupt((try job.param(TurnParams)).turn_id, diag);
                 job.reply(no_result);
             },
             .@"session/setModel" => {
@@ -892,7 +896,7 @@ const Job = struct {
                 job.reply(no_result);
             },
             .@"session/rateLimits" => job.reply(try sess.rateLimits(a, diag)),
-            .@"session/pendingRequests" => job.reply(try sess.pendingRequests(a)),
+            .@"session/pendingRequests" => job.reply((try sess.state(a)).pending_requests),
             .@"session/call" => {
                 const p = try job.param(CallParams);
                 job.reply(try sess.call(p.method, p.params, a, diag));
@@ -917,7 +921,7 @@ const Job = struct {
             },
             .@"request/respond" => {
                 const p = try job.param(RespondParams);
-                const resp: types.Response = if (p.permission) |r| .{ .permission = r } else if (p.user_input) |r| .{ .user_input = r } else if (p.elicitation) |r| .{ .elicitation = r } else if (p.dialog) |r| .{ .dialog = r } else if (p.native) |r| .{ .native = r } else return errors.fail(diag, .invalid_params, "request/respond needs permission, user_input, elicitation, dialog, or native", .{});
+                const resp: types.Response = if (p.permission) |r| .{ .permission = r } else if (p.user_input) |r| .{ .user_input = r } else if (p.elicitation) |r| .{ .elicitation = r } else if (p.native) |r| .{ .native = r } else return errors.fail(diag, .invalid_params, "request/respond needs permission, user_input, elicitation, or native", .{});
                 try sess.respond(p.request_id, resp, diag);
                 job.reply(no_result);
             },
@@ -1205,7 +1209,7 @@ test "rpc: session/call runs while a compaction blocks the session" {
     }
 }
 
-test "rpc: dialog and native requests are answered with request/respond" {
+test "rpc: dialog-style and other native requests are answered with request/respond" {
     var t: TestServer = undefined;
     try t.start("d");
     defer t.deinit();
@@ -1213,23 +1217,24 @@ test "rpc: dialog and native requests are answered with request/respond" {
     t.send(
         \\{{"jsonrpc":"2.0","id":3,"method":"session/send","params":{{"session":"d","turn_id":"t-1","input":{{"text":"dialog"}}}}}}
     , .{});
-    const dialog = try t.event("dialog_request");
-    try std.testing.expectEqualStrings("fake_dialog", dialog.str("kind"));
+    const dialog = try t.event("native_request");
+    try std.testing.expectEqualStrings("request_user_dialog", dialog.str("method"));
+    try std.testing.expectEqualStrings("fake_dialog", dialog.get("params").str("dialog_kind"));
     // An answer of another kind is refused and leaves the request pending.
     t.send(
-        \\{{"jsonrpc":"2.0","id":4,"method":"request/respond","params":{{"session":"d","request_id":"{s}","native":{{}}}}}}
+        \\{{"jsonrpc":"2.0","id":4,"method":"request/respond","params":{{"session":"d","request_id":"{s}","permission":{{}}}}}}
     , .{dialog.str("id")});
     try std.testing.expectEqualStrings("invalid_answer", (try t.reply(4)).get("error").get("data").str("kind"));
     t.send(
-        \\{{"jsonrpc":"2.0","id":5,"method":"request/respond","params":{{"session":"d","request_id":"{s}","dialog":{{"behavior":"completed","result":{{"ok":true}}}}}}}}
+        \\{{"jsonrpc":"2.0","id":5,"method":"request/respond","params":{{"session":"d","request_id":"{s}","native":{{"result":{{"behavior":"completed","result":{{"ok":true}}}}}}}}}}
     , .{dialog.str("id")});
     const resolved = try t.event("request_resolved");
-    try std.testing.expectEqualStrings("dialog", resolved.str("kind"));
+    try std.testing.expectEqualStrings("native", resolved.str("kind"));
     try std.testing.expectEqualStrings("answered", resolved.str("outcome"));
     t.send(
         \\{{"jsonrpc":"2.0","id":6,"method":"session/wait","params":{{"session":"d","turn_id":"t-1"}}}}
     , .{});
-    try std.testing.expectEqualStrings("dialog completed {\"ok\":true}", (try t.reply(6)).get("result").str("text"));
+    try std.testing.expectEqualStrings("native result {\"behavior\":\"completed\",\"result\":{\"ok\":true}}", (try t.reply(6)).get("result").str("text"));
 
     t.send(
         \\{{"jsonrpc":"2.0","id":7,"method":"session/send","params":{{"session":"d","turn_id":"t-2","input":{{"text":"native"}}}}}}

@@ -70,7 +70,7 @@ pub fn threadItem(a: Allocator, thread_item: JsonView) Allocator.Error!Converted
                 if (eql(part.str("type"), "text")) try texts.append(a, part.str("text"));
             }
             item.text = try std.mem.join(a, "\n", texts.items);
-            item.client_id = thread_item.str("clientId");
+            item.input_turn_id = thread_item.str("clientId");
         },
         .agentMessage => try agentMessage(a, thread_item, &out),
         .reasoning => {

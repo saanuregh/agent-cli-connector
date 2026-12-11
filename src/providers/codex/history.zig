@@ -9,7 +9,7 @@ const Client = @import("client.zig").Client;
 const Options = @import("options.zig").Options;
 const Allocator = std.mem.Allocator;
 const types = agent.types;
-const errors = agent.errors;
+const errors = agent.providerkit.errors;
 const providerkit = agent.providerkit;
 const JsonView = agent.json.JsonView;
 const ObjectBuilder = agent.json.ObjectBuilder;
@@ -73,7 +73,7 @@ fn sessionSummary(a: Allocator, thread: JsonView) Error!?types.SessionSummary {
     const preview = std.mem.trim(u8, thread.str("preview"), " \t\r\n");
     return .{
         .id = id,
-        .provider = name,
+        .harness = name,
         .title = providerkit.firstOf(&.{ thread.str("name"), preview }),
         .cwd = thread.str("cwd"),
         .created_at_ms = @max(thread.int("createdAt"), 0) * 1000,

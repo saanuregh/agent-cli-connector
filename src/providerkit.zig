@@ -1,14 +1,24 @@
-//! Small helpers the built-in providers share.
+//! The provider-implementer API: what a provider needs to build a
+//! `Session` (`initSession`, the vtables, `Runtime`, `Pending`), and small
+//! helpers the built-in providers share. Hosts do not need any of it.
 const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const types = @import("types.zig");
-const errors = @import("errors.zig");
 const json = @import("json.zig");
-const process = @import("process.zig");
+const session = @import("session.zig");
 const Env = @import("runtime.zig").Env;
-const runtime = @import("runtime.zig");
+pub const errors = @import("errors.zig");
+pub const process = @import("process.zig");
+pub const runtime = @import("runtime.zig");
+/// Deep-copies a library value into an allocator.
+pub const clone = @import("clone.zig").clone;
+pub const Runtime = runtime.Runtime;
+pub const Pending = runtime.Pending;
+pub const SessionVTable = session.SessionVTable;
+pub const ProviderVTable = session.ProviderVTable;
+pub const initSession = session.initSession;
 const Id = runtime.Id;
 const RawJson = json.RawJson;
 const Diagnostics = errors.Diagnostics;
@@ -45,6 +55,60 @@ pub fn mediaType(path: []const u8) []const u8 {
     };
     for (table) |e| if (std.ascii.eqlIgnoreCase(ext, e[0])) return e[1];
     return "application/octet-stream";
+}
+
+/// How long an interrupt waits for the harness to acknowledge it before it
+/// fails with `timeout` (`Session.interrupt`).
+pub const interrupt_ack_timeout_ms = 5_000;
+
+/// Fails with `invalid_params` unless `cfg` names at most one stored
+/// session: `resume_id` or `fork`, with `fork.id` set.
+pub fn checkResume(cfg: types.Config, diag: ?*errors.Diagnostics) errors.Error!void {
+    const f = cfg.fork orelse return;
+    if (cfg.resume_id.len > 0) return errors.fail(diag, .invalid_params, "config.resume_id and config.fork cannot both be set", .{});
+    _ = f;
+}
+
+/// Fails unless `cfg.fork` names the session to copy. An empty `fork.id`
+/// means "the session the provider picks", which only Claude's `continue`
+/// option supports; every other provider calls this.
+pub fn requireForkId(cfg: types.Config, diag: ?*errors.Diagnostics) errors.Error!void {
+    if (cfg.fork) |f| if (f.id.len == 0) return errors.fail(diag, .invalid_params, "config.fork.id is empty", .{});
+}
+
+/// The stored session `cfg` continues or copies; empty for a new session.
+pub fn storedSessionId(cfg: types.Config) []const u8 {
+    return if (cfg.fork) |f| f.id else cfg.resume_id;
+}
+
+/// The native turn a fork is cut after; empty keeps the whole history.
+pub fn forkAtTurn(cfg: types.Config) []const u8 {
+    return if (cfg.fork) |f| f.at_turn else "";
+}
+
+/// `declared` with the method flags taken from the vtables, so they cannot
+/// disagree with what the methods do. Without `provider`, the
+/// provider-level flags stay as declared.
+pub fn deriveCapabilities(declared: types.Capabilities, sessions: *const SessionVTable, provider: ?*const ProviderVTable) types.Capabilities {
+    var c = declared;
+    c.set_model = sessions.set_model != null;
+    c.set_effort = sessions.set_effort != null;
+    c.set_title = sessions.set_title != null;
+    c.compact = sessions.compact != null;
+    c.rewind = sessions.rewind != null;
+    c.stop_task = sessions.stop_task != null;
+    c.fork = sessions.fork != null;
+    c.read_rate_limits = sessions.rate_limits != null;
+    if (provider) |p| {
+        c.check = p.check != null;
+        c.list_models = p.list_models != null;
+        c.list_sessions = p.list_sessions != null;
+        c.read_history = p.read_history != null;
+        c.delete_session = p.delete_session != null;
+        c.list_subagents = p.list_subagents != null;
+        c.provider_call = p.call != null;
+    }
+    return c;
 }
 
 /// `cfg` with unset fields taken from the live session and then from the

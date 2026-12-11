@@ -108,7 +108,7 @@ const Fixture = struct {
 };
 
 /// Reads events until one of kind `tag`, which the caller destroys.
-fn waitFor(session: *agent.Session, tag: std.meta.Tag(types.Event.Payload)) !*agent.runtime.OwnedEvent {
+fn waitFor(session: *agent.Session, tag: std.meta.Tag(types.Event.Payload)) !*agent.providerkit.runtime.OwnedEvent {
     while (true) {
         const owned = try session.nextEvent(timeout);
         if (owned.event.kind() == tag) return owned;
@@ -237,14 +237,14 @@ test "turn_started carries the Codex turn ID, the client ID, and the origin of t
     defer session.deinit();
     try std.testing.expectEqual(@as(i64, 272000), (try session.info(a)).context_window);
 
-    const turn = try session.send(.{ .text = "bg please", .client_id = "c1" }, null);
+    const turn = try session.send(.{ .text = "bg please", .turn_id = "c1" }, null);
     {
         const owned = try waitFor(session, .turn_started);
         defer owned.destroy();
         const started = owned.event.payload.turn_started;
+        try std.testing.expectEqualStrings("c1", turn.id.slice());
         try std.testing.expectEqualStrings(turn.id.slice(), owned.event.turn_id);
         try std.testing.expectEqualStrings("tu1", started.native_turn_id);
-        try std.testing.expectEqualStrings("c1", started.client_id);
         try std.testing.expectEqualStrings("", started.origin);
     }
     {
@@ -253,7 +253,7 @@ test "turn_started carries the Codex turn ID, the client ID, and the origin of t
         const started = owned.event.payload.turn_started;
         try std.testing.expectEqualStrings("bg1", started.native_turn_id);
         try std.testing.expectEqualStrings("codex", started.origin);
-        try std.testing.expectEqualStrings("", started.client_id);
+        try std.testing.expect(!std.mem.eql(u8, "c1", owned.event.turn_id));
     }
 
     _ = try session.run(.{ .text = "usage" }, a, timeout, null);

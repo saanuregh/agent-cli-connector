@@ -5,7 +5,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const agent = @import("agent");
 const types = agent.types;
-const errors = agent.errors;
+const errors = agent.providerkit.errors;
 const JsonView = agent.json.JsonView;
 const RawJson = agent.json.RawJson;
 const ObjectBuilder = agent.json.ObjectBuilder;
@@ -123,8 +123,9 @@ pub fn handleElicitation(claude: *ClaudeSession, a: Allocator, id: []const u8, r
     } }, RawJson.of(line), "");
 }
 
-/// Turns a request_user_dialog of a kind the host declared into a dialog
-/// request. A kind the host did not declare must stay unanswered: the CLI
+/// Turns a request_user_dialog of a kind the host declared into a
+/// `native_request` with method "request_user_dialog" and the CLI request
+/// as params. A kind the host did not declare must stay unanswered: the CLI
 /// discards an error answer, and "cancelled" would settle the dialog as
 /// dismissed for a client that may be its renderer.
 pub fn handleDialog(claude: *ClaudeSession, a: Allocator, id: []const u8, request: JsonView, request_bytes: []const u8, line: []const u8) !void {
@@ -133,16 +134,16 @@ pub fn handleDialog(claude: *ClaudeSession, a: Allocator, id: []const u8, reques
         log.info("claude: dialog {s} of undeclared kind \"{s}\" left unanswered", .{ id, kind });
         return;
     }
-    claude.rt().request(.{ .dialog_request = .{
+    _ = a;
+    claude.rt().request(.{ .native_request = .{
         .id = id,
-        .kind = kind,
-        .data = try request.get("payload").raw(a),
-        .tool_use_id = request.str("tool_use_id"),
+        .method = "request_user_dialog",
+        .params = RawJson.of(request_bytes),
     } }, RawJson.of(line), request_bytes);
 }
 
-/// Answers a pending request natively (`Session.VTable.respond`).
-pub fn respond(s: *Session, pending: *const Session.Pending, response: types.Response, diag: ?*Diagnostics) errors.Error!void {
+/// Answers a pending request natively (`agent.providerkit.SessionVTable.respond`).
+pub fn respond(s: *Session, pending: *const agent.providerkit.Pending, response: types.Response, diag: ?*Diagnostics) errors.Error!void {
     const claude = ClaudeSession.of(s);
     var arena: std.heap.ArenaAllocator = .init(claude.gpa());
     defer arena.deinit();
@@ -157,13 +158,10 @@ pub fn respond(s: *Session, pending: *const Session.Pending, response: types.Res
             if (answer.content) |content| try out.put("content", agent.json.valueOf(a, content) orelse .null);
             break :blk try agent.json.encodeValue(a, out.value());
         },
-        .dialog => |answer| blk: {
-            var out: ObjectBuilder = .init(a);
-            try out.str("behavior", @tagName(answer.behavior));
-            if (answer.behavior == .completed) try out.put("result", agent.json.valueOf(a, answer.result) orelse .null);
-            break :blk try agent.json.encodeValue(a, out.value());
-        },
-        .native => return errors.fail(diag, .invalid_answer, "claude: no native requests", .{}),
+        // Only dialogs arrive as native requests. The CLI discards an error
+        // answer and the dialog would hang, so an error or an empty answer
+        // cancels it.
+        .native => |answer| if (answer.@"error" == null and answer.result != null) answer.result.?.bytes else "{\"behavior\":\"cancelled\"}",
     };
     return control.respond(claude, a, pending.id.slice(), payload, null, diag);
 }

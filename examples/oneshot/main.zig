@@ -79,7 +79,7 @@ pub fn main(init: std.process.Init) !void {
     const u = res.usage;
     try out.writeAll("\n");
     try out.flush();
-    try err.print("\n{s} on {s}: {t}, {d} in / {d} out tokens", .{ session.provider(), info.model, res.status, u.input_tokens, u.output_tokens });
+    try err.print("\n{s} on {s}: {t}, {d} in / {d} out tokens", .{ session.harness(), info.model, res.status, u.input_tokens, u.output_tokens });
     if (u.cost_usd > 0) try err.print(", ${d:.4}", .{u.cost_usd});
     try err.print(", {d:.1}s\n", .{@as(f64, @floatFromInt(res.duration_ms)) / 1000});
     if (res.@"error") |e| try err.print("error: {s}\n", .{e.message});

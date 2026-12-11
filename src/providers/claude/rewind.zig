@@ -4,7 +4,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const agent = @import("agent");
 const types = agent.types;
-const errors = agent.errors;
+const errors = agent.providerkit.errors;
 const JsonView = agent.json.JsonView;
 const Session = agent.Session;
 
@@ -42,7 +42,7 @@ const Result = struct {
     session_id: []const u8 = "",
 };
 
-/// `Session.VTable.rewind`. The session continues under its ID unless a
+/// `agent.providerkit.SessionVTable.rewind`. The session continues under its ID unless a
 /// restart at the first turn started a new one; it never forks.
 pub fn rewind(s: *Session, turn_id: []const u8, a: Allocator, diag: ?*Diagnostics) errors.Error!types.RewindResult {
     const result = try rewindTurn(ClaudeSession.of(s), a, turn_id, diag);
@@ -172,8 +172,7 @@ fn restartRewind(claude: *ClaudeSession, a: Allocator, graph: history.Graph, tar
     retireProcess(claude);
     var cfg = claude.cfg;
     var session_options = claude.opts;
-    cfg.fork = false;
-    cfg.fork_at_turn = "";
+    cfg.fork = null;
     session_options.@"continue" = false;
     if (resume_at.len == 0) {
         const id = claude.env().uuid();
@@ -217,7 +216,7 @@ fn restartRewind(claude: *ClaudeSession, a: Allocator, graph: history.Graph, tar
 fn restartFailed(claude: *ClaudeSession, a: Allocator, err: errors.Error, details: *const Diagnostics, diag: ?*Diagnostics) errors.Error {
     var info = Diagnostics.of(details, err);
     info.message = std.fmt.allocPrint(a, "claude: restart after rewind: {s}", .{info.message}) catch info.message;
-    const copy = agent.clone(types.ErrorInfo, a, info) catch info;
+    const copy = agent.providerkit.clone(types.ErrorInfo, a, info) catch info;
     claude.rt().finish(copy);
     claude.session.close();
     return errors.failWith(diag, copy);

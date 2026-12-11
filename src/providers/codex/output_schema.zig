@@ -4,7 +4,7 @@ const agent = @import("agent");
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const RawJson = agent.json.RawJson;
-const errors = agent.errors;
+const errors = agent.providerkit.errors;
 const contains = agent.providerkit.contains;
 const Diagnostics = agent.Diagnostics;
 

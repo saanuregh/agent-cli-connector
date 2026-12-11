@@ -19,7 +19,7 @@ fn env() agent.Env {
             .{ .block = .global }
         else
             .{ .block = .{ .slice = std.mem.span(@as([*:null]const ?[*:0]const u8, @ptrCast(std.c.environ))) } };
-        threaded = .init(gpa, .{ .environ = environ, .stack_size = agent.runtime.thread_stack_size });
+        threaded = .init(gpa, .{ .environ = environ, .stack_size = agent.providerkit.runtime.thread_stack_size });
         addOnStack();
         state.store(.ready, .release);
     }

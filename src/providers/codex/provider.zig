@@ -12,7 +12,7 @@ const Options = options.Options;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const types = agent.types;
-const errors = agent.errors;
+const errors = agent.providerkit.errors;
 const providerkit = agent.providerkit;
 const JsonView = agent.json.JsonView;
 const ObjectBuilder = agent.json.ObjectBuilder;
@@ -26,7 +26,7 @@ pub const Provider = struct {
     /// Holds the options copy.
     arena: std.heap.ArenaAllocator,
     opts: Options,
-    vtable: agent.Provider.VTable,
+    vtable: agent.providerkit.ProviderVTable,
     mutex: Io.Mutex = .init,
     shared: ?*Client = null,
 };
@@ -39,8 +39,6 @@ pub fn capabilities(opts: Options) types.Capabilities {
         .images = true,
         .steer = true,
         .queue = true,
-        .interrupt = true,
-        .interrupt_turn = true,
         .set_model = true,
         .set_effort = true,
         .permission_modes = &.{ modes.default, modes.accept_edits, modes.plan, modes.bypass, modes.read_only, modes.dont_ask, modes.auto },
@@ -73,7 +71,6 @@ pub fn capabilities(opts: Options) types.Capabilities {
         .requests_from_subagents = true,
         .background_turns = true,
         .steer_interrupts_tools = false,
-        .dialogs = false,
         .native_requests = true,
         .check = true,
         .list_models = true,
@@ -91,10 +88,11 @@ pub fn create(env: agent.Env, provider_options: Options) !agent.Provider {
     errdefer env.gpa.destroy(provider);
     provider.* = .{ .env = env, .arena = .init(env.gpa), .opts = undefined, .vtable = undefined };
     errdefer provider.arena.deinit();
-    provider.opts = try agent.clone(Options, provider.arena.allocator(), provider_options);
+    provider.opts = try agent.providerkit.clone(Options, provider.arena.allocator(), provider_options);
     provider.vtable = .{
         .name = name,
         .capabilities = capabilities(provider.opts),
+        .session = &CodexSession.vtable,
         .start = start,
         .deinit = deinit,
         .check = check,

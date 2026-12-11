@@ -59,14 +59,15 @@ pub const Config = struct {
     append_system_prompt: []const u8 = "",
     /// JSON Schema every turn's final answer must match.
     output_schema: ?RawJson = null,
-    /// Native session ID to continue.
+    /// Native session ID of a stored session to continue. Cannot be set
+    /// with `fork`.
     resume_id: []const u8 = "",
-    /// With `resume_id`, continue in a new session and keep the original.
-    fork: bool = false,
-    /// With `fork`, keep history only through this turn.
-    fork_at_turn: []const u8 = "",
-    /// Requested ID for a new session (Claude needs a UUID).
-    session_id: []const u8 = "",
+    /// Copies a stored session into a new one and leaves the original as
+    /// it is. Cannot be set with `resume_id`.
+    fork: ?Fork = null,
+    /// Requested ID for the new session, also a fork's (Claude needs a
+    /// UUID).
+    new_session_id: []const u8 = "",
     /// Do not persist the session.
     ephemeral: bool = false,
     title: []const u8 = "",
@@ -95,6 +96,14 @@ pub const Config = struct {
     strict: bool = false,
     /// Provider-specific settings, such as Claude's `max_turns`.
     provider_options: ?RawJson = null,
+};
+
+/// The stored session a new session copies (`Config.fork`).
+pub const Fork = struct {
+    /// Native session ID of the stored session.
+    id: []const u8,
+    /// Keep history only through this native turn; empty keeps all.
+    at_turn: []const u8 = "",
 };
 
 pub const McpTransport = enum { stdio, http, sse };
@@ -203,8 +212,10 @@ pub const Input = struct {
     /// `.{ .text = "Explain this repository" }`.
     text: []const u8 = "",
     parts: []const Part = &.{},
-    /// Echoed back by harnesses that support it, to match replies.
-    client_id: []const u8 = "",
+    /// The turn ID, chosen by the caller; empty lets the library choose
+    /// one. Unique per session. Harnesses that store it echo it back in
+    /// `Item.input_turn_id`.
+    turn_id: []const u8 = "",
     delivery: Delivery = .queue,
     /// Switch model from this turn on.
     model: []const u8 = "",
@@ -273,7 +284,9 @@ pub const Item = struct {
     tool: ?ToolCall = null,
     turn_id: []const u8 = "",
     time_ms: i64 = 0,
-    client_id: []const u8 = "",
+    /// The `Input.turn_id` of the input this item records, when the harness
+    /// stored it.
+    input_turn_id: []const u8 = "",
     /// Produced by the harness rather than typed by the user, such as a
     /// skill expansion.
     synthetic: bool = false,
@@ -478,8 +491,6 @@ pub const Capabilities = struct {
     images: bool = false,
     steer: bool = false,
     queue: bool = false,
-    interrupt: bool = false,
-    interrupt_turn: bool = false,
     set_model: bool = false,
     set_effort: bool = false,
     permission_modes: []const PermissionMode = &.{},
@@ -520,8 +531,6 @@ pub const Capabilities = struct {
     background_turns: bool = false,
     /// Steered input stops running tool calls.
     steer_interrupts_tools: bool = false,
-    /// The harness sends `dialog_request` events.
-    dialogs: bool = false,
     /// The harness sends `native_request` events for requests without a
     /// uniform meaning.
     native_requests: bool = false,
@@ -538,7 +547,8 @@ pub const Capabilities = struct {
 
 pub const SessionInfo = struct {
     id: []const u8 = "",
-    provider: []const u8 = "",
+    /// The harness: "claude", "codex", or "pi".
+    harness: []const u8 = "",
     cwd: []const u8 = "",
     model: []const u8 = "",
     effort: Effort = "",
@@ -581,6 +591,13 @@ pub const SessionState = struct {
     /// A task is unfinished, or the running turn was started by the harness
     /// (its `turn_started` has an `origin`).
     background_work: bool = false,
+    /// The `seq` of the last event delivered before this snapshot. A
+    /// client that reconnects drops buffered events with a `seq` up to it.
+    seq: u64 = 0,
+    /// The running turn's items so far, including unfinished ones with the
+    /// text and tool output streamed until now.
+    items: []const Item = &.{},
+    capabilities: Capabilities = .{},
 };
 
 pub const SlashCommand = struct {
@@ -603,8 +620,8 @@ pub const Model = struct {
     id: []const u8 = "",
     display_name: []const u8 = "",
     description: []const u8 = "",
-    /// Upstream provider for multi-provider harnesses such as Pi.
-    provider: []const u8 = "",
+    /// Upstream model vendor for multi-vendor harnesses such as Pi.
+    vendor: []const u8 = "",
     is_default: bool = false,
     /// For an alias such as Claude's "default", the model it selects.
     resolved_id: []const u8 = "",
@@ -636,7 +653,7 @@ pub const AuthStatus = struct {
 
 pub const SessionSummary = struct {
     id: []const u8 = "",
-    provider: []const u8 = "",
+    harness: []const u8 = "",
     title: []const u8 = "",
     cwd: []const u8 = "",
     created_at_ms: i64 = 0,
@@ -775,27 +792,9 @@ pub const ElicitationResponse = struct {
     mcp_meta: ?RawJson = null,
 };
 
-/// A harness dialog the host shows, such as Claude's `request_user_dialog`.
-/// The harness sends only the dialog kinds the host declared.
-pub const DialogRequest = struct {
-    id: []const u8 = "",
-    /// The dialog kind, such as "resume_return".
-    kind: []const u8 = "",
-    /// The dialog's native fields.
-    data: ?RawJson = null,
-    tool_use_id: []const u8 = "",
-    subagent_id: []const u8 = "",
-};
-
-pub const DialogResponse = struct {
-    behavior: enum { completed, cancelled } = .cancelled,
-    /// The dialog's native answer, with `completed`.
-    result: ?RawJson = null,
-};
-
 /// A harness request without a uniform meaning, such as a Codex app-server
-/// request this library does not know. Answer it with its native result or
-/// an error.
+/// request this library does not know or Claude's `request_user_dialog`.
+/// Answer it with its native result or an error.
 pub const NativeRequest = struct {
     id: []const u8 = "",
     method: []const u8 = "",
@@ -813,11 +812,10 @@ pub const Response = union(enum) {
     permission: PermissionResponse,
     user_input: UserInputResponse,
     elicitation: ElicitationResponse,
-    dialog: DialogResponse,
     native: NativeResponse,
 };
 
-pub const RequestKind = enum { permission, user_input, elicitation, dialog, native };
+pub const RequestKind = enum { permission, user_input, elicitation, native };
 
 // ---------------------------------------------------------------- events
 
@@ -830,11 +828,13 @@ pub const SessionIdChangedReason = enum { reset, rewind, @"resume" };
 
 /// One event of a session. `payload` decides the `"type"` on the wire.
 pub const Event = struct {
-    provider: []const u8 = "",
     session_id: []const u8 = "",
     /// Empty for events outside a turn.
     turn_id: []const u8 = "",
     time_ms: i64 = 0,
+    /// Delivery order in the session, from 1; a gap means dropped events.
+    /// Zero for `events_dropped`.
+    seq: u64 = 0,
     /// Native message the event came from (with `Config.include_raw`).
     raw: ?RawJson = null,
     payload: Payload,
@@ -849,8 +849,9 @@ pub const Event = struct {
             /// Who started the turn when not the host, such as
             /// "task_notification".
             origin: []const u8 = "",
-            /// The `Input.client_id` the turn runs.
-            client_id: []const u8 = "",
+            /// For steered input the harness took into a running turn: that
+            /// turn's ID. This turn ends with it.
+            joined_turn_id: []const u8 = "",
         },
         turn_completed: struct { result: TurnResult },
         item_started: struct { item: Item },
@@ -899,7 +900,6 @@ pub const Event = struct {
         permission_request: PermissionRequest,
         user_input_request: UserInputRequest,
         elicitation_request: ElicitationRequest,
-        dialog_request: DialogRequest,
         native_request: NativeRequest,
         request_resolved: struct {
             request_id: []const u8,
@@ -917,7 +917,7 @@ pub const Event = struct {
             output: []const u8 = "",
         },
         goal_updated: struct { goal: ?Goal = null },
-        conversation_reset: struct { trigger: []const u8 = "", new_session_id: []const u8 = "" },
+        conversation_reset: struct { trigger: []const u8 = "" },
         /// The session continues under a new native ID (the value for
         /// `Config.resume_id`).
         session_id_changed: struct {
@@ -928,7 +928,8 @@ pub const Event = struct {
         items_removed: struct { ids: []const []const u8 = &.{} },
         events_dropped: struct { count: u64 = 0 },
         /// A native message or harness feature without a uniform meaning,
-        /// such as "codex/diff_updated" or "claude/prompt_suggestion".
+        /// such as "codex/diff_updated" or "claude/prompt_suggestion". The
+        /// name always starts with the harness and a slash.
         native: struct { name: []const u8, data: ?RawJson = null },
         /// A raw protocol line, with `Config.wire_tap`.
         wire: struct { direction: enum { send, receive }, line: []const u8 },

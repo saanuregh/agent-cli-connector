@@ -9,7 +9,7 @@ const agent = @import("agent");
 const types = agent.types;
 const JsonView = agent.json.JsonView;
 const RawJson = agent.json.RawJson;
-const clone = agent.clone;
+const clone = agent.providerkit.clone;
 const kit = agent.providerkit;
 const eql = kit.eql;
 const firstOf = kit.firstOf;
@@ -406,7 +406,7 @@ pub const Translator = struct {
         }
         if (translator.plan) |plan| plan.destroy(translator.gpa);
         translator.plan = null;
-        translator.emit(meta, .{ .conversation_reset = .{ .trigger = message.str("trigger"), .new_session_id = new_id } });
+        translator.emit(meta, .{ .conversation_reset = .{ .trigger = message.str("trigger") } });
     }
 
     /// Marks a submitted message's turn as started. Messages the host did
@@ -1272,7 +1272,7 @@ pub const Translator = struct {
     /// pending request is accepted on the user's behalf, since the user
     /// finished it in the browser. Without one it is reported as a notice.
     fn elicitationComplete(translator: *Translator, a: Allocator, server: []const u8, id: []const u8, meta: Meta) !void {
-        const pending = try translator.claude.session.pendingRequests(a);
+        const pending = try translator.claude.rt().pendingRequests(a);
         for (pending) |event| switch (event.payload) {
             .elicitation_request => |request| if (id.len > 0 and eql(request.elicitation_id, id) and (server.len == 0 or eql(request.server, server))) {
                 // Answering writes to the CLI and never waits for its reply,

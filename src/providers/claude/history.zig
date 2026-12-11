@@ -6,7 +6,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const agent = @import("agent");
 const types = agent.types;
-const errors = agent.errors;
+const errors = agent.providerkit.errors;
 const JsonView = agent.json.JsonView;
 const RawJson = agent.json.RawJson;
 const Diagnostics = agent.Diagnostics;
@@ -217,7 +217,7 @@ pub fn listSessions(ptr: *anyopaque, a: Allocator, opts: types.ListSessionsOptio
 const SummaryEntry = enum { @"custom-title", @"ai-title", summary, user, assistant };
 
 fn summarize(io: Io, a: Allocator, path: []const u8) ?types.SessionSummary {
-    var sum: types.SessionSummary = .{ .id = withoutTranscriptSuffix(std.fs.path.basename(path)), .provider = @import("root.zig").name, .path = path };
+    var sum: types.SessionSummary = .{ .id = withoutTranscriptSuffix(std.fs.path.basename(path)), .harness = @import("root.zig").name, .path = path };
     const entries = readEntries(io, a, path, relevantLine) catch return null;
     var first_prompt: []const u8 = "";
     var custom_title: []const u8 = "";

@@ -5,7 +5,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const agent = @import("agent");
 const types = agent.types;
-const errors = agent.errors;
+const errors = agent.providerkit.errors;
 const kit = agent.providerkit;
 const JsonView = agent.json.JsonView;
 const Error = errors.Error;
@@ -36,10 +36,10 @@ pub const Provider = struct {
     pub fn versionStatus(provider: *Provider, a: Allocator) Allocator.Error!types.ProviderStatus {
         provider.version_mutex.lockUncancelable(provider.env.io);
         defer provider.version_mutex.unlock(provider.env.io);
-        if (provider.version_status) |cached| return agent.clone(types.ProviderStatus, a, cached);
+        if (provider.version_status) |cached| return agent.providerkit.clone(types.ProviderStatus, a, cached);
         const status = kit.versionStatus(provider.env, a, provider.path(), provider.options.env);
         if (status.installed and status.@"error" == null and try versionProblem(a, status.version) == null)
-            provider.version_status = try agent.clone(types.ProviderStatus, provider.arena.allocator(), status);
+            provider.version_status = try agent.providerkit.clone(types.ProviderStatus, provider.arena.allocator(), status);
         return status;
     }
 
@@ -89,8 +89,6 @@ pub fn capabilities(with_bridge: bool) types.Capabilities {
         .images = true,
         .steer = true,
         .queue = true,
-        .interrupt = true,
-        .interrupt_turn = true,
         .set_model = true,
         .set_effort = true,
         .user_questions = true,
@@ -138,10 +136,11 @@ pub fn capabilities(with_bridge: bool) types.Capabilities {
     return caps;
 }
 
-fn vtableFor(comptime with_bridge: bool) agent.Provider.VTable {
+fn vtableFor(comptime with_bridge: bool) agent.providerkit.ProviderVTable {
     return .{
         .name = name,
         .capabilities = capabilities(with_bridge),
+        .session = &pi_session.PiSession.vtable,
         .start = start,
         .deinit = deinit,
         .check = check,
@@ -161,7 +160,7 @@ const without_bridge_vtable = vtableFor(false);
 pub fn create(env: agent.Env, opts: options.Options) !agent.Provider {
     const provider = try env.gpa.create(Provider);
     provider.* = .{ .env = env, .arena = .init(env.gpa), .options = .{} };
-    provider.options = agent.clone(options.Options, provider.arena.allocator(), opts) catch |e| {
+    provider.options = agent.providerkit.clone(options.Options, provider.arena.allocator(), opts) catch |e| {
         provider.arena.deinit();
         env.gpa.destroy(provider);
         return e;
@@ -237,7 +236,7 @@ fn listModels(ptr: *anyopaque, a: Allocator, diag: ?*Diagnostics) Error![]const 
         try out.append(a, .{
             .id = id,
             .display_name = model.str("name"),
-            .provider = model.str("provider"),
+            .vendor = model.str("provider"),
             .context_window = model.int("contextWindow"),
             .is_default = std.mem.eql(u8, id, info.model),
             .raw = try model.raw(a),

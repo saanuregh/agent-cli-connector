@@ -5,7 +5,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const agent = @import("agent");
 const types = agent.types;
-const errors = agent.errors;
+const errors = agent.providerkit.errors;
 const kit = agent.providerkit;
 const JsonView = agent.json.JsonView;
 const Diagnostics = errors.Diagnostics;
@@ -116,7 +116,7 @@ pub const Store = struct {
 
     /// The active branch of a persisted session as items. Items carry the
     /// user entry ID that started their turn as `turn_id`, which rewind and
-    /// fork_at_turn accept. With `subagent_id`, reads the session file a
+    /// fork at_turn accept. With `subagent_id`, reads the session file a
     /// subagent extension recorded for that task.
     pub fn readHistory(store: Store, a: Allocator, session_id: []const u8, opts: types.ReadHistoryOptions, diag: ?*Diagnostics) errors.Error![]const types.Item {
         const path = try store.findSession(a, session_id, opts.cwd, diag);
@@ -312,13 +312,13 @@ fn summarize(env: agent.Env, out: Allocator, path: []const u8) ?types.SessionSum
     defer keep.deinit();
     var scratch: std.heap.ArenaAllocator = .init(env.gpa);
     defer scratch.deinit();
-    var summary: types.SessionSummary = .{ .provider = name, .path = path };
+    var summary: types.SessionSummary = .{ .harness = name, .path = path };
     var title: []const u8 = "";
     const summarizer: Summarizer = .{ .keep = keep.allocator(), .scratch = &scratch, .summary = &summary, .title = &title };
     if (!eachLine(env, path, summarizer, Summarizer.line)) return null;
     if (summary.id.len == 0) return null;
     summary.title = kit.firstOf(&.{ title, summary.first_prompt });
-    return agent.clone(types.SessionSummary, out, summary) catch null;
+    return agent.providerkit.clone(types.SessionSummary, out, summary) catch null;
 }
 
 /// One session entry on a branch.

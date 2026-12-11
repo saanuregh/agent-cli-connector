@@ -46,10 +46,10 @@ test "a scripted turn streams text and completes a shell call" {
 
     const provider = try root.create(env, .{ .path = path });
     defer provider.deinit();
-    const s = try provider.start(.{ .config = .{ .session_id = "0b4c3f0e-1d2a-4b5c-8d9e-0f1a2b3c4d5e" } }, null);
+    const s = try provider.start(.{ .config = .{ .new_session_id = "0b4c3f0e-1d2a-4b5c-8d9e-0f1a2b3c4d5e" } }, null);
     defer s.deinit();
 
-    const res = try s.run(.{ .text = "hi", .client_id = "c1" }, a, .none, null);
+    const res = try s.run(.{ .text = "hi", .turn_id = "c1" }, a, .none, null);
     try std.testing.expectEqual(agent.types.TurnStatus.completed, res.status);
     try std.testing.expectEqualStrings("Hello", res.text);
     try std.testing.expectEqual(@as(f64, 0.5), res.usage.cost_usd);
@@ -65,11 +65,14 @@ test "a scripted turn streams text and completes a shell call" {
         switch (owned.event.payload) {
             .text_delta => |delta| try deltas.appendSlice(a, delta.delta),
             .item_completed => |completed| {
-                if (completed.item.kind == .tool_call) bash = try agent.clone(agent.types.Item, a, completed.item);
-                if (completed.item.kind == .user_message) saw_user = true;
+                if (completed.item.kind == .tool_call) bash = try agent.providerkit.clone(agent.types.Item, a, completed.item);
+                if (completed.item.kind == .user_message) {
+                    saw_user = true;
+                    try std.testing.expectEqualStrings("c1", completed.item.input_turn_id);
+                }
             },
             .session_updated => |update| info_mode = try a.dupe(u8, update.info.permission_mode),
-            .turn_started => |started| started_client = try a.dupe(u8, started.client_id),
+            .turn_started => started_client = try a.dupe(u8, owned.event.turn_id),
             .turn_completed => break,
             else => {},
         }
@@ -122,11 +125,11 @@ test "an interrupt of one turn does not mark the next turn's result" {
 
     const provider = try root.create(env, .{ .path = path });
     defer provider.deinit();
-    const s = try provider.start(.{ .config = .{ .session_id = "0b4c3f0e-1d2a-4b5c-8d9e-0f1a2b3c4d5e" } }, null);
+    const s = try provider.start(.{ .config = .{ .new_session_id = "0b4c3f0e-1d2a-4b5c-8d9e-0f1a2b3c4d5e" } }, null);
     defer s.deinit();
 
     const first = try s.send(.{ .text = "one" }, null);
-    try s.interrupt(null);
+    try s.interrupt("", null);
     try std.testing.expectError(error.Cancelled, first.wait(a, .none, null));
 
     const second = try s.run(.{ .text = "two" }, a, .none, null);
@@ -168,7 +171,7 @@ fn writeDialogScript(tmp: *std.testing.TmpDir, a: std.mem.Allocator) ![]const u8
 
 const short_wait: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } };
 
-test "dialogs of declared kinds become dialog requests; answers and withdrawals reach the CLI" {
+test "dialogs of declared kinds become native requests; answers and withdrawals reach the CLI" {
     if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -185,32 +188,35 @@ test "dialogs of declared kinds become dialog requests; answers and withdrawals 
     defer provider.deinit();
     const s = try provider.start(.{ .config = .{
         .cwd = cwd,
-        .session_id = "0b4c3f0e-1d2a-4b5c-8d9e-0f1a2b3c4d5e",
+        .new_session_id = "0b4c3f0e-1d2a-4b5c-8d9e-0f1a2b3c4d5e",
         .provider_options = .of("{\"supported_dialog_kinds\":[\"resume_return\"]}"),
     } }, null);
     defer s.deinit();
-    try std.testing.expect(s.capabilities.dialogs);
+    try std.testing.expect(s.capabilities.native_requests);
 
     _ = try s.call("trigger_dialogs", null, a, null);
-    var dialogs: std.ArrayList(agent.types.DialogRequest) = .empty;
+    var dialogs: std.ArrayList(agent.types.NativeRequest) = .empty;
     var waits: usize = 0;
     while (dialogs.items.len < 3 and waits < 50) : (waits += 1) {
         const owned = s.nextEvent(short_wait) catch continue;
         defer owned.destroy();
-        if (owned.event.payload == .dialog_request) try dialogs.append(a, try agent.clone(agent.types.DialogRequest, a, owned.event.payload.dialog_request));
+        if (owned.event.payload == .native_request) try dialogs.append(a, try agent.providerkit.clone(agent.types.NativeRequest, a, owned.event.payload.native_request));
     }
     try std.testing.expectEqual(@as(usize, 3), dialogs.items.len);
     for (dialogs.items) |dialog| {
         try std.testing.expect(!std.mem.eql(u8, dialog.id, "d2"));
-        try std.testing.expectEqualStrings("resume_return", dialog.kind);
+        try std.testing.expectEqualStrings("request_user_dialog", dialog.method);
+        const params = agent.json.JsonView.parseBytes(a, dialog.params.?.bytes);
+        try std.testing.expectEqualStrings("resume_return", params.str("dialog_kind"));
         if (std.mem.eql(u8, dialog.id, "d1")) {
-            try std.testing.expectEqualStrings("{\"x\":1}", dialog.data.?.bytes);
-            try std.testing.expectEqualStrings("tu1", dialog.tool_use_id);
+            try std.testing.expectEqual(@as(i64, 1), params.get("payload").int("x"));
+            try std.testing.expectEqualStrings("tu1", params.str("tool_use_id"));
         }
     }
 
-    try s.respond("d1", .{ .dialog = .{ .behavior = .completed, .result = .of("{\"choice\":\"a\"}") } }, null);
-    try s.respond("d4", .{ .dialog = .{} }, null);
+    try s.respond("d1", .{ .native = .{ .result = .of("{\"behavior\":\"completed\",\"result\":{\"choice\":\"a\"}}") } }, null);
+    // An error answer cancels the dialog: the CLI discards errors.
+    try s.respond("d4", .{ .native = .{ .@"error" = .{ .message = "no" } } }, null);
     _ = try s.call("withdraw", null, a, null);
     var withdrawn = false;
     waits = 0;
@@ -220,15 +226,15 @@ test "dialogs of declared kinds become dialog requests; answers and withdrawals 
         switch (owned.event.payload) {
             .request_resolved => |resolved| if (std.mem.eql(u8, resolved.request_id, "d3")) {
                 try std.testing.expectEqual(agent.types.RequestOutcome.withdrawn, resolved.outcome);
-                try std.testing.expectEqual(agent.types.RequestKind.dialog, resolved.kind);
+                try std.testing.expectEqual(agent.types.RequestKind.native, resolved.kind);
                 withdrawn = true;
             },
-            .dialog_request => |dialog| try std.testing.expect(!std.mem.eql(u8, dialog.id, "d2")),
+            .native_request => |dialog| try std.testing.expect(!std.mem.eql(u8, dialog.id, "d2")),
             else => {},
         }
     }
     try std.testing.expect(withdrawn);
-    try std.testing.expectError(error.RequestDone, s.respond("d3", .{ .dialog = .{} }, null));
+    try std.testing.expectError(error.RequestDone, s.respond("d3", .{ .native = .{} }, null));
     // The script handles lines in order, so the answers are recorded once
     // this returns.
     _ = try s.call("sync", null, a, null);
@@ -258,7 +264,7 @@ test "without declared dialog kinds the initialize request names none" {
 
     const provider = try root.create(env, .{ .path = path });
     defer provider.deinit();
-    const s = try provider.start(.{ .config = .{ .cwd = cwd, .session_id = "0b4c3f0e-1d2a-4b5c-8d9e-0f1a2b3c4d5e" } }, null);
+    const s = try provider.start(.{ .config = .{ .cwd = cwd, .new_session_id = "0b4c3f0e-1d2a-4b5c-8d9e-0f1a2b3c4d5e" } }, null);
     defer s.deinit();
     _ = try s.call("sync", null, a, null);
     const out = try tmp.dir.readFileAlloc(io, "out.txt", a, .limited(1 << 20));
@@ -292,7 +298,7 @@ test "command_prefix runs the CLI through a wrapper" {
     defer provider.deinit();
     const s = try provider.start(.{ .config = .{
         .cwd = cwd,
-        .session_id = "0b4c3f0e-1d2a-4b5c-8d9e-0f1a2b3c4d5e",
+        .new_session_id = "0b4c3f0e-1d2a-4b5c-8d9e-0f1a2b3c4d5e",
         .command_prefix = &.{wrapper},
     } }, null);
     defer s.deinit();

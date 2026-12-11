@@ -5,7 +5,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const agent = @import("agent");
 const types = agent.types;
-const errors = agent.errors;
+const errors = agent.providerkit.errors;
 const Session = agent.Session;
 const RawJson = agent.json.RawJson;
 const JsonView = agent.json.JsonView;
@@ -40,8 +40,6 @@ pub const provider_capabilities: types.Capabilities = .{
     .images = true,
     .steer = true,
     .queue = true,
-    .interrupt = true,
-    .interrupt_turn = true,
     .set_model = true,
     .set_effort = true,
     .permission_modes = &.{
@@ -80,8 +78,8 @@ pub const provider_capabilities: types.Capabilities = .{
     .background_turns = true,
     // Steered input waits for the running tool call ("next").
     .steer_interrupts_tools = false,
-    .dialogs = true,
-    .native_requests = false,
+    // Dialogs (request_user_dialog) of the declared kinds.
+    .native_requests = true,
     .check = true,
     .list_models = true,
     .list_sessions = true,
@@ -97,7 +95,7 @@ pub const Launch = struct {
     claude: *ClaudeSession,
     /// The launch this one replaced; the session frees the chain.
     previous: ?*Launch = null,
-    process: *agent.process.Process = undefined,
+    process: *agent.providerkit.process.Process = undefined,
     /// Translates this process's output.
     translator: *Translator,
     /// Set once the launch is the session's latest; the handlers wait for
@@ -137,7 +135,7 @@ pub const Launch = struct {
         const claude = launch.claude;
         launch.ready.waitUncancelable(claude.io());
         defer launch.done.set(claude.io());
-        if (err) |e| launch.exit_info = agent.clone(types.ErrorInfo, launch.exit_arena.allocator(), e) catch e;
+        if (err) |e| launch.exit_info = agent.providerkit.clone(types.ErrorInfo, launch.exit_arena.allocator(), e) catch e;
         control.failWaiters(claude, launch);
         if (launch.retired.load(.acquire) or launch.state.cmpxchgStrong(.provisional, .orphaned, .acq_rel, .acquire) == null) return;
         if (claude.closing.load(.acquire)) {
@@ -317,13 +315,12 @@ pub const ClaudeSession = struct {
     known_tasks: kit.StringSet = .{},
     turn_items: TurnLog = .{},
 
-    pub const vtable: Session.VTable = .{
+    pub const vtable: agent.providerkit.SessionVTable = .{
         .send = send,
         .interrupt = interrupt,
         .respond = permissions.respond,
         .close = close,
         .destroy = destroy,
-        .interrupt_turn = interruptTurn,
         .set_model = setModel,
         .set_effort = setEffort,
         .set_permission_mode = setPermissionMode,
@@ -340,7 +337,7 @@ pub const ClaudeSession = struct {
         return @fieldParentPtr("session", s);
     }
 
-    pub fn rt(claude: *ClaudeSession) *agent.runtime.Runtime {
+    pub fn rt(claude: *ClaudeSession) *agent.providerkit.runtime.Runtime {
         return &claude.session.rt;
     }
 
@@ -435,7 +432,7 @@ pub const ClaudeSession = struct {
     pub fn setInfoFieldFor(claude: *ClaudeSession, comptime field: []const u8, value: @FieldType(types.SessionInfo, field), reason: types.SessionIdChangedReason) void {
         const Change = struct {
             fn apply(new_value: @TypeOf(value), info: *types.SessionInfo, a: Allocator) Allocator.Error!void {
-                @field(info, field) = try agent.clone(@TypeOf(value), a, new_value);
+                @field(info, field) = try agent.providerkit.clone(@TypeOf(value), a, new_value);
             }
         };
         claude.rt().updateInfoFor(value, true, reason, Change.apply) catch log.err("claude: out of memory: session info update lost", .{});
@@ -479,7 +476,7 @@ pub fn start(provider: *Provider, start_options: agent.StartOptions, skip_applie
         .skip_applied_effort = skip_applied_effort,
     };
     const a = claude.arena.allocator();
-    claude.cfg = agent.clone(types.Config, a, start_options.config) catch |e| {
+    claude.cfg = agent.providerkit.clone(types.Config, a, start_options.config) catch |e| {
         claude.arena.deinit();
         gpa.destroy(claude);
         return e;
@@ -498,7 +495,7 @@ pub fn start(provider: *Provider, start_options: agent.StartOptions, skip_applie
     caps.tool_output_stream = claude.opts.tail_shell_output;
     var session_start_options = start_options;
     session_start_options.config = claude.cfg;
-    claude.session = .init(provider.env, name, &ClaudeSession.vtable, caps, session_start_options);
+    claude.session = agent.providerkit.initSession(provider.env, name, &ClaudeSession.vtable, caps, session_start_options);
 
     // The details stay in `diag`, which the cleanup does not touch.
     startSession(claude, diag) catch |e| {
@@ -518,22 +515,23 @@ fn startSession(claude: *ClaudeSession, diag: ?*Diagnostics) errors.Error!void {
             if (server.enabled_tools.len > 0) return errors.fail(diag, .unsupported, "claude: mcp_servers[{s}].enabled_tools is not supported (use disallowed_tools)", .{k});
         }
     }
-    if (cfg.fork and cfg.resume_id.len == 0 and !claude.opts.@"continue") return errors.fail(diag, .invalid_params, "claude: fork requires resume_id", .{});
-    if (cfg.session_id.len > 0 and !kit.isUuid(cfg.session_id)) return errors.fail(diag, .invalid_params, "claude: session_id must be a UUID", .{});
+    if (cfg.new_session_id.len > 0 and !kit.isUuid(cfg.new_session_id)) return errors.fail(diag, .invalid_params, "claude: new_session_id must be a UUID", .{});
     if (claude.opts.@"continue" and cfg.resume_id.len == 0) {
-        if (history.latestSessionId(provider, a, cfg.*)) |latest| cfg.resume_id = latest;
+        if (cfg.fork) |*f| {
+            if (f.id.len == 0) if (history.latestSessionId(provider, a, cfg.*)) |latest| {
+                f.id = latest;
+            };
+        } else if (history.latestSessionId(provider, a, cfg.*)) |latest| cfg.resume_id = latest;
     }
-    if (cfg.fork_at_turn.len > 0) {
-        if (!cfg.fork or cfg.resume_id.len == 0) return errors.fail(diag, .invalid_params, "claude: fork_at_turn requires fork and resume_id", .{});
-        if (claude.opts.resume_session_at.len == 0) {
-            claude.opts.resume_session_at = try rewind_mod.forkPoint(provider, a, cfg.*, cfg.resume_id, cfg.fork_at_turn, diag);
-        }
-    }
+    try kit.requireForkId(cfg.*, diag);
+    if (cfg.fork) |f| if (f.at_turn.len > 0 and claude.opts.resume_session_at.len == 0) {
+        claude.opts.resume_session_at = try rewind_mod.forkPoint(provider, a, cfg.*, f.id, f.at_turn, diag);
+    };
     if (cfg.tools.len > 0) claude.tools = .{ .name = claude.toolServerName(), .version = "1.0.0", .tools = cfg.tools };
 
-    var session_id: []const u8 = cfg.session_id;
+    var session_id: []const u8 = cfg.new_session_id;
     var uuid_buf: agent.Id = undefined;
-    if (cfg.resume_id.len > 0 and !cfg.fork) {
+    if (cfg.resume_id.len > 0) {
         session_id = cfg.resume_id;
     } else if (session_id.len == 0) {
         uuid_buf = claude.env().uuid();
@@ -564,7 +562,7 @@ fn startSession(claude: *ClaudeSession, diag: ?*Diagnostics) errors.Error!void {
     }
     const info: types.SessionInfo = .{
         .id = session_id,
-        .provider = name,
+        .harness = name,
         .cwd = cfg.cwd,
         .model = kit.firstOf(&.{ cfg.model, control.defaultModel(init_response) }),
         .effort = kit.firstOf(&.{ cfg.effort, init.applied_effort }),
@@ -575,7 +573,7 @@ fn startSession(claude: *ClaudeSession, diag: ?*Diagnostics) errors.Error!void {
         .context_window = context_window,
         .raw = RawJson.of(init.raw),
     };
-    claude.rt().markStarted(info, cfg.resume_id.len > 0);
+    claude.rt().markStarted(info, kit.storedSessionId(cfg.*).len > 0);
 }
 
 // ---------------------------------------------------------------- input
@@ -603,7 +601,7 @@ fn send(s: *Session, in: types.Input, turn_id: []const u8, diag: ?*Diagnostics) 
     if (in.model.len > 0) try setModel(s, in.model, diag);
     if (in.effort.len > 0) try setEffort(s, in.effort, diag);
     const content = try encodeContent(claude, a, try in.allParts(a), diag);
-    try s.rt.newTurnFor(turn_id, .{ .client_id = in.client_id }, diag);
+    try s.rt.newTurn(turn_id, diag);
 
     var message: ObjectBuilder = .init(a);
     try message.str("role", "user");
@@ -633,7 +631,7 @@ fn send(s: *Session, in: types.Input, turn_id: []const u8, diag: ?*Diagnostics) 
         .kind = .user_message,
         .status = .completed,
         .text = try in.plainText(a),
-        .client_id = in.client_id,
+        .input_turn_id = in.turn_id,
     } } } });
     // The turn's waiters see the failure too, so it keeps its details.
     var write_diag: Diagnostics = .{};
@@ -728,7 +726,8 @@ fn isSlashCommand(text: []const u8) bool {
 
 // ---------------------------------------------------------------- controls
 
-fn interrupt(s: *Session, diag: ?*Diagnostics) errors.Error!void {
+fn interrupt(s: *Session, turn_id: []const u8, diag: ?*Diagnostics) errors.Error!void {
+    if (turn_id.len > 0) return interruptTurn(s, turn_id, diag);
     if (!s.rt.busy()) return;
     var arena: std.heap.ArenaAllocator = .init(s.rt.env.gpa);
     defer arena.deinit();
@@ -741,8 +740,9 @@ fn interrupt(s: *Session, diag: ?*Diagnostics) errors.Error!void {
 pub fn interruptWithOptions(claude: *ClaudeSession, a: Allocator, turn: []const u8, cancel_queued: bool, diag: ?*Diagnostics) errors.Error![]const u8 {
     const marked = claude.rt().markInterrupt(turn);
     const payload = RawJson.of(if (cancel_queued) "{\"cancel_queued\":true}" else "{}");
-    const raw = control.control(claude, a, "interrupt", payload, .{}, diag) catch |e| {
-        if (!marked.isEmpty()) claude.rt().clearInterrupt(marked.slice());
+    const raw = control.control(claude, a, "interrupt", payload, .{ .timeout_ms = kit.interrupt_ack_timeout_ms }, diag) catch |e| {
+        // Past the timeout the CLI may still act on the interrupt.
+        if (!marked.isEmpty() and e != error.Timeout) claude.rt().clearInterrupt(marked.slice());
         return e;
     };
     const receipt = JsonView.parseBytes(a, raw);
@@ -771,7 +771,7 @@ fn interruptTurn(s: *Session, id: []const u8, diag: ?*Diagnostics) errors.Error!
 
 /// Removes a queued user message before it runs.
 pub fn cancelQueuedMessage(claude: *ClaudeSession, a: Allocator, uuid: []const u8, diag: ?*Diagnostics) errors.Error!bool {
-    const raw = try control.control(claude, a, "cancel_async_message", try RawJson.encode(a, .{ .message_uuid = uuid }), .{}, diag);
+    const raw = try control.control(claude, a, "cancel_async_message", try RawJson.encode(a, .{ .message_uuid = uuid }), .{ .timeout_ms = kit.interrupt_ack_timeout_ms }, diag);
     const cancelled = JsonView.parseBytes(a, raw).flag("cancelled");
     if (cancelled) claude.rt().abandonTurn(uuid, .{ .kind = .cancelled, .message = "queued message cancelled" });
     return cancelled;
@@ -858,7 +858,7 @@ fn stopTask(s: *Session, task_id: []const u8, diag: ?*Diagnostics) errors.Error!
 /// the config are taken from this session. The fork's transcript is
 /// written before it starts, so it persists even if it never runs a turn;
 /// an ephemeral fork is the CLI's own unsaved fork instead.
-fn fork(s: *Session, start_options: agent.StartOptions, diag: ?*Diagnostics) errors.Error!*Session {
+fn fork(s: *Session, start_options: agent.StartOptions, at_turn: []const u8, diag: ?*Diagnostics) errors.Error!*Session {
     const claude = ClaudeSession.of(s);
     if (claude.cfg.ephemeral) return errors.unsupported(diag, name, "forking an ephemeral session");
     var arena: std.heap.ArenaAllocator = .init(claude.gpa());
@@ -867,40 +867,39 @@ fn fork(s: *Session, start_options: agent.StartOptions, diag: ?*Diagnostics) err
     const live = try s.rt.sessionInfo(a);
     var cfg = kit.inheritConfig(start_options.config, claude.cfg, live);
     const parent_id = try claude.sessionId(a);
-    cfg.resume_id = parent_id;
-    cfg.fork = true;
-    cfg.session_id = start_options.config.session_id;
+    var fork_at = at_turn;
+    cfg.new_session_id = start_options.config.new_session_id;
     cfg.title = start_options.config.title;
     // The parent's transcript, read once for the cut point; unread
-    // without fork_at_turn, and an ephemeral fork needs none.
+    // without at_turn, and an ephemeral fork needs none.
     var parent_graph: ?history.Graph = null;
-    if (cfg.fork_at_turn.len > 0) {
+    if (fork_at.len > 0) {
         parent_graph = history.loadTranscript(claude.provider, a, claude.cfg, parent_id, null) catch null;
         // A turn of this session forks at its latest main assistant
         // message, once that message has reached the transcript.
-        const cursor = try claude.translator().cursor(a, cfg.fork_at_turn);
+        const cursor = try claude.translator().cursor(a, fork_at);
         if (cursor.len > 0) if (parent_graph) |graph| if (graph.by_id.contains(cursor)) {
-            cfg.fork_at_turn = cursor;
+            fork_at = cursor;
         };
     }
+    cfg.fork = .{ .id = parent_id, .at_turn = fork_at };
     var next = start_options;
     if (cfg.ephemeral) {
         next.config = cfg;
         return start(claude.provider, next, false, diag);
     }
-    const up_to = if (cfg.fork_at_turn.len > 0) blk: {
+    const up_to = if (fork_at.len > 0) blk: {
         const graph = parent_graph orelse try history.loadTranscript(claude.provider, a, claude.cfg, parent_id, diag);
-        break :blk try graph.forkPoint(a, cfg.fork_at_turn, diag);
+        break :blk try graph.forkPoint(a, fork_at, diag);
     } else "";
     const fork_id = try history.forkTranscript(claude.provider, a, claude.cfg, parent_id, .{
         .up_to_message_id = up_to,
         .title = cfg.title,
-        .session_id = cfg.session_id,
+        .session_id = cfg.new_session_id,
     }, diag);
     cfg.resume_id = fork_id;
-    cfg.fork = false;
-    cfg.fork_at_turn = "";
-    cfg.session_id = "";
+    cfg.fork = null;
+    cfg.new_session_id = "";
     next.config = cfg;
     return start(claude.provider, next, false, diag) catch |e| {
         // The fork did not start: its transcript would be an orphan.
@@ -944,7 +943,7 @@ fn destroy(s: *Session) void {
 /// Starts a CLI process with a fresh translator that keeps the latest
 /// launch's item lookups. The caller links it into the session, then sets
 /// `ready`.
-pub fn spawnLaunch(claude: *ClaudeSession, process_options: agent.process.Options, provisional: bool, diag: ?*Diagnostics) errors.Error!*Launch {
+pub fn spawnLaunch(claude: *ClaudeSession, process_options: agent.providerkit.process.Options, provisional: bool, diag: ?*Diagnostics) errors.Error!*Launch {
     const gpa = claude.gpa();
     const launch = try gpa.create(Launch);
     const translator = Translator.create(claude) catch |e| {
@@ -956,7 +955,7 @@ pub fn spawnLaunch(claude: *ClaudeSession, process_options: agent.process.Option
     if (provisional) launch.state.store(.provisional, .release);
     var with_tap = process_options;
     if (claude.cfg.wire_tap) with_tap.tap = .{ .context = launch, .line = Launch.tapLine };
-    launch.process = agent.process.Process.start(claude.env(), with_tap, .{ .context = launch, .on_line = Launch.onLine, .on_exit = Launch.onExit }, diag) catch |e| {
+    launch.process = agent.providerkit.process.Process.start(claude.env(), with_tap, .{ .context = launch, .on_line = Launch.onLine, .on_exit = Launch.onExit }, diag) catch |e| {
         if (e == error.Internal) {
             // Reader tasks may have started and still hold `launch`: leak
             // it, marked so its handlers do nothing.

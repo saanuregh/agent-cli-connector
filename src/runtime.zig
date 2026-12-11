@@ -9,6 +9,7 @@ const types = @import("types.zig");
 const errors = @import("errors.zig");
 const clone = @import("clone.zig").clone;
 const RawJson = @import("json.zig").RawJson;
+const runtime_state = @import("runtime_state.zig");
 
 const Event = types.Event;
 const Diagnostics = errors.Diagnostics;
@@ -144,18 +145,19 @@ const TurnState = struct {
     follows: Id = .{},
     /// Who started the turn when not the host, from its `turn_started`.
     origin: Id = .{},
-    /// The `Input.client_id` the turn runs, for its `turn_started`.
-    client_id: []const u8 = "",
+    /// A joined turn's own `turn_started` was emitted (`steerConsumed`).
+    consumed: bool = false,
+    /// The items so far, unfinished ones included, for `sessionState`.
+    live: runtime_state.LiveItems = .{},
 
     fn create(gpa: Allocator, id: []const u8, now_ms: i64, opts: TurnOptions) !*TurnState {
         const t = try gpa.create(TurnState);
         t.* = .{ .id = .of(id), .submitted = .of(id), .started_ms = now_ms, .arena = .init(gpa), .local = opts.local };
-        errdefer t.destroy(gpa);
-        t.client_id = try t.arena.allocator().dupe(u8, opts.client_id);
         return t;
     }
 
     fn destroy(t: *TurnState, gpa: Allocator) void {
+        t.live.deinit(gpa);
         t.arena.deinit();
         gpa.destroy(t);
     }
@@ -185,9 +187,6 @@ pub const Pending = struct {
 
 const Queued = struct { id: Id, arena: std.heap.ArenaAllocator, input: types.Input };
 
-/// The latest update of a task that has not finished.
-const LiveTask = struct { arena: std.heap.ArenaAllocator, task: types.Task };
-
 /// A result held back because its turn ended before the start in flight
 /// was accepted.
 const Parked = struct { id: Id, arena: std.heap.ArenaAllocator, result: TurnResult };
@@ -197,8 +196,6 @@ pub const TurnOptions = struct {
     /// The turn runs inside the library, such as a built-in command, with
     /// no harness run to steer. `isLocal` reports it until the turn ends.
     local: bool = false,
-    /// The `Input.client_id` of the turn's input.
-    client_id: []const u8 = "",
 };
 
 const recent_turns = 64;
@@ -295,7 +292,8 @@ pub const TaskScope = struct {
 
 pub const Runtime = struct {
     env: Env,
-    provider: []const u8,
+    /// The harness name; native event names start with it.
+    harness: []const u8,
     include_raw: bool,
     wire_tap: bool,
     event_limit: u32,
@@ -311,13 +309,15 @@ pub const Runtime = struct {
 
     events: std.Deque(*OwnedEvent) = .empty,
     dropped: u64 = 0,
+    /// The `seq` of the last event delivered.
+    seq: u64 = 0,
     started: bool = false,
     early: std.ArrayList(*OwnedEvent) = .empty,
     last_status: types.SessionStatus = .idle,
     /// The latest `usage_updated` usage.
     usage: types.Usage = .{},
     /// Unfinished tasks, from `task_updated`, oldest first.
-    live_tasks: std.ArrayList(*LiveTask) = .empty,
+    live_tasks: runtime_state.LiveTasks = .{},
 
     turns: std.ArrayList(*TurnState) = .empty,
     recent: std.ArrayList(*TurnState) = .empty,
@@ -366,10 +366,10 @@ pub const Runtime = struct {
         on_request: ?*const fn (r: *Runtime, request_id: Id) void = null,
     };
 
-    pub fn init(env: Env, provider: []const u8, opts: Options) Runtime {
+    pub fn init(env: Env, harness: []const u8, opts: Options) Runtime {
         return .{
             .env = env,
-            .provider = provider,
+            .harness = harness,
             .include_raw = opts.include_raw,
             .wire_tap = opts.wire_tap,
             .event_limit = opts.event_limit,
@@ -403,7 +403,6 @@ pub const Runtime = struct {
         r.starting.deinit(gpa);
         for (r.parked.items) |p| destroyParked(gpa, p);
         r.parked.deinit(gpa);
-        for (r.live_tasks.items) |t| destroyLiveTask(gpa, t);
         r.live_tasks.deinit(gpa);
         r.session_id.deinit(gpa);
         r.info_arena.deinit();
@@ -509,9 +508,11 @@ pub const Runtime = struct {
 
     /// Takes `copy`, allocated in `arena`, as the session info. A new
     /// session ID after start emits `session_id_changed`.
-    fn replaceInfoLocked(r: *Runtime, arena: std.heap.ArenaAllocator, copy: types.SessionInfo, reason: types.SessionIdChangedReason) void {
+    fn replaceInfoLocked(r: *Runtime, arena: std.heap.ArenaAllocator, copy_in: types.SessionInfo, reason: types.SessionIdChangedReason) void {
         var old = r.info_arena;
         defer old.deinit();
+        var copy = copy_in;
+        if (!r.include_raw) copy.raw = null;
         // Compared with the info, not `session_id`: providers often record
         // the new ID with `setSessionId` before the info that carries it.
         const previous = r.info.id;
@@ -551,8 +552,7 @@ pub const Runtime = struct {
         const running = r.runningTurnLocked();
         const queued = try a.alloc([]const u8, r.inputs.items.len);
         for (r.inputs.items, queued) |q, *out| out.* = try a.dupe(u8, q.id.slice());
-        const tasks = try a.alloc(types.Task, r.live_tasks.items.len);
-        for (r.live_tasks.items, tasks) |t, *out| out.* = try clone(types.Task, a, t.task);
+        const tasks = try r.live_tasks.snapshot(a);
         return .{
             .status = r.last_status,
             .running_turn_id = if (running) |t| try a.dupe(u8, t.submitted.slice()) else "",
@@ -562,6 +562,8 @@ pub const Runtime = struct {
             .usage = r.usage,
             .info = try clone(types.SessionInfo, a, r.info),
             .background_work = tasks.len > 0 or if (running) |t| !t.origin.isEmpty() else false,
+            .seq = r.seq,
+            .items = if (running) |t| try t.live.snapshot(a) else &.{},
         };
     }
 
@@ -579,40 +581,15 @@ pub const Runtime = struct {
         return null;
     }
 
-    /// Records `task` as the latest update of its task, or forgets the task
-    /// once it finished.
-    fn trackTaskLocked(r: *Runtime, task: types.Task) void {
-        if (task.id.len == 0) return;
-        const gpa = r.env.gpa;
-        const known: ?usize = for (r.live_tasks.items, 0..) |t, i| {
-            if (std.mem.eql(u8, t.task.id, task.id)) break i;
-        } else null;
-        if (task.status != .running) {
-            if (known) |i| destroyLiveTask(gpa, r.live_tasks.orderedRemove(i));
-            return;
-        }
-        const t = gpa.create(LiveTask) catch return log.err("out of memory: task {s} not tracked", .{task.id});
-        t.* = .{ .arena = .init(gpa), .task = undefined };
-        t.task = clone(types.Task, t.arena.allocator(), task) catch {
-            destroyLiveTask(gpa, t);
-            return log.err("out of memory: task {s} not tracked", .{task.id});
-        };
-        if (known) |i| {
-            destroyLiveTask(gpa, r.live_tasks.items[i]);
-            r.live_tasks.items[i] = t;
-        } else r.live_tasks.append(gpa, t) catch {
-            destroyLiveTask(gpa, t);
-            log.err("out of memory: task {s} not tracked", .{task.id});
-        };
-    }
-
     // ------------------------------------------------------------ events
 
-    /// Stamps `ev` with provider, session, time, and the current turn where
-    /// missing, records completed items for the turn result, and delivers
-    /// it. Events emitted before `started` are held back until then. A
-    /// `status_changed` that repeats the current status is dropped. `ev` is
-    /// copied; its memory may be freed afterwards.
+    /// Stamps `ev` with session, time, and the current turn where missing,
+    /// prefixes a native event's name with the harness, records completed
+    /// items for the turn result and every item for `sessionState`, and
+    /// delivers it, numbering it with `seq`. Events emitted before
+    /// `started` are held back until then. A `status_changed` that repeats
+    /// the current status is dropped. `ev` is copied; its memory may be
+    /// freed afterwards.
     pub fn emit(r: *Runtime, ev: Event) void {
         r.lock();
         defer r.unlock();
@@ -644,29 +621,34 @@ pub const Runtime = struct {
                 u.usage.context_window = r.reconcileContextWindowLocked(u.usage.context_window);
                 r.usage = u.usage;
             },
-            .task_updated => |tu| r.trackTaskLocked(tu.task),
+            .task_updated => |tu| r.live_tasks.track(r.env.gpa, tu.task),
             else => {},
+        }
+        var prefixed: ?[]u8 = null;
+        defer if (prefixed) |name| r.env.gpa.free(name);
+        if (ev.payload == .native) {
+            prefixed = runtime_state.prefixedName(r.env.gpa, r.harness, ev.payload.native.name) catch null;
+            if (prefixed) |name| ev.payload.native.name = name;
         }
         r.stampLocked(&ev);
         if (ev.payload == .turn_started) if (r.findTurn(ev.turn_id)) |t| {
             t.origin = .of(ev.payload.turn_started.origin);
-            if (ev.payload.turn_started.client_id.len == 0) ev.payload.turn_started.client_id = t.client_id;
         };
-        if (r.findTurn(ev.turn_id)) |t| switch (ev.payload) {
-            .item_completed => |ic| {
-                // A turn result missing an item is better than a lost event.
-                if (clone(types.Item, t.arena.allocator(), ic.item)) |item| {
-                    t.items.append(t.arena.allocator(), item) catch log.err("out of memory: item {s} left out of the turn result", .{ic.item.id});
-                } else |_| log.err("out of memory: item {s} left out of the turn result", .{ic.item.id});
-            },
-            else => {},
-        };
+        if (r.findTurn(ev.turn_id)) |t| {
+            t.live.apply(r.env.gpa, &ev);
+            switch (ev.payload) {
+                .item_completed => |ic| collectItem(t, ic.item),
+                else => {},
+            }
+        }
         switch (ev.payload) {
             .items_removed => |rm| for (r.turns.items) |t| {
                 var i: usize = 0;
                 while (i < t.items.items.len) {
                     if (contains(rm.ids, t.items.items[i].id)) _ = t.items.orderedRemove(i) else i += 1;
                 }
+                // The event's own turn folded it above.
+                if (!t.matches(ev.turn_id)) t.live.apply(r.env.gpa, &ev);
             },
             else => {},
         }
@@ -682,21 +664,39 @@ pub const Runtime = struct {
             };
             return;
         }
-        r.pushLocked(ev);
+        _ = r.pushLocked(ev);
     }
 
-    fn pushLocked(r: *Runtime, ev: Event) void {
-        if (r.sink) |s| return s.emit(s.context, &ev);
-        const owned = OwnedEvent.create(r.env.gpa, ev) catch return r.lostLocked();
-        r.pushOwnedLocked(owned);
+    /// Numbers `ev` and delivers it to the sink or the queue. Returns its
+    /// `seq`.
+    fn pushLocked(r: *Runtime, ev_in: Event) u64 {
+        var ev = ev_in;
+        r.seq += 1;
+        ev.seq = r.seq;
+        if (r.sink) |s| {
+            s.emit(s.context, &ev);
+            return ev.seq;
+        }
+        const owned = OwnedEvent.create(r.env.gpa, ev) catch {
+            r.lostLocked();
+            return ev.seq;
+        };
+        r.queueLocked(owned);
+        return ev.seq;
     }
 
     fn pushOwnedLocked(r: *Runtime, owned: *OwnedEvent) void {
+        r.seq += 1;
+        owned.event.seq = r.seq;
         if (r.sink) |s| {
             s.emit(s.context, &owned.event);
             owned.destroy();
             return;
         }
+        r.queueLocked(owned);
+    }
+
+    fn queueLocked(r: *Runtime, owned: *OwnedEvent) void {
         if (r.event_limit > 0 and r.events.len >= r.event_limit) r.dropOldestLocked();
         r.events.pushBack(r.env.gpa, owned) catch {
             owned.destroy();
@@ -719,7 +719,7 @@ pub const Runtime = struct {
         while (i < r.events.len) : (i += 1) {
             const ev = r.events.at(i);
             switch (ev.event.payload) {
-                .permission_request, .user_input_request, .elicitation_request, .dialog_request, .native_request, .turn_completed, .session_started => continue,
+                .permission_request, .user_input_request, .elicitation_request, .native_request, .turn_completed, .session_started => continue,
                 else => {},
             }
             r.removeEventLocked(i).destroy();
@@ -748,7 +748,7 @@ pub const Runtime = struct {
         var ev: Event = .{ .payload = .{ .session_started = .{ .info = r.info, .resumed = resumed } } };
         r.stampLocked(&ev);
         r.started = true;
-        r.pushLocked(ev);
+        _ = r.pushLocked(ev);
         for (r.early.items) |owned| {
             // The session ID is often known only now.
             if (owned.event.session_id.len == 0) owned.event.session_id = owned.arena.allocator().dupe(u8, r.session_id.items) catch "";
@@ -758,10 +758,9 @@ pub const Runtime = struct {
     }
 
     fn stampLocked(r: *Runtime, ev: *Event) void {
-        if (ev.provider.len == 0) ev.provider = r.provider;
         if (ev.session_id.len == 0) ev.session_id = r.session_id.items;
         if (ev.time_ms == 0) ev.time_ms = r.env.nowMs();
-        if (!r.include_raw) ev.raw = null;
+        if (!r.include_raw) runtime_state.stripRaw(ev);
         if (ev.turn_id.len == 0 and r.turns.items.len > 0) switch (ev.payload) {
             .session_started, .session_updated, .session_id_changed, .wire => {},
             // The running turn, else the oldest unfinished one: queued
@@ -912,9 +911,10 @@ pub const Runtime = struct {
     /// `id` means the current turn. An untracked turn still produces the
     /// event, except while a start is in flight: the result is then held
     /// until `accepted`, since the start's turn may be it. Finishing the
-    /// turn in the running slot frees it, and queued input starts. Turns
-    /// that joined it (`joinTurn`) end with its outcome (see
-    /// `followerResult`). `res` is copied.
+    /// turn in the running slot frees it, and queued input starts. A failed
+    /// or interrupted tracked turn first gets an `error` item with the
+    /// error's message. Turns that joined it (`joinTurn`) end with its
+    /// outcome (see `followerResult`). `res` is copied.
     pub fn finishTurn(r: *Runtime, id_in: []const u8, res_in: TurnResult) void {
         r.lock();
         defer r.unlock();
@@ -934,14 +934,16 @@ pub const Runtime = struct {
         }
 
         var res = res_in;
+        if (!r.include_raw) res.raw = null;
         if (res.turn_id.len == 0) res.turn_id = id;
+        normalizeResult(&res);
         if (state) |t| {
             if (!t.submitted.eql(t.id.slice())) res.native_turn_id = t.id.slice();
             res.turn_id = t.submitted.slice();
+            if (res.status != .completed) r.errorItemLocked(t, res);
             if (res.items.len == 0) res.items = t.items.items;
             if (res.duration_ms == 0) res.duration_ms = r.env.nowMs() - t.started_ms;
         }
-        normalizeResult(&res);
         var ev: Event = .{ .turn_id = res.turn_id, .raw = res.raw, .payload = .{ .turn_completed = .{ .result = res } } };
         r.stampLocked(&ev);
         if (state) |t| {
@@ -956,13 +958,30 @@ pub const Runtime = struct {
             };
             t.done = true;
         }
-        r.pushLocked(ev);
+        _ = r.pushLocked(ev);
         if (state) |t| {
             // `res` points into `t`, which stays allocated until remembered.
             r.finishFollowersLocked(t, res);
             r.rememberLocked(t);
         }
         r.wake();
+    }
+
+    /// Delivers the `error` item of turn `t`, which ended with `res`, and
+    /// adds it to the turn's items.
+    fn errorItemLocked(r: *Runtime, t: *TurnState, res: TurnResult) void {
+        var id_buf: [Id.capacity + 6]u8 = undefined;
+        const item: types.Item = .{
+            .id = std.fmt.bufPrint(&id_buf, "error-{s}", .{t.submitted.slice()}) catch unreachable,
+            .kind = .@"error",
+            .status = if (res.status == .interrupted) .cancelled else .failed,
+            .text = if (res.@"error") |e| e.message else "",
+            .turn_id = t.submitted.slice(),
+        };
+        collectItem(t, item);
+        var ev: Event = .{ .turn_id = t.submitted.slice(), .payload = .{ .item_completed = .{ .item = item } } };
+        r.stampLocked(&ev);
+        r.deliverLocked(ev);
     }
 
     /// Ends the turns that joined `t` with a copy of `res`, its result,
@@ -1022,6 +1041,33 @@ pub const Runtime = struct {
         } else r.abandonLocked(id, target.err orelse .{ .kind = .closed });
     }
 
+    /// Emits the own `turn_started` of steered turn `id`, which joined a
+    /// running turn (`joinTurn`), once the harness took its input in; its
+    /// `joined_turn_id` names that turn. Later calls do nothing.
+    pub fn steerConsumed(r: *Runtime, id: []const u8) void {
+        r.lock();
+        defer r.unlock();
+        if (r.finished) return;
+        const t = r.findTurn(id) orelse return;
+        if (t.follows.isEmpty() or t.consumed) return;
+        t.consumed = true;
+        const joined = t.follows;
+        r.emitLocked(.{ .turn_id = t.submitted.slice(), .payload = .{ .turn_started = .{ .joined_turn_id = joined.slice() } } });
+    }
+
+    /// Ends steered or queued turn `id` as never run, because the harness
+    /// dropped its input: `waitTurn` fails with `cancelled` and code
+    /// "prompt_dropped".
+    pub fn steerDropped(r: *Runtime, id: []const u8) void {
+        r.lock();
+        defer r.unlock();
+        for (r.inputs.items, 0..) |q, i| if (q.id.eql(id)) {
+            destroyQueued(r.env.gpa, r.inputs.orderedRemove(i));
+            break;
+        };
+        r.abandonLocked(id, .{ .kind = .cancelled, .code = "prompt_dropped", .message = "the harness dropped the input before it ran" });
+    }
+
     /// Completes a tracked turn that never ran, such as input the harness
     /// rejected: `waitTurn` fails with `err`, and a failed `turn_completed`
     /// carrying `err` is emitted so per-turn event streams end.
@@ -1042,7 +1088,7 @@ pub const Runtime = struct {
                 .@"error" = t.err,
             } } } };
             r.stampLocked(&ev);
-            r.pushLocked(ev);
+            _ = r.pushLocked(ev);
         }
         // Turns that joined it fail with it.
         var i: usize = 0;
@@ -1074,6 +1120,7 @@ pub const Runtime = struct {
     }
 
     fn rememberLocked(r: *Runtime, t: *TurnState) void {
+        t.live.deinit(r.env.gpa);
         r.recent.append(r.env.gpa, t) catch return t.destroy(r.env.gpa);
         if (r.recent.items.len > recent_turns) r.recent.orderedRemove(0).destroy(r.env.gpa);
     }
@@ -1115,7 +1162,6 @@ pub const Runtime = struct {
             .permission_request => |p| .{ .permission, p.id },
             .user_input_request => |p| .{ .user_input, p.id },
             .elicitation_request => |p| .{ .elicitation, p.id },
-            .dialog_request => |p| .{ .dialog, p.id },
             .native_request => |p| .{ .native, p.id },
             else => unreachable,
         };
@@ -1155,7 +1201,7 @@ pub const Runtime = struct {
         }
         // Requests are delivered even during startup: the harness may wait
         // for an answer before startup can finish.
-        r.pushLocked(owned.event);
+        owned.event.seq = r.pushLocked(owned.event);
     }
 
     fn runRequestHook(r: *Runtime, request_id: Id) void {
@@ -1407,7 +1453,7 @@ pub const Runtime = struct {
             break :blk r.starter.?;
         };
         const Ctx = struct { starter: Starter, id: []const u8, in: types.Input };
-        return r.startIdle(id, .{ .client_id = in.client_id }, Ctx{ .starter = starter, .id = id, .in = in }, diag, struct {
+        return r.startIdle(id, .{}, Ctx{ .starter = starter, .id = id, .in = in }, diag, struct {
             fn start(c: Ctx, d: ?*Diagnostics) errors.Error!void {
                 return c.starter.start(c.starter.context, c.id, c.in, d);
             }
@@ -1419,9 +1465,7 @@ pub const Runtime = struct {
     pub fn enqueue(r: *Runtime, id: []const u8, in: types.Input, opts: TurnOptions, diag: ?*Diagnostics) errors.Error!void {
         r.lock();
         defer r.unlock();
-        var turn_options = opts;
-        turn_options.client_id = in.client_id;
-        try r.newTurnLocked(id, turn_options, diag);
+        try r.newTurnLocked(id, opts, diag);
         const q = try r.env.gpa.create(Queued);
         q.* = .{ .id = .of(id), .arena = .init(r.env.gpa), .input = undefined };
         q.input = clone(types.Input, q.arena.allocator(), in) catch |e| {
@@ -1454,7 +1498,7 @@ pub const Runtime = struct {
     /// - optionally a field `local: bool`, registering the turn as local.
     pub fn submit(r: *Runtime, id: []const u8, in: types.Input, diag: ?*Diagnostics, hooks: anytype) errors.Error!void {
         const Hooks = @TypeOf(hooks);
-        const opts: TurnOptions = .{ .local = if (@hasField(Hooks, "local")) hooks.local else false, .client_id = in.client_id };
+        const opts: TurnOptions = .{ .local = if (@hasField(Hooks, "local")) hooks.local else false };
         const Start = struct {
             hooks: Hooks,
             id: []const u8,
@@ -1773,9 +1817,12 @@ fn destroyParked(gpa: Allocator, p: *Parked) void {
     gpa.destroy(p);
 }
 
-fn destroyLiveTask(gpa: Allocator, t: *LiveTask) void {
-    t.arena.deinit();
-    gpa.destroy(t);
+/// Adds a completed item to turn `t`'s result. A turn result missing an
+/// item is better than a lost event.
+fn collectItem(t: *TurnState, item: types.Item) void {
+    if (clone(types.Item, t.arena.allocator(), item)) |copy| {
+        t.items.append(t.arena.allocator(), copy) catch log.err("out of memory: item {s} left out of the turn result", .{item.id});
+    } else |_| log.err("out of memory: item {s} left out of the turn result", .{item.id});
 }
 
 /// The result a joining turn ends with: `res` under the joining turn's own
@@ -1987,9 +2034,9 @@ test "a joining turn ends with the turn it joined, also when that turn already e
     try std.testing.expect(!r.knowsTurn("steer-4"));
 }
 
-/// Delivery hooks that record what `submit` asked for. Starting holds the
-/// running slot until `finishTurn`.
-const TestDelivery = struct {
+/// Delivery hooks that record what `submit` asked for, for tests. Starting
+/// holds the running slot until `finishTurn`.
+pub const TestDelivery = struct {
     log: *std.ArrayList(u8),
     local: bool = false,
     steerable: bool = true,
@@ -2039,7 +2086,7 @@ test "submit starts idle input and dispatches the rest by delivery" {
     r.finish(null);
 }
 
-test "turn_started carries the client ID of the submitted input" {
+test "turn_started carries the turn ID the caller chose for its input" {
     var threaded: Io.Threaded = .init(std.testing.allocator, .{});
     defer threaded.deinit();
     var r: Runtime = .init(testEnv(&threaded), "test", .{});
@@ -2049,48 +2096,20 @@ test "turn_started carries the client ID of the submitted input" {
     defer log_buf.deinit(std.testing.allocator);
     const d: TestDelivery = .{ .log = &log_buf };
 
-    try r.submit("t1", .{ .text = "a", .client_id = "client-1" }, null, d);
-    _ = r.accepted("t1", "");
-    try r.submit("t2", .{ .text = "b", .delivery = .queue, .client_id = "client-2" }, null, d);
-    r.emit(.{ .turn_id = "t1", .payload = .{ .turn_started = .{} } });
-    r.emit(.{ .turn_id = "t2", .payload = .{ .turn_started = .{ .client_id = "from-provider" } } });
+    try r.submit("client-1", .{ .text = "a", .turn_id = "client-1" }, null, d);
+    _ = r.accepted("client-1", "native-1");
+    try r.submit("client-2", .{ .text = "b", .delivery = .queue, .turn_id = "client-2" }, null, d);
+    r.emit(.{ .turn_id = "native-1", .payload = .{ .turn_started = .{} } });
+    r.emit(.{ .turn_id = "client-2", .payload = .{ .turn_started = .{} } });
     r.emit(.{ .turn_id = "other", .payload = .{ .turn_started = .{} } });
     r.finish(null);
 
-    const want = [_][]const u8{ "client-1", "from-provider", "" };
+    const want = [_][]const u8{ "client-1", "client-2", "other" };
     var seen: usize = 0;
     while (r.nextEvent(.none)) |ev| {
         defer ev.destroy();
         if (ev.event.payload != .turn_started) continue;
-        try std.testing.expectEqualStrings(want[seen], ev.event.payload.turn_started.client_id);
-        seen += 1;
-    } else |_| {}
-    try std.testing.expectEqual(want.len, seen);
-}
-
-test "usage events and the session info share one context window" {
-    var threaded: Io.Threaded = .init(std.testing.allocator, .{});
-    defer threaded.deinit();
-    var r: Runtime = .init(testEnv(&threaded), "test", .{});
-    defer r.deinit();
-    r.markStarted(.{ .id = "s1", .context_window = 1000 }, false);
-    r.emitPayload(.{ .usage_updated = .{ .usage = .{ .context_tokens = 5 } } }, null);
-    try std.testing.expectEqual(@as(i64, 1000), r.usage.context_window);
-    r.emitPayload(.{ .usage_updated = .{ .usage = .{ .context_window = 2000 } } }, null);
-    r.emitPayload(.{ .usage_updated = .{ .usage = .{ .context_tokens = 6 } } }, null);
-    try std.testing.expectEqual(@as(i64, 2000), r.usage.context_window);
-    try std.testing.expectEqual(@as(i64, 2000), r.contextWindow());
-    r.setContextWindow(3000);
-    r.emitPayload(.{ .usage_updated = .{ .usage = .{} } }, null);
-    try std.testing.expectEqual(@as(i64, 3000), r.usage.context_window);
-    r.finish(null);
-
-    const want = [_]i64{ 1000, 2000, 2000, 3000 };
-    var seen: usize = 0;
-    while (r.nextEvent(.none)) |ev| {
-        defer ev.destroy();
-        if (ev.event.payload != .usage_updated) continue;
-        try std.testing.expectEqual(want[seen], ev.event.payload.usage_updated.usage.context_window);
+        try std.testing.expectEqualStrings(want[seen], ev.event.turn_id);
         seen += 1;
     } else |_| {}
     try std.testing.expectEqual(want.len, seen);
@@ -2133,54 +2152,6 @@ test "a session ID change after start emits session_id_changed with its reason" 
         }
     }
     try std.testing.expectError(error.EndOfStream, r.nextEvent(.none));
-}
-
-test "state lists unfinished tasks, the running and queued turns, and background work" {
-    var threaded: Io.Threaded = .init(std.testing.allocator, .{});
-    defer threaded.deinit();
-    var r: Runtime = .init(testEnv(&threaded), "test", .{});
-    defer r.deinit();
-    r.markStarted(.{ .id = "s1" }, false);
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-
-    r.emitPayload(.{ .task_updated = .{ .task = .{ .id = "task-1", .kind = .subagent, .description = "look around" } } }, null);
-    r.emitPayload(.{ .usage_updated = .{ .usage = .{ .context_tokens = 7 } } }, null);
-    var st = try r.sessionState(a);
-    try std.testing.expectEqual(@as(usize, 1), st.tasks.len);
-    try std.testing.expectEqualStrings("look around", st.tasks[0].description);
-    try std.testing.expect(st.background_work);
-    try std.testing.expectEqualStrings("s1", st.info.id);
-    try std.testing.expectEqual(@as(i64, 7), st.usage.context_tokens);
-
-    r.emitPayload(.{ .task_updated = .{ .task = .{ .id = "task-1", .status = .completed } } }, null);
-    st = try r.sessionState(a);
-    try std.testing.expectEqual(@as(usize, 0), st.tasks.len);
-    try std.testing.expect(!st.background_work);
-
-    // A turn the harness started on its own is background work.
-    _ = r.runStarted("bg");
-    r.emit(.{ .turn_id = "bg", .payload = .{ .turn_started = .{ .origin = "task_notification" } } });
-    r.emit(.{ .turn_id = "bg", .payload = .{ .status_changed = .{ .status = .running } } });
-    st = try r.sessionState(a);
-    try std.testing.expectEqualStrings("bg", st.running_turn_id);
-    try std.testing.expectEqual(types.SessionStatus.running, st.status);
-    try std.testing.expect(st.background_work);
-    r.finishTurn("bg", .{});
-
-    // Host input: one running, one queued; neither is background work.
-    var log_buf: std.ArrayList(u8) = .empty;
-    defer log_buf.deinit(std.testing.allocator);
-    try r.submit("t1", .{ .text = "a" }, null, TestDelivery{ .log = &log_buf });
-    _ = r.accepted("t1", "");
-    try r.submit("t2", .{ .text = "b" }, null, TestDelivery{ .log = &log_buf });
-    st = try r.sessionState(a);
-    try std.testing.expectEqualStrings("t1", st.running_turn_id);
-    try std.testing.expectEqual(@as(usize, 1), st.queued_turn_ids.len);
-    try std.testing.expectEqualStrings("t2", st.queued_turn_ids[0]);
-    try std.testing.expect(!st.background_work);
-    r.finish(null);
 }
 
 test "a local turn keeps its flag while queued and loses it when it ends" {

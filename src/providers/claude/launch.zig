@@ -4,7 +4,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const agent = @import("agent");
 const types = agent.types;
-const errors = agent.errors;
+const errors = agent.providerkit.errors;
 const JsonView = agent.json.JsonView;
 const RawJson = agent.json.RawJson;
 const ObjectBuilder = agent.json.ObjectBuilder;
@@ -81,7 +81,7 @@ pub fn launch(claude: *ClaudeSession, a: Allocator, cfg: types.Config, session_o
         const exit = next.exitError();
         const stderr = if (exit) |x| x.stderr else "";
         if (translator.session_missing.load(.acquire) or std.mem.indexOf(u8, stderr, no_conversation_text) != null) {
-            return errors.fail(diag, .session_not_found, "claude: resume {s}: session not found", .{cfg.resume_id});
+            return errors.fail(diag, .session_not_found, "claude: resume {s}: session not found", .{kit.storedSessionId(cfg)});
         }
         if (translator.drops_turn_rejected.load(.acquire) or std.mem.indexOf(u8, stderr, drops_turn_rejected_text) != null) {
             return errors.failWith(diag, .{ .kind = .protocol, .code = drops_turn_rejected_code, .message = "claude: the CLI refused the truncated resume" });
@@ -181,7 +181,7 @@ pub fn buildArgs(claude: *ClaudeSession, a: Allocator, cfg: types.Config, sessio
     } else if (session_options.debug) try args.append(a, "--debug");
     try args.append(a, try flag(a, "permission-prompt-tool", if (session_options.permission_prompt_tool.len > 0) session_options.permission_prompt_tool else "stdio"));
     if (session_options.no_permission_prompts) try args.append(a, try flag(a, "permission-prompts", "none"));
-    if (cfg.resume_id.len > 0) try args.append(a, try flag(a, "resume", cfg.resume_id));
+    if (kit.storedSessionId(cfg).len > 0) try args.append(a, try flag(a, "resume", kit.storedSessionId(cfg)));
 
     var allowed: std.ArrayList([]const u8) = .empty;
     try allowed.appendSlice(a, cfg.allowed_tools);
@@ -223,10 +223,10 @@ pub fn buildArgs(claude: *ClaudeSession, a: Allocator, cfg: types.Config, sessio
     if (session_options.project_config_root.len > 0) try args.append(a, try flag(a, "project-config-root", session_options.project_config_root));
     for (cfg.additional_directories) |dir| try args.append(a, try flag(a, "add-dir", dir));
     for (session_options.plugins) |plugin| try args.append(a, try flag(a, if (plugin.skip_mcp_discovery) "plugin-dir-no-mcp" else "plugin-dir", plugin.path));
-    if (cfg.fork) try args.append(a, "--fork-session");
+    if (cfg.fork != null) try args.append(a, "--fork-session");
     if (session_options.resume_session_at.len > 0) try args.append(a, try flag(a, "resume-session-at", session_options.resume_session_at));
     if (session_options.resume_drops_turn.len > 0) try args.append(a, try flag(a, "resume-drops-turn", session_options.resume_drops_turn));
-    if (cfg.resume_id.len == 0 or cfg.fork) try args.append(a, try flag(a, "session-id", session_id));
+    if (cfg.resume_id.len == 0) try args.append(a, try flag(a, "session-id", session_id));
     if (cfg.ephemeral) try args.append(a, "--no-session-persistence");
     if (session_options.managed_settings) |managed| try args.appendSlice(a, &.{ "--managed-settings", try settingsArg(a, managed) });
     const settings = try mergedSettings(a, session_options.settings, session_options.sandbox, diag);

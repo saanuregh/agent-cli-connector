@@ -1,13 +1,18 @@
 //! The public interfaces: a `Provider` starts `Session`s for one harness. A
 //! session is one live conversation. Input goes in with `send` or `run`,
 //! events come out of `nextEvent`, and requests (permissions, questions,
-//! elicitations, dialogs, native requests) are answered with `respond`.
+//! elicitations, native requests) are answered with `respond`.
+//!
+//! The parts only providers use (`initSession`, the vtables) are public
+//! through `providerkit`, not through the host namespace.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const types = @import("types.zig");
 const errors = @import("errors.zig");
 const runtime = @import("runtime.zig");
+const providerkit = @import("providerkit.zig");
+const clone = @import("clone.zig").clone;
 const RawJson = @import("json.zig").RawJson;
 
 const Error = errors.Error;
@@ -42,19 +47,85 @@ pub const RequestHandler = struct {
     permission: ?*const fn (context: ?*anyopaque, req: *const types.PermissionRequest) types.PermissionResponse = null,
     user_input: ?*const fn (context: ?*anyopaque, req: *const types.UserInputRequest) types.UserInputResponse = null,
     elicitation: ?*const fn (context: ?*anyopaque, req: *const types.ElicitationRequest) types.ElicitationResponse = null,
-    dialog: ?*const fn (context: ?*anyopaque, req: *const types.DialogRequest) types.DialogResponse = null,
     native: ?*const fn (context: ?*anyopaque, req: *const types.NativeRequest) types.NativeResponse = null,
 
-    fn handles(h: RequestHandler, kind: types.RequestKind) bool {
+    /// Whether requests of `kind` go to a callback instead of the events.
+    pub fn handles(h: RequestHandler, kind: types.RequestKind) bool {
         return switch (kind) {
             .permission => h.permission != null,
             .user_input => h.user_input != null,
             .elicitation => h.elicitation != null,
-            .dialog => h.dialog != null,
             .native => h.native != null,
         };
     }
 };
+
+/// Implemented by providers. Optional entries left null are reported as
+/// unsupported, and their capability flags as false. Each entry receives
+/// the `Session` embedded in the provider's session type (use
+/// `@fieldParentPtr`) and records failure details in `diag`.
+pub const SessionVTable = struct {
+    /// Submits input as turn `turn_id`, using the runtime's turn queue.
+    /// `in.turn_id` is the caller's own choice of ID, empty when the library
+    /// chose `turn_id`.
+    send: *const fn (s: *Session, in: types.Input, turn_id: []const u8, diag: ?*Diagnostics) Error!void,
+    /// Stops native turn `turn_id`, or the running turn when it is empty;
+    /// a turn that already ended is not an error. Waits at most
+    /// `providerkit.interrupt_ack_timeout_ms` for the harness to
+    /// acknowledge, then fails with `timeout`.
+    interrupt: *const fn (s: *Session, turn_id: []const u8, diag: ?*Diagnostics) Error!void,
+    /// Answers a pending request natively.
+    respond: *const fn (s: *Session, p: *const Pending, resp: types.Response, diag: ?*Diagnostics) Error!void,
+    /// Stops the harness and every provider task, and finishes the
+    /// runtime. Idempotent. The runtime is freed right after.
+    close: *const fn (s: *Session) void,
+    /// Frees the provider session. Called once, after `close`.
+    destroy: *const fn (s: *Session) void,
+
+    set_model: ?*const fn (s: *Session, model: []const u8, diag: ?*Diagnostics) Error!void = null,
+    set_effort: ?*const fn (s: *Session, effort: types.Effort, diag: ?*Diagnostics) Error!void = null,
+    set_permission_mode: ?*const fn (s: *Session, mode: types.PermissionMode, diag: ?*Diagnostics) Error!void = null,
+    set_title: ?*const fn (s: *Session, title: []const u8, diag: ?*Diagnostics) Error!void = null,
+    compact: ?*const fn (s: *Session, instructions: []const u8, diag: ?*Diagnostics) Error!void = null,
+    /// Allocates the result from `a`; an empty `session_id` means the
+    /// session ID did not change.
+    rewind: ?*const fn (s: *Session, turn_id: []const u8, a: Allocator, diag: ?*Diagnostics) Error!types.RewindResult = null,
+    stop_task: ?*const fn (s: *Session, task_id: []const u8, diag: ?*Diagnostics) Error!void = null,
+    /// Starts a copy of the session, cut after native turn `at_turn` when
+    /// it is not empty. `opts.config.resume_id` and `opts.config.fork` are
+    /// empty; the handlers are already inherited.
+    fork: ?*const fn (s: *Session, opts: StartOptions, at_turn: []const u8, diag: ?*Diagnostics) Error!*Session = null,
+    rate_limits: ?*const fn (s: *Session, a: Allocator, diag: ?*Diagnostics) Error![]const types.RateLimit = null,
+    /// Sends a native request: a Claude control subtype, a Codex
+    /// app-server method, or a Pi command type.
+    call: ?*const fn (s: *Session, method: []const u8, params: ?RawJson, a: Allocator, diag: ?*Diagnostics) Error!?RawJson = null,
+};
+
+/// Initializes the parts every session shares. Providers call it when
+/// creating their session type. The method flags of `capabilities` are
+/// taken from `vtable`.
+pub fn initSession(env: Env, harness: []const u8, vtable: *const SessionVTable, capabilities: types.Capabilities, opts: StartOptions) Session {
+    var handled: std.EnumSet(types.RequestKind) = .empty;
+    if (opts.request_handler) |h| for (std.enums.values(types.RequestKind)) |kind| {
+        if (h.handles(kind)) handled.insert(kind);
+    };
+    return .{
+        .rt = .init(env, harness, .{
+            .include_raw = opts.config.include_raw,
+            .wire_tap = opts.config.wire_tap,
+            .event_limit = opts.config.event_buffer_limit,
+            .sink = opts.sink,
+            .handled_requests = handled,
+            .on_request = if (opts.request_handler != null) Session.answerWithHandler else null,
+        }),
+        .vtable = vtable,
+        .capabilities = providerkit.deriveCapabilities(capabilities, vtable, null),
+        .tool_handler = opts.tool_handler,
+        .request_handler = opts.request_handler,
+    };
+}
+
+const Pending = runtime.Pending;
 
 /// One live conversation with a harness. All methods are safe to call from
 /// any thread. Free it with `deinit`, which closes it first.
@@ -62,10 +133,8 @@ pub const RequestHandler = struct {
 /// Fallible methods take an optional `*Diagnostics` that receives the
 /// failure's details; pass null to skip them.
 pub const Session = struct {
-    pub const Pending = runtime.Pending;
-
     rt: Runtime,
-    vtable: *const VTable,
+    vtable: *const SessionVTable,
     capabilities: types.Capabilities,
     tool_handler: ?types.ToolHandler,
     request_handler: ?RequestHandler,
@@ -73,64 +142,9 @@ pub const Session = struct {
     tool_mutex: Io.Mutex = .init,
     tool_calls: std.ArrayList(Id) = .empty,
 
-    /// Implemented by providers. Optional entries left null are reported as
-    /// unsupported. Each entry receives the `Session` embedded in the
-    /// provider's session type (use `@fieldParentPtr`) and records failure
-    /// details in `diag`.
-    pub const VTable = struct {
-        /// Submits input as turn `turn_id`, using the runtime's turn queue.
-        send: *const fn (s: *Session, in: types.Input, turn_id: []const u8, diag: ?*Diagnostics) Error!void,
-        interrupt: *const fn (s: *Session, diag: ?*Diagnostics) Error!void,
-        /// Answers a pending request natively.
-        respond: *const fn (s: *Session, p: *const Pending, resp: types.Response, diag: ?*Diagnostics) Error!void,
-        /// Stops the harness and every provider task, and finishes the
-        /// runtime. Idempotent. The runtime is freed right after.
-        close: *const fn (s: *Session) void,
-        /// Frees the provider session. Called once, after `close`.
-        destroy: *const fn (s: *Session) void,
-
-        interrupt_turn: ?*const fn (s: *Session, turn_id: []const u8, diag: ?*Diagnostics) Error!void = null,
-        set_model: ?*const fn (s: *Session, model: []const u8, diag: ?*Diagnostics) Error!void = null,
-        set_effort: ?*const fn (s: *Session, effort: types.Effort, diag: ?*Diagnostics) Error!void = null,
-        set_permission_mode: ?*const fn (s: *Session, mode: types.PermissionMode, diag: ?*Diagnostics) Error!void = null,
-        set_title: ?*const fn (s: *Session, title: []const u8, diag: ?*Diagnostics) Error!void = null,
-        compact: ?*const fn (s: *Session, instructions: []const u8, diag: ?*Diagnostics) Error!void = null,
-        /// Allocates the result from `a`; an empty `session_id` means the
-        /// session ID did not change.
-        rewind: ?*const fn (s: *Session, turn_id: []const u8, a: Allocator, diag: ?*Diagnostics) Error!types.RewindResult = null,
-        stop_task: ?*const fn (s: *Session, task_id: []const u8, diag: ?*Diagnostics) Error!void = null,
-        fork: ?*const fn (s: *Session, opts: StartOptions, diag: ?*Diagnostics) Error!*Session = null,
-        rate_limits: ?*const fn (s: *Session, a: Allocator, diag: ?*Diagnostics) Error![]const types.RateLimit = null,
-        /// Sends a native request: a Claude control subtype, a Codex
-        /// app-server method, or a Pi command type.
-        call: ?*const fn (s: *Session, method: []const u8, params: ?RawJson, a: Allocator, diag: ?*Diagnostics) Error!?RawJson = null,
-    };
-
-    /// Initializes the parts every session shares. Providers call it when
-    /// creating their session type.
-    pub fn init(env: Env, provider_name: []const u8, vtable: *const VTable, capabilities: types.Capabilities, opts: StartOptions) Session {
-        var handled: std.EnumSet(types.RequestKind) = .empty;
-        if (opts.request_handler) |h| for (std.enums.values(types.RequestKind)) |kind| {
-            if (h.handles(kind)) handled.insert(kind);
-        };
-        return .{
-            .rt = .init(env, provider_name, .{
-                .include_raw = opts.config.include_raw,
-                .wire_tap = opts.config.wire_tap,
-                .event_limit = opts.config.event_buffer_limit,
-                .sink = opts.sink,
-                .handled_requests = handled,
-                .on_request = if (opts.request_handler != null) answerWithHandler else null,
-            }),
-            .vtable = vtable,
-            .capabilities = capabilities,
-            .tool_handler = opts.tool_handler,
-            .request_handler = opts.request_handler,
-        };
-    }
-
-    pub fn provider(s: *Session) []const u8 {
-        return s.rt.provider;
+    /// The harness: "claude", "codex", "pi", or "fake".
+    pub fn harness(s: *Session) []const u8 {
+        return s.rt.harness;
     }
 
     /// The native session ID (the value to pass as `Config.resume_id`).
@@ -142,10 +156,13 @@ pub const Session = struct {
         return s.rt.sessionInfo(a);
     }
 
-    /// A snapshot of the session: status, running and queued turns,
-    /// unfinished tasks, pending requests, usage, and info.
+    /// A snapshot of the session: status, running and queued turns, the
+    /// running turn's items, unfinished tasks, pending requests, usage,
+    /// info, capabilities, and the last delivered event's `seq`.
     pub fn state(s: *Session, a: Allocator) Allocator.Error!types.SessionState {
-        return s.rt.sessionState(a);
+        var st = try s.rt.sessionState(a);
+        st.capabilities = try clone(types.Capabilities, a, s.capabilities);
+        return st;
     }
 
     /// Waits up to `timeout` for the next event. Free it with `destroy`.
@@ -157,28 +174,23 @@ pub const Session = struct {
         return s.rt.nextEvent(timeout);
     }
 
-    /// Submits input. When a turn is running, `in.delivery` decides whether
+    /// Submits input as a turn with ID `in.turn_id`, or a new ID when it is
+    /// empty. Fails with `invalid_params` when the session already knows
+    /// that turn ID. When a turn is running, `in.delivery` decides whether
     /// the input is queued, steered into it, or interrupts it.
     pub fn send(s: *Session, in: types.Input, diag: ?*Diagnostics) Error!Turn {
-        const generated = s.rt.env.uuid();
-        return s.sendAs(generated.slice(), in, diag);
-    }
-
-    /// `send` with the turn ID chosen by the caller. Fails with
-    /// `invalid_params` when the session already knows that turn ID.
-    pub fn sendAs(s: *Session, turn_id: []const u8, in: types.Input, diag: ?*Diagnostics) Error!Turn {
-        try checkId(turn_id, diag);
-        if (turn_id.len == 0) return errors.fail(diag, .invalid_params, "empty turn ID", .{});
+        try checkId(in.turn_id, diag);
         try s.rt.ensureOpen(diag);
-        if (s.rt.knowsTurn(turn_id)) return errors.fail(diag, .invalid_params, "turn ID {s} is in use", .{turn_id});
-        const turn: Id = .of(turn_id);
+        const turn: Id = if (in.turn_id.len > 0) .of(in.turn_id) else s.rt.env.uuid();
+        if (s.rt.knowsTurn(turn.slice())) return errors.fail(diag, .invalid_params, "turn ID {s} is in use", .{turn.slice()});
         try s.vtable.send(s, in, turn.slice(), diag);
         return .{ .session = s, .id = turn };
     }
 
-    /// Waits for turn `turn_id` to end. A turn that failed or was
-    /// interrupted returns its result; check `status`. Input that never ran
-    /// (rejected, cancelled, or the session closed) fails with its error.
+    /// Waits up to `timeout` for turn `turn_id` to end; it never interrupts
+    /// the turn. A turn that failed or was interrupted returns its result;
+    /// check `status`. Input that never ran (rejected, cancelled, or the
+    /// session closed) fails with its error.
     pub fn wait(s: *Session, turn_id: []const u8, a: Allocator, timeout: Io.Timeout, diag: ?*Diagnostics) Error!types.TurnResult {
         try checkId(turn_id, diag);
         return s.rt.waitTurn(turn_id, a, timeout, diag);
@@ -189,29 +201,26 @@ pub const Session = struct {
     pub fn run(s: *Session, in: types.Input, a: Allocator, timeout: Io.Timeout, diag: ?*Diagnostics) Error!types.TurnResult {
         var turn = try s.send(in, diag);
         return turn.wait(a, timeout, diag) catch |e| {
-            if (e == error.Timeout) turn.interrupt(null) catch s.interrupt(null) catch {};
+            if (e == error.Timeout) turn.interrupt(null) catch {};
             return e;
         };
     }
 
-    /// Stops the running turn. Queued input still runs afterwards.
-    pub fn interrupt(s: *Session, diag: ?*Diagnostics) Error!void {
-        try s.rt.ensureOpen(diag);
-        s.cancelToolCalls();
-        return s.vtable.interrupt(s, diag);
-    }
-
-    /// Stops one turn: a queued turn is dropped and a running turn is
-    /// interrupted. A turn that already ended is not an error.
-    pub fn interruptTurn(s: *Session, turn_id: []const u8, diag: ?*Diagnostics) Error!void {
+    /// Stops turn `turn_id`, or the running turn when it is empty: a queued
+    /// turn is dropped and a running turn is interrupted. A turn that
+    /// already ended is not an error, and other queued input still runs.
+    /// Waits at most `providerkit.interrupt_ack_timeout_ms` for the harness
+    /// to acknowledge, then fails with `timeout`; the session stays open.
+    /// To force a stop, `close` the session and start it again with
+    /// `Config.resume_id`.
+    pub fn interrupt(s: *Session, turn_id: []const u8, diag: ?*Diagnostics) Error!void {
         try checkId(turn_id, diag);
         try s.rt.ensureOpen(diag);
-        if (s.rt.cancelQueued(turn_id)) return;
-        const f = s.vtable.interrupt_turn orelse return s.unsupported("interrupt_turn", diag);
+        if (turn_id.len > 0 and s.rt.cancelQueued(turn_id)) return;
         // Only one turn runs at a time, so running tool calls are its own.
         s.cancelToolCalls();
         const native = s.rt.nativeTurnId(turn_id);
-        return f(s, native.slice(), diag);
+        return s.vtable.interrupt(s, native.slice(), diag);
     }
 
     pub fn setModel(s: *Session, model: []const u8, diag: ?*Diagnostics) Error!void {
@@ -254,15 +263,22 @@ pub const Session = struct {
         return s.optional("stop_task", s.vtable.stop_task, .{task_id}, diag);
     }
 
-    /// Copies the conversation into a new, independent session.
-    pub fn fork(s: *Session, opts: StartOptions, diag: ?*Diagnostics) Error!*Session {
-        try checkId(opts.config.fork_at_turn, diag);
+    /// Copies the conversation into a new, independent session, cut after
+    /// turn `at_turn` (a library or native turn ID) when it is not empty.
+    /// Unset fields of `opts.config` and unset handlers are taken from this
+    /// session. Fails with `invalid_params` when `opts.config` sets
+    /// `resume_id` or `fork`.
+    pub fn fork(s: *Session, opts: StartOptions, at_turn: []const u8, diag: ?*Diagnostics) Error!*Session {
+        try checkId(at_turn, diag);
         try s.rt.ensureOpen(diag);
+        if (opts.config.resume_id.len > 0 or opts.config.fork != null)
+            return errors.fail(diag, .invalid_params, "fork: config.resume_id and config.fork must be empty (the fork copies this session)", .{});
         const f = s.vtable.fork orelse return s.unsupported("fork", diag);
         var o = opts;
-        const native = s.rt.nativeTurnId(opts.config.fork_at_turn);
-        if (o.config.fork_at_turn.len > 0) o.config.fork_at_turn = native.slice();
-        return f(s, o, diag);
+        if (o.tool_handler == null) o.tool_handler = s.tool_handler;
+        if (o.request_handler == null) o.request_handler = s.request_handler;
+        const native = s.rt.nativeTurnId(at_turn);
+        return f(s, o, native.slice(), diag);
     }
 
     /// Reads the account's plan usage windows.
@@ -294,11 +310,6 @@ pub const Session = struct {
                 return c.s.vtable.respond(c.s, p, c.resp, d);
             }
         }.answer);
-    }
-
-    /// Copies the requests still waiting for an answer, in arrival order.
-    pub fn pendingRequests(s: *Session, a: Allocator) Allocator.Error![]types.Event {
-        return s.rt.pendingRequests(a);
     }
 
     /// Ends the session and stops the harness. Idempotent.
@@ -371,7 +382,6 @@ pub const Session = struct {
             .permission_request => |*req| .{ .permission = h.permission.?(h.context, req) },
             .user_input_request => |*req| .{ .user_input = h.user_input.?(h.context, req) },
             .elicitation_request => |*req| .{ .elicitation = h.elicitation.?(h.context, req) },
-            .dialog_request => |*req| .{ .dialog = h.dialog.?(h.context, req) },
             .native_request => |*req| .{ .native = h.native.?(h.context, req) },
             else => return,
         };
@@ -383,7 +393,7 @@ pub const Session = struct {
     }
 
     fn unsupported(s: *Session, feature: []const u8, diag: ?*Diagnostics) Error {
-        return errors.unsupported(diag, s.rt.provider, feature);
+        return errors.unsupported(diag, s.rt.harness, feature);
     }
 
     fn optional(s: *Session, comptime feature: []const u8, f: anytype, args: anytype, diag: ?*Diagnostics) Error!void {
@@ -415,8 +425,9 @@ pub const Turn = struct {
     }
 
     /// Drops the turn when it is queued, and interrupts it when it runs.
+    /// See `Session.interrupt`.
     pub fn interrupt(t: *const Turn, diag: ?*Diagnostics) Error!void {
-        return t.session.interruptTurn(t.id.slice(), diag);
+        return t.session.interrupt(t.id.slice(), diag);
     }
 };
 
@@ -425,7 +436,7 @@ fn checkId(value: []const u8, diag: ?*Diagnostics) Error!void {
     if (value.len > Id.capacity) return errors.fail(diag, .invalid_params, "identifier is longer than {d} bytes", .{Id.capacity});
 }
 
-fn validate(p: *const Session.Pending, resp: types.Response, diag: ?*Diagnostics) Error!void {
+fn validate(p: *const Pending, resp: types.Response, diag: ?*Diagnostics) Error!void {
     switch (resp) {
         .permission => |r| {
             if (p.kind != .permission) return mismatch(p, diag);
@@ -439,12 +450,11 @@ fn validate(p: *const Session.Pending, resp: types.Response, diag: ?*Diagnostics
         },
         .user_input => if (p.kind != .user_input) return mismatch(p, diag),
         .elicitation => if (p.kind != .elicitation) return mismatch(p, diag),
-        .dialog => if (p.kind != .dialog) return mismatch(p, diag),
         .native => if (p.kind != .native) return mismatch(p, diag),
     }
 }
 
-fn mismatch(p: *const Session.Pending, diag: ?*Diagnostics) Error {
+fn mismatch(p: *const Pending, diag: ?*Diagnostics) Error {
     return errors.fail(diag, .invalid_answer, "request {s} is a {t} request", .{ p.id.slice(), p.kind });
 }
 
@@ -452,35 +462,23 @@ fn mismatch(p: *const Session.Pending, diag: ?*Diagnostics) Error {
 /// `agent.claude.create(env, .{})`.
 pub const Provider = struct {
     ptr: *anyopaque,
-    vtable: *const VTable,
-
-    pub const VTable = struct {
-        name: []const u8,
-        capabilities: types.Capabilities,
-        start: *const fn (ptr: *anyopaque, opts: StartOptions, diag: ?*Diagnostics) Error!*Session,
-        deinit: *const fn (ptr: *anyopaque) void,
-        check: ?*const fn (ptr: *anyopaque, a: Allocator, diag: ?*Diagnostics) Error!types.ProviderStatus = null,
-        list_models: ?*const fn (ptr: *anyopaque, a: Allocator, diag: ?*Diagnostics) Error![]const types.Model = null,
-        list_sessions: ?*const fn (ptr: *anyopaque, a: Allocator, opts: types.ListSessionsOptions, diag: ?*Diagnostics) Error![]const types.SessionSummary = null,
-        read_history: ?*const fn (ptr: *anyopaque, a: Allocator, session_id: []const u8, opts: types.ReadHistoryOptions, diag: ?*Diagnostics) Error![]const types.Item = null,
-        delete_session: ?*const fn (ptr: *anyopaque, session_id: []const u8, cwd: []const u8, diag: ?*Diagnostics) Error!void = null,
-        list_subagents: ?*const fn (ptr: *anyopaque, a: Allocator, session_id: []const u8, cwd: []const u8, diag: ?*Diagnostics) Error![]const types.Task = null,
-        /// Sends a native request that needs no session, such as a Codex
-        /// app-server method.
-        call: ?*const fn (ptr: *anyopaque, method: []const u8, params: ?RawJson, a: Allocator, diag: ?*Diagnostics) Error!?RawJson = null,
-    };
+    vtable: *const ProviderVTable,
 
     pub fn name(p: Provider) []const u8 {
         return p.vtable.name;
     }
 
+    /// The provider's features. Method flags follow the vtables.
     pub fn capabilities(p: Provider) types.Capabilities {
-        return p.vtable.capabilities;
+        return providerkit.deriveCapabilities(p.vtable.capabilities, p.vtable.session, p.vtable);
     }
 
-    /// Launches a new or resumed session. Returns after the harness
-    /// finished its startup handshake, so startup failures surface here.
+    /// Launches a new, resumed, or forked session. Returns after the
+    /// harness finished its startup handshake, so startup failures surface
+    /// here. Fails with `invalid_params` when the config sets both
+    /// `resume_id` and `fork`.
     pub fn start(p: Provider, opts: StartOptions, diag: ?*Diagnostics) Error!*Session {
+        try providerkit.checkResume(opts.config, diag);
         return p.vtable.start(p.ptr, opts, diag);
     }
 
@@ -531,4 +529,24 @@ pub const Provider = struct {
     pub fn deinit(p: Provider) void {
         p.vtable.deinit(p.ptr);
     }
+};
+
+/// Implemented by providers; see `Provider`. Optional entries left null are
+/// reported as unsupported, and their capability flags as false.
+pub const ProviderVTable = struct {
+    name: []const u8,
+    capabilities: types.Capabilities,
+    /// The vtable of the provider's sessions, for their method flags.
+    session: *const SessionVTable,
+    start: *const fn (ptr: *anyopaque, opts: StartOptions, diag: ?*Diagnostics) Error!*Session,
+    deinit: *const fn (ptr: *anyopaque) void,
+    check: ?*const fn (ptr: *anyopaque, a: Allocator, diag: ?*Diagnostics) Error!types.ProviderStatus = null,
+    list_models: ?*const fn (ptr: *anyopaque, a: Allocator, diag: ?*Diagnostics) Error![]const types.Model = null,
+    list_sessions: ?*const fn (ptr: *anyopaque, a: Allocator, opts: types.ListSessionsOptions, diag: ?*Diagnostics) Error![]const types.SessionSummary = null,
+    read_history: ?*const fn (ptr: *anyopaque, a: Allocator, session_id: []const u8, opts: types.ReadHistoryOptions, diag: ?*Diagnostics) Error![]const types.Item = null,
+    delete_session: ?*const fn (ptr: *anyopaque, session_id: []const u8, cwd: []const u8, diag: ?*Diagnostics) Error!void = null,
+    list_subagents: ?*const fn (ptr: *anyopaque, a: Allocator, session_id: []const u8, cwd: []const u8, diag: ?*Diagnostics) Error![]const types.Task = null,
+    /// Sends a native request that needs no session, such as a Codex
+    /// app-server method.
+    call: ?*const fn (ptr: *anyopaque, method: []const u8, params: ?RawJson, a: Allocator, diag: ?*Diagnostics) Error!?RawJson = null,
 };

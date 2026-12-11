@@ -10,14 +10,13 @@ const std = @import("std");
 
 pub const types = @import("types.zig");
 pub const json = @import("json.zig");
-pub const errors = @import("errors.zig");
-pub const runtime = @import("runtime.zig");
-pub const process = @import("process.zig");
+/// The provider-implementer API (`initSession`, the vtables, `Runtime`,
+/// `Pending`) and helpers providers share.
 pub const providerkit = @import("providerkit.zig");
-/// Deep-copies a library value into an allocator.
-pub const clone = @import("clone.zig").clone;
 
 const session = @import("session.zig");
+const runtime = @import("runtime.zig");
+const errors = @import("errors.zig");
 pub const Session = session.Session;
 pub const Provider = session.Provider;
 pub const StartOptions = session.StartOptions;
@@ -44,7 +43,8 @@ test {
     _ = errors;
     _ = json;
     _ = runtime;
-    _ = process;
+    _ = @import("runtime_state.zig");
+    _ = @import("process.zig");
     _ = providerkit;
     _ = fake;
     _ = rpc;

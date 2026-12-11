@@ -11,7 +11,7 @@ const Client = @import("client.zig").Client;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const types = agent.types;
-const errors = agent.errors;
+const errors = agent.providerkit.errors;
 const providerkit = agent.providerkit;
 const Session = agent.Session;
 const JsonView = agent.json.JsonView;
@@ -64,10 +64,9 @@ pub const CodexSession = struct {
 
     closed: std.atomic.Value(bool) = .init(false),
 
-    pub const vtable: Session.VTable = .{
+    pub const vtable: agent.providerkit.SessionVTable = .{
         .send = send,
         .interrupt = interrupt,
-        .interrupt_turn = interruptTurnEntry,
         .respond = translate.respond,
         .close = close,
         .destroy = destroy,
@@ -87,7 +86,7 @@ pub const CodexSession = struct {
         return @fieldParentPtr("session", session);
     }
 
-    pub fn rt(codex: *CodexSession) *agent.runtime.Runtime {
+    pub fn rt(codex: *CodexSession) *agent.providerkit.runtime.Runtime {
         return &codex.session.rt;
     }
 
@@ -96,7 +95,7 @@ pub const CodexSession = struct {
         const gpa = env.gpa;
         const codex = try gpa.create(CodexSession);
         codex.* = .{
-            .session = .init(env, name, &vtable, capabilities, start),
+            .session = agent.providerkit.initSession(env, name, &vtable, capabilities, start),
             .env = env,
             .owned = owned,
             .experimental = experimental,
@@ -105,11 +104,11 @@ pub const CodexSession = struct {
         };
         errdefer codex.discard();
         const a = codex.cfg_arena.allocator();
-        codex.cfg = try agent.clone(types.Config, a, start.config);
+        codex.cfg = try agent.providerkit.clone(types.Config, a, start.config);
         codex.opts = try providerkit.options(options.SessionOptions, a, name, codex.cfg.provider_options, diag);
         codex.plan = std.mem.eql(u8, codex.cfg.permission_mode, types.permission_mode.plan);
         codex.effort = .of(codex.cfg.effort);
-        codex.translator.have_total = codex.cfg.resume_id.len == 0;
+        codex.translator.have_total = providerkit.storedSessionId(codex.cfg).len == 0;
         return codex;
     }
 
@@ -148,9 +147,9 @@ pub const CodexSession = struct {
 
         var params = try codex.threadParams(a, cfg, codex.opts);
         var method: []const u8 = "thread/start";
-        if (cfg.resume_id.len > 0) {
-            method = if (cfg.fork) "thread/fork" else "thread/resume";
-            try params.str("threadId", cfg.resume_id);
+        if (providerkit.storedSessionId(cfg).len > 0) {
+            method = if (cfg.fork != null) "thread/fork" else "thread/resume";
+            try params.str("threadId", providerkit.storedSessionId(cfg));
         }
         var call_diag: Diagnostics = .{};
         const result = client.call(a, method, params.value(), .{ .owner = codex }, &call_diag) catch |e| retry: {
@@ -158,10 +157,10 @@ pub const CodexSession = struct {
             if (std.mem.eql(u8, method, "thread/resume") and isArchived(info)) {
                 if (control.unarchive(codex, a, cfg.resume_id, null)) {
                     break :retry client.call(a, method, params.value(), .{ .owner = codex }, &call_diag) catch |retry_error|
-                        return openFailed(a, method, cfg.resume_id, Diagnostics.of(&call_diag, retry_error), diag);
+                        return openFailed(a, method, providerkit.storedSessionId(cfg), Diagnostics.of(&call_diag, retry_error), diag);
                 } else |_| {}
             }
-            return openFailed(a, method, cfg.resume_id, info, diag);
+            return openFailed(a, method, providerkit.storedSessionId(cfg), info, diag);
         };
         const response = JsonView.parseBytes(a, result.bytes);
         const thread = response.get("thread");
@@ -183,7 +182,7 @@ pub const CodexSession = struct {
         for (cfg.tools) |tool| try tools.append(a, tool.name);
         const info: types.SessionInfo = .{
             .id = id,
-            .provider = name,
+            .harness = name,
             .cwd = cwd,
             .model = response.str("model"),
             .effort = effort.slice(),
@@ -205,7 +204,7 @@ pub const CodexSession = struct {
             control.setTitle(&codex.session, cfg.title, &title_diag) catch |e|
                 log.warn("codex: setting the thread name failed: {s}", .{Diagnostics.of(&title_diag, e).message});
         }
-        codex.rt().markStarted(codex.rt().sessionInfo(a) catch info, cfg.resume_id.len > 0);
+        codex.rt().markStarted(codex.rt().sessionInfo(a) catch info, providerkit.storedSessionId(cfg).len > 0);
     }
 
     fn openFailed(a: Allocator, method: []const u8, resume_id: []const u8, info: types.ErrorInfo, diag: ?*Diagnostics) Error {
@@ -266,9 +265,9 @@ pub const CodexSession = struct {
         if (change.effort) |effort| info.effort = try a.dupe(u8, effort);
         if (change.permission_mode) |mode| info.permission_mode = try a.dupe(u8, mode);
         if (change.title) |title| info.title = try a.dupe(u8, title);
-        if (change.commands) |commands| info.commands = try agent.clone([]const types.SlashCommand, a, commands);
+        if (change.commands) |commands| info.commands = try agent.providerkit.clone([]const types.SlashCommand, a, commands);
         if (change.context_window) |limit| info.context_window = limit;
-        if (change.mcp_server) |status| info.mcp_servers = try withServerStatus(a, info.mcp_servers, try agent.clone(types.McpServerStatus, a, status));
+        if (change.mcp_server) |status| info.mcp_servers = try withServerStatus(a, info.mcp_servers, try agent.providerkit.clone(types.McpServerStatus, a, status));
     }
 
     /// Whether `turn` is a turn of this thread.
@@ -310,7 +309,7 @@ pub const CodexSession = struct {
         try params.strIf("modelProvider", session_options.model_provider);
         try params.strIf("serviceTier", session_options.service_tier);
         // thread/fork takes no personality.
-        if (!cfg.fork) try params.strIf("personality", session_options.personality);
+        if (cfg.fork == null) try params.strIf("personality", session_options.personality);
         if (cfg.additional_directories.len > 0 and cfg.cwd.len > 0) {
             var roots: std.ArrayList([]const u8) = .empty;
             try roots.append(a, providerkit.absDir(env, a, cfg.cwd));
@@ -328,11 +327,11 @@ pub const CodexSession = struct {
         try config.strIf("model_reasoning_effort", effort);
         try config.strIf("model_reasoning_summary", session_options.reasoning_summary);
         if (config.map.count() > 0) try params.put("config", config.value());
-        if ((cfg.resume_id.len == 0 or cfg.fork) and cfg.ephemeral) try params.put("ephemeral", .{ .bool = true });
-        if (cfg.resume_id.len > 0) {
+        if (cfg.resume_id.len == 0 and cfg.ephemeral) try params.put("ephemeral", .{ .bool = true });
+        if (providerkit.storedSessionId(cfg).len > 0) {
             // The session never reads the history the response would carry.
             try params.put("excludeTurns", .{ .bool = true });
-            if (cfg.fork) try params.strIf("lastTurnId", cfg.fork_at_turn);
+            try params.strIf("lastTurnId", providerkit.forkAtTurn(cfg));
         } else {
             try params.strIf("historyMode", session_options.history_mode);
             try params.strIf("serviceName", session_options.service_name);
@@ -436,7 +435,7 @@ pub const CodexSession = struct {
         var params = try codex.threadIdParams(a);
         try params.put("input", try userInput(codex.env, a, try in.allParts(a), diag));
         try params.str("expectedTurnId", active);
-        try params.strIf("clientUserMessageId", in.client_id);
+        try params.strIf("clientUserMessageId", in.turn_id);
         var call_diag: Diagnostics = .{};
         const response = codex.client.callJson(a, "turn/steer", params.value(), .{ .owner = codex }, &call_diag) catch |e| {
             const info = Diagnostics.of(&call_diag, e);
@@ -515,7 +514,7 @@ pub const CodexSession = struct {
         try params.put("input", try userInput(codex.env, a, try in.allParts(a), diag));
         const turn_schema = if (in.output_schema != null) try codex.strictSchema(a, in.output_schema, diag) else codex.output_schema;
         if (turn_schema) |schema| try params.put("outputSchema", agent.json.parseValue(a, schema.bytes) orelse return errors.fail(diag, .invalid_params, "codex: invalid output schema", .{}));
-        try params.strIf("clientUserMessageId", in.client_id);
+        try params.strIf("clientUserMessageId", in.turn_id);
         codex.mutex.lockUncancelable(io);
         // Codex keeps a turn's model and effort for later turns.
         if (in.model.len > 0) codex.model = .of(in.model);
@@ -578,7 +577,7 @@ pub const CodexSession = struct {
         // A refused interrupt is cleared as its reply is read, so a
         // turn/completed that follows it is not taken as interrupted.
         const Clear = struct {
-            runtime: *agent.runtime.Runtime,
+            runtime: *agent.providerkit.runtime.Runtime,
             id: Id,
             fn run(context: *anyopaque, failed: bool) void {
                 const clear: *@This() = @ptrCast(@alignCast(context));
@@ -588,14 +587,16 @@ pub const CodexSession = struct {
         var clear: Clear = .{ .runtime = codex.rt(), .id = active };
         var result: Error!void = {};
         var call_diag: Diagnostics = .{};
-        _ = codex.client.call(a, "turn/interrupt", params.value(), .{ .owner = codex, .hook = .{ .context = &clear, .run = Clear.run } }, &call_diag) catch |e| {
-            codex.rt().clearInterrupt(active.slice());
+        const ack: @import("client.zig").CallOptions = .{ .owner = codex, .timeout_ms = providerkit.interrupt_ack_timeout_ms, .hook = .{ .context = &clear, .run = Clear.run } };
+        _ = codex.client.call(a, "turn/interrupt", params.value(), ack, &call_diag) catch |e| {
+            // Past the timeout Codex may still act on the interrupt.
+            if (e != error.Timeout) codex.rt().clearInterrupt(active.slice());
             const info = Diagnostics.of(&call_diag, e);
             if (!isInvalidRequest(info, "no active turn to interrupt")) result = forward(diag, info, e);
         };
         for (children) |child| {
             const child_params = try agent.json.toValue(a, .{ .threadId = child.thread, .turnId = child.turn });
-            _ = codex.client.call(a, "turn/interrupt", child_params, .{ .owner = codex }, null) catch |e|
+            _ = codex.client.call(a, "turn/interrupt", child_params, .{ .owner = codex, .timeout_ms = providerkit.interrupt_ack_timeout_ms }, null) catch |e|
                 log.debug("codex: interrupting subagent turn of {s} failed: {t}", .{ child.thread, e });
         }
         return result;
@@ -663,11 +664,7 @@ fn startQueued(context: *anyopaque, id: []const u8, in: types.Input, diag: ?*Dia
     };
 }
 
-fn interrupt(session: *Session, diag: ?*Diagnostics) Error!void {
-    return CodexSession.of(session).interruptTurn("", diag);
-}
-
-fn interruptTurnEntry(session: *Session, turn_id: []const u8, diag: ?*Diagnostics) Error!void {
+fn interrupt(session: *Session, turn_id: []const u8, diag: ?*Diagnostics) Error!void {
     return CodexSession.of(session).interruptTurn(turn_id, diag);
 }
 
@@ -688,9 +685,8 @@ fn destroy(session: *Session) void {
 /// fields. `owned` is false on an app-server the session does not own,
 /// whose environment it cannot change.
 pub fn checkConfig(a: Allocator, cfg: types.Config, owned: bool, experimental: bool, diag: ?*Diagnostics) Error!?types.Event.Payload {
-    if (cfg.session_id.len > 0) return errors.unsupported(diag, name, "choosing the session ID");
-    if (cfg.fork and cfg.resume_id.len == 0) return errors.fail(diag, .invalid_params, "codex: fork requires resume_id", .{});
-    if (cfg.fork_at_turn.len > 0 and !cfg.fork) return errors.fail(diag, .invalid_params, "codex: fork_at_turn requires fork", .{});
+    try providerkit.requireForkId(cfg, diag);
+    if (cfg.new_session_id.len > 0) return errors.unsupported(diag, name, "choosing the session ID");
     if (cfg.disallowed_tools.len > 0) return errors.unsupported(diag, name, "disallowed_tools");
     if (!owned and cfg.unset_env.len > 0) return errors.unsupported(diag, name, "unset_env on a shared app-server");
     var ignored: std.ArrayList([]const u8) = .empty;

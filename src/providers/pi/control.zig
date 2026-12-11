@@ -5,7 +5,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const agent = @import("agent");
 const types = agent.types;
-const errors = agent.errors;
+const errors = agent.providerkit.errors;
 const kit = agent.providerkit;
 const JsonView = agent.json.JsonView;
 const RawJson = agent.json.RawJson;
@@ -53,7 +53,7 @@ const StateUpdate = struct {
     fn apply(update: StateUpdate, info: *types.SessionInfo, a: Allocator) Allocator.Error!void {
         const state = update.state;
         info.id = state.str("sessionId");
-        info.provider = name;
+        info.harness = name;
         // Set at startup; refreshSwitched follows session switches.
         if (info.cwd.len == 0) info.cwd = kit.absDir(update.pi.env(), a, update.pi.cfg.cwd);
         // Without a mode Pi runs every tool, as bypass does.
@@ -374,7 +374,7 @@ pub fn truncateAfter(pi: *PiSession, a: Allocator, entry: []const u8, diag: ?*Di
     }
     const i = for (points.items, 0..) |id, i| {
         if (eql(id, entry)) break i;
-    } else return errors.fail(diag, .invalid_params, "pi: fork_at_turn {s} is not a prompt on the active branch", .{entry});
+    } else return errors.fail(diag, .invalid_params, "pi: fork at_turn {s} is not a prompt on the active branch", .{entry});
     if (i == points.items.len - 1) return;
     // In place when it can, so the fork keeps its ID and no second copy is
     // written.
@@ -403,17 +403,18 @@ fn forkAt(pi: *PiSession, a: Allocator, entry: []const u8, reason: types.Session
 /// Starts a new Pi process on a copy of this conversation and leaves this
 /// session as it is. Unset fields of the config are taken from this
 /// session.
-pub fn fork(session: *Session, opts: agent.StartOptions, diag: ?*Diagnostics) Error!*Session {
+pub fn fork(session: *Session, opts: agent.StartOptions, at_turn: []const u8, diag: ?*Diagnostics) Error!*Session {
     const pi = PiSession.of(session);
     if (pi.cfg.ephemeral) return errors.unsupported(diag, name, "forking an ephemeral session");
     var arena: std.heap.ArenaAllocator = .init(pi.gpa);
     defer arena.deinit();
     const a = arena.allocator();
     var cfg = kit.inheritConfig(opts.config, pi.cfg, try session.info(a));
-    if (cfg.fork_at_turn.len > 0) cfg.fork_at_turn = try userEntry(pi, a, cfg.fork_at_turn, diag);
-    cfg.resume_id = try session.id(a);
-    cfg.fork = true;
-    return pi_session.start(pi.provider, .{ .config = cfg, .tool_handler = opts.tool_handler orelse session.tool_handler, .sink = opts.sink }, diag);
+    const entry = if (at_turn.len > 0) try userEntry(pi, a, at_turn, diag) else "";
+    cfg.fork = .{ .id = try session.id(a), .at_turn = entry };
+    var start_opts = opts;
+    start_opts.config = cfg;
+    return pi_session.start(pi.provider, start_opts, diag);
 }
 
 // ---------------------------------------------------------------- exclusive operations

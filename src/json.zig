@@ -379,5 +379,5 @@ test "wire encoding leaves out defaults and tags unions" {
     const ev: types.Event = .{ .session_id = "s1", .payload = .{ .text_delta = .{ .delta = "hi" } } };
     const out = try stringify(a, ev);
     defer a.free(out);
-    try std.testing.expectEqualStrings("{\"type\":\"text_delta\",\"delta\":\"hi\",\"session_id\":\"s1\",\"time_ms\":0}", out);
+    try std.testing.expectEqualStrings("{\"type\":\"text_delta\",\"delta\":\"hi\",\"session_id\":\"s1\",\"time_ms\":0,\"seq\":0}", out);
 }

@@ -138,7 +138,8 @@ pub const SessionOptions = struct {
     tool_config: ?RawJson = null,
     /// The `request_user_dialog` kinds the host can show, such as
     /// "resume_return". The CLI sends only declared kinds as
-    /// `dialog_request`; for others it takes the no-dialog path.
+    /// `native_request` events with method "request_user_dialog"; for others
+    /// it takes the no-dialog path.
     supported_dialog_kinds: []const []const u8 = &.{},
 
     /// Names the in-process MCP server serving `Config.tools`. Empty means

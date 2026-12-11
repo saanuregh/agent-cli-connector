@@ -8,7 +8,7 @@ const session_module = @import("session.zig");
 const CodexSession = session_module.CodexSession;
 const Allocator = std.mem.Allocator;
 const types = agent.types;
-const errors = agent.errors;
+const errors = agent.providerkit.errors;
 const providerkit = agent.providerkit;
 const Session = agent.Session;
 const JsonView = agent.json.JsonView;
@@ -540,7 +540,7 @@ fn endRunningItems(codex: *CodexSession, a: Allocator, turn: []const u8, status:
         }
         codex.translator.items.orderedRemoveAt(i);
         defer stored.destroy(codex.env.gpa);
-        var item = agent.clone(types.Item, a, stored.value) catch {
+        var item = agent.providerkit.clone(types.Item, a, stored.value) catch {
             outOfMemory("ending a stopped turn's item");
             continue;
         };
@@ -914,7 +914,7 @@ fn endChildItems(codex: *CodexSession, a: Allocator, thread: []const u8, turn: [
             }
             _ = list.orderedRemove(i);
             defer stored.destroy(gpa);
-            var item = agent.clone(types.Item, a, stored.value) catch {
+            var item = agent.providerkit.clone(types.Item, a, stored.value) catch {
                 outOfMemory("ending a stopped subagent item");
                 continue;
             };
@@ -1041,7 +1041,7 @@ fn updateTask(codex: *CodexSession, a: Allocator, thread: []const u8, main_turn:
     const gpa = codex.env.gpa;
     lock(codex);
     const existing = codex.translator.tasks.get(.of(thread));
-    var task: types.Task = if (existing) |stored| (agent.clone(types.Task, a, stored.value) catch {
+    var task: types.Task = if (existing) |stored| (agent.providerkit.clone(types.Task, a, stored.value) catch {
         unlock(codex);
         return outOfMemory("updating a subagent task");
     }) else blk: {
@@ -1266,11 +1266,11 @@ fn fileChangeApproval(codex: *CodexSession, a: Allocator, request: Request, para
     var changes: []const types.FileChange = &.{};
     lock(codex);
     if (codex.translator.items.get(.of(item_id))) |stored| if (stored.value.tool) |call| {
-        changes = agent.clone([]const types.FileChange, a, call.changes) catch &.{};
+        changes = agent.providerkit.clone([]const types.FileChange, a, call.changes) catch &.{};
     };
     if (request.subagent.len > 0) if (codex.translator.child_running.get(.of(request.subagent))) |list| for (list.items) |stored| {
         if (eql(stored.value.id, item_id)) if (stored.value.tool) |call| {
-            changes = agent.clone([]const types.FileChange, a, call.changes) catch &.{};
+            changes = agent.providerkit.clone([]const types.FileChange, a, call.changes) catch &.{};
         };
     };
     unlock(codex);
@@ -1445,7 +1445,7 @@ fn grantedPermissions(a: Allocator, requested: JsonView) !Value {
 }
 
 /// Answers a pending request natively.
-pub fn respond(session: *Session, pending: *const Session.Pending, response: types.Response, diag: ?*Diagnostics) Error!void {
+pub fn respond(session: *Session, pending: *const agent.providerkit.Pending, response: types.Response, diag: ?*Diagnostics) Error!void {
     const codex = CodexSession.of(session);
     var arena: std.heap.ArenaAllocator = .init(codex.env.gpa);
     defer arena.deinit();
@@ -1481,7 +1481,6 @@ pub fn respond(session: *Session, pending: *const Session.Pending, response: typ
                 .null;
             return codex.client.reply(a, id, value, diag);
         },
-        .dialog => return errors.fail(diag, .invalid_answer, "codex: no dialog requests", .{}),
     };
     return codex.client.reply(a, id, result, diag);
 }
@@ -1525,7 +1524,7 @@ fn permissionResult(a: Allocator, method: []const u8, params: JsonView, answer: 
 /// Sends the answer to an asynchronous question: steered into the running
 /// turn when there is one, otherwise, or when Codex refuses the steer, as
 /// the next turn.
-fn answerAsync(codex: *CodexSession, a: Allocator, pending: *const Session.Pending, params: JsonView, response: types.UserInputResponse, diag: ?*Diagnostics) Error!void {
+fn answerAsync(codex: *CodexSession, a: Allocator, pending: *const agent.providerkit.Pending, params: JsonView, response: types.UserInputResponse, diag: ?*Diagnostics) Error!void {
     lock(codex);
     _ = codex.translator.async_turns.orderedRemove(pending.id);
     unlock(codex);

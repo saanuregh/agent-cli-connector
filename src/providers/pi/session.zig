@@ -6,14 +6,14 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const agent = @import("agent");
 const types = agent.types;
-const errors = agent.errors;
+const errors = agent.providerkit.errors;
 const kit = agent.providerkit;
 const json = agent.json;
 const JsonView = json.JsonView;
 const RawJson = json.RawJson;
 const Session = agent.Session;
 const Id = agent.Id;
-const Process = agent.process.Process;
+const Process = agent.providerkit.process.Process;
 const Error = errors.Error;
 const Diagnostics = errors.Diagnostics;
 const eql = kit.eql;
@@ -97,10 +97,9 @@ pub const PiSession = struct {
     /// Turns that asked for structured output.
     outputs: std.ArrayList(OutputRequest) = .empty,
 
-    pub const vtable: Session.VTable = .{
+    pub const vtable: agent.providerkit.SessionVTable = .{
         .send = send,
         .interrupt = interrupt,
-        .interrupt_turn = interruptOneTurn,
         .respond = respond,
         .close = close,
         .destroy = destroy,
@@ -118,7 +117,7 @@ pub const PiSession = struct {
         return @fieldParentPtr("session", session);
     }
 
-    pub fn rt(pi: *PiSession) *agent.runtime.Runtime {
+    pub fn rt(pi: *PiSession) *agent.providerkit.runtime.Runtime {
         return &pi.session.rt;
     }
 
@@ -160,7 +159,7 @@ pub const PiSession = struct {
     ) Allocator.Error!void {
         const Change = struct {
             fn apply(new_value: @TypeOf(value), info: *types.SessionInfo, a: Allocator) Allocator.Error!void {
-                @field(info, @tagName(field)) = try agent.clone(@TypeOf(value), a, new_value);
+                @field(info, @tagName(field)) = try agent.providerkit.clone(@TypeOf(value), a, new_value);
             }
         };
         try pi.rt().updateInfo(value, announce, Change.apply);
@@ -468,7 +467,7 @@ pub const PiSession = struct {
         var input = in;
         if (input.output_schema == null and !try pi.extensionCommand(a, in)) input.output_schema = pi.cfg.output_schema;
         const rendered = try pi.promptFor(a, id, input, diag);
-        return pi.prompt(a, id, in.client_id, rendered, diag);
+        return pi.prompt(a, id, in.turn_id, rendered, diag);
     }
 
     fn startQueued(context: *anyopaque, id: []const u8, in: types.Input, diag: ?*Diagnostics) Error!void {
@@ -555,7 +554,7 @@ pub const PiSession = struct {
             try runtime.newTurn(id, diag);
         }
         var prompt_diag: Diagnostics = .{};
-        var result = pi.sendPrompt(a, in.client_id, rendered, &prompt_diag);
+        var result = pi.sendPrompt(a, in.turn_id, rendered, &prompt_diag);
         if (result) |_| {} else |e| {
             if (std.mem.indexOf(u8, Diagnostics.of(&prompt_diag, e).message, "compaction is in progress") != null) {
                 // Pi refuses prompts during a manual compaction started
@@ -564,7 +563,7 @@ pub const PiSession = struct {
                 if (pi.command(a, "steer", .{ .message = rendered.message, .images = if (rendered.images.len > 0) rendered.images else null }, null)) |_| {
                     result = "queued";
                     // Pi already took the input: finish the steer either way.
-                    pi.expectClientId(in.client_id, rendered.message) catch
+                    pi.expectClientId(in.turn_id, rendered.message) catch
                         log.err("out of memory: client ID of a steer not recorded", .{});
                 } else |_| {}
             }
@@ -667,7 +666,7 @@ pub const PiSession = struct {
         } else |e| {
             const info = Diagnostics.of(&clear_diag, e);
             // Older Pi versions lack the command.
-            if (std.mem.indexOf(u8, info.message, "Unknown command") == null) clear_error = try agent.clone(types.ErrorInfo, a, info);
+            if (std.mem.indexOf(u8, info.message, "Unknown command") == null) clear_error = try agent.providerkit.clone(types.ErrorInfo, a, info);
         }
         if (!pi.interrupting()[0].eql(current.slice())) {
             // The turn ended while the queue was cleared; an abort now would
@@ -686,8 +685,9 @@ pub const PiSession = struct {
             }
         };
         var abort_reply: AbortReply = .{ .pi = pi, .id = current };
-        _ = pi.callOrdered(a, pi.newRequestId(), "abort", .{}, .{ .context = &abort_reply, .function = AbortReply.onReply }, 0, diag) catch |e| {
-            runtime.clearInterrupt(current.slice());
+        _ = pi.callOrdered(a, pi.newRequestId(), "abort", .{}, .{ .context = &abort_reply, .function = AbortReply.onReply }, kit.interrupt_ack_timeout_ms, diag) catch |e| {
+            // Past the timeout Pi may still act on the abort.
+            if (e != error.Timeout) runtime.clearInterrupt(current.slice());
             return e;
         };
         if (clear_error) |info| return errors.failWith(diag, info);
@@ -947,7 +947,7 @@ pub const PiSession = struct {
                     if (payload.has("usage")) task.usage = decode.usage(payload.get("usage"));
                 },
             };
-            snapshot = try agent.clone(types.Task, a, task.*);
+            snapshot = try agent.providerkit.clone(types.Task, a, task.*);
             if (task.status != .running) {
                 for (pi.tasks.items, 0..) |task_entry, i| if (task_entry == entry) {
                     _ = pi.tasks.swapRemove(i);
@@ -1178,15 +1178,11 @@ fn send(session: *Session, in: types.Input, turn_id: []const u8, diag: ?*Diagnos
     return pi.rt().submit(turn_id, in, diag, Delivery{ .pi = pi, .a = a, .rendered = rendered, .local = is_builtin });
 }
 
-fn interrupt(session: *Session, diag: ?*Diagnostics) Error!void {
-    return PiSession.of(session).interruptTurn("", diag);
+fn interrupt(session: *Session, turn_id: []const u8, diag: ?*Diagnostics) Error!void {
+    return PiSession.of(session).interruptTurn(turn_id, diag);
 }
 
-fn interruptOneTurn(session: *Session, id: []const u8, diag: ?*Diagnostics) Error!void {
-    return PiSession.of(session).interruptTurn(id, diag);
-}
-
-fn respond(session: *Session, pending: *const Session.Pending, response: types.Response, diag: ?*Diagnostics) Error!void {
+fn respond(session: *Session, pending: *const agent.providerkit.Pending, response: types.Response, diag: ?*Diagnostics) Error!void {
     const pi = PiSession.of(session);
     var arena: std.heap.ArenaAllocator = .init(pi.gpa);
     defer arena.deinit();
@@ -1218,7 +1214,7 @@ fn respond(session: *Session, pending: *const Session.Pending, response: types.R
             return pi.uiRespond(answer.ui, .{ .value = try std.mem.join(a, "\n", answers) }, diag);
         },
         .elicitation => return errors.fail(diag, .invalid_answer, "pi: no elicitation requests", .{}),
-        .dialog, .native => return errors.fail(diag, .invalid_answer, "pi: no dialog or native requests", .{}),
+        .native => return errors.fail(diag, .invalid_answer, "pi: no native requests", .{}),
     }
 }
 
@@ -1266,6 +1262,7 @@ fn destroy(session: *Session) void {
 /// Launches a session. Returns once Pi answered its first command, so
 /// startup failures surface here.
 pub fn start(provider: *Provider, opts: agent.StartOptions, diag: ?*Diagnostics) Error!*Session {
+    try kit.requireForkId(opts.config, diag);
     try provider.requireVersion(diag);
     const gpa = provider.env.gpa;
     const pi = try gpa.create(PiSession);
@@ -1279,7 +1276,7 @@ pub fn start(provider: *Provider, opts: agent.StartOptions, diag: ?*Diagnostics)
         .line_arena = .init(gpa),
     };
     const ca = pi.cfg_arena.allocator();
-    pi.cfg = agent.clone(types.Config, ca, opts.config) catch |e| {
+    pi.cfg = agent.providerkit.clone(types.Config, ca, opts.config) catch |e| {
         pi.cfg_arena.deinit();
         gpa.destroy(pi);
         return e;
@@ -1297,7 +1294,7 @@ pub fn start(provider: *Provider, opts: agent.StartOptions, diag: ?*Diagnostics)
     }
     var start_opts = opts;
     start_opts.config = pi.cfg;
-    pi.session = .init(provider.env, name, &PiSession.vtable, caps, start_opts);
+    pi.session = agent.providerkit.initSession(provider.env, name, &PiSession.vtable, caps, start_opts);
     pi.translator = .init(pi);
     errdefer pi.session.deinit();
     pi.session.rt.setStarter(.{ .context = pi, .start = PiSession.startQueued });
@@ -1313,7 +1310,6 @@ fn startSession(pi: *PiSession, diag: ?*Diagnostics) Error!void {
     const cfg = &pi.cfg;
     const runtime = pi.rt();
 
-    if (cfg.fork and cfg.resume_id.len == 0) return errors.fail(diag, .invalid_params, "pi: fork requires resume_id", .{});
     var ignored: std.ArrayList([]const u8) = .empty;
     if (cfg.additional_directories.len > 0) try ignored.append(a, "additional_directories");
     if (cfg.output_schema) |schema| {
@@ -1387,11 +1383,11 @@ fn startSession(pi: *PiSession, diag: ?*Diagnostics) Error!void {
     // A resumed session file runs in the directory its header records.
     try control.followSessionCwd(pi, a, state.str("sessionFile"));
     try control.applyStartupSettings(pi, diag);
-    if (cfg.resume_id.len > 0 and cfg.model.len > 0) try control.applyResumeModel(pi, a);
+    if (kit.storedSessionId(cfg.*).len > 0 and cfg.model.len > 0) try control.applyResumeModel(pi, a);
     control.loadCommands(pi, a);
     try pi.checkGate(cfg.permission_mode, diag);
-    if (cfg.fork and cfg.fork_at_turn.len > 0) try control.truncateAfter(pi, a, cfg.fork_at_turn, diag);
-    runtime.markStarted(try runtime.sessionInfo(a), cfg.resume_id.len > 0);
+    if (kit.forkAtTurn(cfg.*).len > 0) try control.truncateAfter(pi, a, kit.forkAtTurn(cfg.*), diag);
+    runtime.markStarted(try runtime.sessionInfo(a), kit.storedSessionId(cfg.*).len > 0);
 }
 
 /// The pi command line.
@@ -1402,7 +1398,7 @@ fn buildArgs(pi: *PiSession, a: Allocator, env_map: *types.StringMap, diag: ?*Di
     try args.appendSlice(a, &.{ "--mode", "rpc" });
     // A resumed session keeps its model unless the requested one is
     // available; applyResumeModel sets it after start.
-    if (cfg.model.len > 0 and cfg.resume_id.len == 0) try args.appendSlice(a, &.{ "--model", cfg.model });
+    if (cfg.model.len > 0 and kit.storedSessionId(cfg).len == 0) try args.appendSlice(a, &.{ "--model", cfg.model });
     if (session_options.provider.len > 0) try args.appendSlice(a, &.{ "--provider", session_options.provider });
     if (cfg.effort.len > 0) try args.appendSlice(a, &.{ "--thinking", decode.thinkingLevel(cfg.effort) });
     if (cfg.system_prompt.len > 0) try args.appendSlice(a, &.{ "--system-prompt", cfg.system_prompt });
@@ -1410,13 +1406,13 @@ fn buildArgs(pi: *PiSession, a: Allocator, env_map: *types.StringMap, diag: ?*Di
     if (cfg.ephemeral) try args.append(a, "--no-session");
     // Pi asks on stdin before opening a session ID recorded under another
     // directory, which breaks RPC mode; a session file path opens directly.
-    var resume_path = cfg.resume_id;
+    var resume_path = kit.storedSessionId(cfg);
     if (resume_path.len > 0) {
         const store = pi.provider.store(session_options.session_dir, env_map.*);
         if (store.findSession(a, resume_path, cfg.cwd, null)) |path| resume_path = path else |_| {}
-        try args.appendSlice(a, &.{ if (cfg.fork) "--fork" else "--session", resume_path });
+        try args.appendSlice(a, &.{ if (cfg.fork != null) "--fork" else "--session", resume_path });
     }
-    if (cfg.session_id.len > 0) try args.appendSlice(a, &.{ "--session-id", cfg.session_id });
+    if (cfg.new_session_id.len > 0) try args.appendSlice(a, &.{ "--session-id", cfg.new_session_id });
     if (cfg.title.len > 0) try args.appendSlice(a, &.{ "--name", cfg.title });
     if (session_options.models.len > 0) try args.appendSlice(a, &.{ "--models", try std.mem.join(a, ",", session_options.models) });
     if (!pi.bridgeDisabled()) {

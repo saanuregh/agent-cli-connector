@@ -4,7 +4,7 @@
 const std = @import("std");
 const Io = std.Io;
 const agent = @import("agent");
-const errors = agent.errors;
+const errors = agent.providerkit.errors;
 const kit = agent.providerkit;
 const Diagnostics = errors.Diagnostics;
 

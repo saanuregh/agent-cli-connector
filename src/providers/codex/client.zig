@@ -8,7 +8,7 @@ const CodexSession = @import("session.zig").CodexSession;
 const translate = @import("translate.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const errors = agent.errors;
+const errors = agent.providerkit.errors;
 const types = agent.types;
 const JsonView = agent.json.JsonView;
 const RawJson = agent.json.RawJson;
@@ -68,7 +68,7 @@ pub const StartConfig = struct {
     /// Replaces `Options.command_prefix` when not empty.
     command_prefix: []const []const u8 = &.{},
     /// Receives every protocol line as wire events.
-    tap: ?*agent.runtime.Runtime = null,
+    tap: ?*agent.providerkit.runtime.Runtime = null,
 };
 
 pub const Client = struct {
@@ -76,9 +76,9 @@ pub const Client = struct {
     /// Holds the options copy and the initialize answer.
     arena: std.heap.ArenaAllocator,
     opts: Options,
-    proc: *agent.process.Process = undefined,
+    proc: *agent.providerkit.process.Process = undefined,
     user_agent: []const u8 = "",
-    tap: ?*agent.runtime.Runtime,
+    tap: ?*agent.providerkit.runtime.Runtime,
     refs: std.atomic.Value(u32) = .init(1),
     next_id: std.atomic.Value(i64) = .init(0),
     closing: std.atomic.Value(bool) = .init(false),
@@ -113,7 +113,7 @@ pub const Client = struct {
             client.line_arena.deinit();
             gpa.destroy(client);
         }
-        client.opts = try agent.clone(Options, client.arena.allocator(), opts);
+        client.opts = try agent.providerkit.clone(Options, client.arena.allocator(), opts);
 
         var scratch: std.heap.ArenaAllocator = .init(gpa);
         defer scratch.deinit();
@@ -129,7 +129,7 @@ pub const Client = struct {
         try unset.appendSlice(a, opts.unset_env);
         try unset.appendSlice(a, config.unset_env);
 
-        client.proc = try agent.process.Process.start(env, .{
+        client.proc = try agent.providerkit.process.Process.start(env, .{
             .provider = name,
             .argv = try appServerArgs(a, opts),
             .command_prefix = if (config.command_prefix.len > 0) config.command_prefix else opts.command_prefix,
@@ -589,7 +589,7 @@ pub const Client = struct {
         client.mutex.lockUncancelable(io);
         client.ended = true;
         if (!client.closing.load(.acquire)) if (err) |info| {
-            client.end_error = agent.clone(types.ErrorInfo, client.end_arena.allocator(), info) catch .{ .kind = .exit };
+            client.end_error = agent.providerkit.clone(types.ErrorInfo, client.end_arena.allocator(), info) catch .{ .kind = .exit };
         };
         for (client.calls.values()) |slot| {
             slot.closed = true;

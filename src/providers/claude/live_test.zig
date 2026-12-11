@@ -60,7 +60,7 @@ test "live claude fork persists before its first turn" {
     std.debug.print("turn 2 {t}: {s}\n", .{ second.status, second.text });
 
     // A fork closed before any turn stays readable and resumable.
-    const fork = try session.fork(.{ .config = .{} }, null);
+    const fork = try session.fork(.{ .config = .{} }, "", null);
     const fork_id = try a.dupe(u8, (try fork.info(a)).id);
     try created.append(a, fork_id);
     fork.deinit();
@@ -69,7 +69,7 @@ test "live claude fork persists before its first turn" {
     try std.testing.expect(fork_items.len > 0);
 
     // A fork at the first turn leaves the second out.
-    const at_first = try session.fork(.{ .config = .{ .fork_at_turn = first.turn_id } }, null);
+    const at_first = try session.fork(.{ .config = .{} }, first.turn_id, null);
     const at_first_id = try a.dupe(u8, (try at_first.info(a)).id);
     try created.append(a, at_first_id);
     at_first.deinit();
