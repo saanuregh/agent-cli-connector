@@ -1,5 +1,6 @@
 //! The provider-implementer API: what a provider needs to build a
-//! `Session` (`initSession`, the vtables, `Runtime`, `Pending`), and small
+//! `Session` (`initSession`, the vtables, `Runtime`, `Pending`) and its
+//! event stream (`ProviderEvents`), and small
 //! helpers the built-in providers share. Hosts do not need any of it.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -17,7 +18,9 @@ pub const clone = @import("clone.zig").clone;
 pub const Runtime = runtime.Runtime;
 pub const Pending = runtime.Pending;
 pub const SessionVTable = session.SessionVTable;
-pub const ProviderVTable = session.ProviderVTable;
+pub const ProviderVTable = @import("provider.zig").ProviderVTable;
+/// The event queue behind `Provider.nextEvent`.
+pub const ProviderEvents = @import("provider_events.zig").ProviderEvents;
 pub const initSession = session.initSession;
 const Id = runtime.Id;
 const RawJson = json.RawJson;
@@ -99,6 +102,7 @@ pub fn deriveCapabilities(declared: types.Capabilities, sessions: *const Session
     c.stop_task = sessions.stop_task != null;
     c.fork = sessions.fork != null;
     c.set_permission_mode = sessions.set_permission_mode != null;
+    c.set_goal = sessions.set_goal != null;
     c.rate_limits = sessions.rate_limits != null;
     c.call = sessions.call != null;
     if (provider) |p| {
@@ -108,7 +112,11 @@ pub fn deriveCapabilities(declared: types.Capabilities, sessions: *const Session
         c.read_history = p.read_history != null;
         c.delete_session = p.delete_session != null;
         c.list_subagents = p.list_subagents != null;
+        c.archive_session = p.set_session_archived != null;
+        c.login = p.login != null;
         c.provider_call = p.call != null;
+        // One flag for both methods: set when either reaches the harness.
+        c.rate_limits = c.rate_limits or p.rate_limits != null;
     }
     return c;
 }

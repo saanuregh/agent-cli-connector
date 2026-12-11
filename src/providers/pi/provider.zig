@@ -206,14 +206,14 @@ fn check(ptr: *anyopaque, a: Allocator, _: ?*Diagnostics) Error!types.ProviderSt
         return status;
     }
     var models_diag: Diagnostics = .{};
-    const models = listModels(ptr, a, &models_diag) catch |e| return kit.failedStatus(a, status, &models_diag, e);
+    const models = listModels(ptr, a, .{}, &models_diag) catch |e| return kit.failedStatus(a, status, &models_diag, e);
     status.auth = .{ .authenticated = models.len > 0 };
     return status;
 }
 
 /// The configured models, as "provider/id". Extensions load, since they
 /// can register model providers.
-fn listModels(ptr: *anyopaque, a: Allocator, diag: ?*Diagnostics) Error![]const types.Model {
+fn listModels(ptr: *anyopaque, a: Allocator, _: types.ListModelsOptions, diag: ?*Diagnostics) Error![]const types.Model {
     const provider = of(ptr);
     const io = provider.env.io;
     const dir = try kit.tempDir(provider.env, a, "agent-pi-models", diag);
@@ -256,15 +256,15 @@ fn readHistory(ptr: *anyopaque, a: Allocator, session_id: []const u8, opts: type
     return of(ptr).store("", null).readHistory(a, session_id, opts, diag);
 }
 
-fn deleteSession(ptr: *anyopaque, session_id: []const u8, cwd: []const u8, diag: ?*Diagnostics) Error!void {
+fn deleteSession(ptr: *anyopaque, session_id: []const u8, opts: types.StoredSessionOptions, diag: ?*Diagnostics) Error!void {
     const provider = of(ptr);
     var arena: std.heap.ArenaAllocator = .init(provider.env.gpa);
     defer arena.deinit();
-    return provider.store("", null).deleteSession(arena.allocator(), session_id, cwd, diag);
+    return provider.store("", null).deleteSession(arena.allocator(), session_id, opts.cwd, diag);
 }
 
-fn listSubagents(ptr: *anyopaque, a: Allocator, session_id: []const u8, cwd: []const u8, diag: ?*Diagnostics) Error![]const types.Task {
-    return of(ptr).store("", null).listSubagents(a, session_id, cwd, diag);
+fn listSubagents(ptr: *anyopaque, a: Allocator, session_id: []const u8, opts: types.StoredSessionOptions, diag: ?*Diagnostics) Error![]const types.Task {
+    return of(ptr).store("", null).listSubagents(a, session_id, opts.cwd, diag);
 }
 
 test "Pi versions below 0.99.0 are unsupported" {

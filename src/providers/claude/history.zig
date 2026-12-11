@@ -316,8 +316,9 @@ fn findSubagentTranscript(provider: *Provider, a: Allocator, session_path: []con
     return errors.fail(diag, .not_found, "claude: subagent {s} transcript not found", .{agent_id});
 }
 
-pub fn deleteSession(ptr: *anyopaque, session_id: []const u8, cwd: []const u8, diag: ?*Diagnostics) errors.Error!void {
+pub fn deleteSession(ptr: *anyopaque, session_id: []const u8, opts: types.StoredSessionOptions, diag: ?*Diagnostics) errors.Error!void {
     const provider: *Provider = @ptrCast(@alignCast(ptr));
+    const cwd = opts.cwd;
     if (!kit.isUuid(session_id)) return errors.fail(diag, .invalid_params, "claude: invalid session ID \"{s}\"", .{session_id});
     var arena: std.heap.ArenaAllocator = .init(provider.env.gpa);
     defer arena.deinit();

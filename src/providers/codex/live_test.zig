@@ -70,7 +70,7 @@ test "live codex" {
 
     const status = try provider.check(a, null);
     std.debug.print("check: installed={} version={s} auth={} method={s}\n", .{ status.installed, status.version, status.auth.?.authenticated, status.auth.?.method });
-    const models = try provider.listModels(a, null);
+    const models = try provider.listModels(a, .{}, null);
     for (models) |model| if (model.is_default) std.debug.print("models: {d}, default {s} efforts={d}\n", .{ models.len, model.id, model.efforts.len });
 
     const tools = [_]types.ToolDef{.{ .name = "echo", .description = "Echoes its arguments back.", .input_schema = .of(

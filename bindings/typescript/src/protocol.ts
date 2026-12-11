@@ -7,38 +7,44 @@ export const LIBRARY_VERSION = "0.4.1";
 export interface Methods {
   "initialize": { params: InitializeParams; result: InitializeResult };
   "provider/check": { params: ProviderParams; result: ProviderStatus };
-  "provider/listModels": { params: ProviderParams; result: Model[] };
+  "provider/listModels": { params: ListModelsParams; result: Model[] };
   "provider/listSessions": { params: ListSessionsParams; result: SessionSummary[] };
   "provider/readHistory": { params: ReadHistoryParams; result: Item[] };
-  "provider/deleteSession": { params: DeleteSessionParams; result: null };
-  "provider/listSubagents": { params: ListSubagentsParams; result: Task[] };
+  "provider/deleteSession": { params: StoredSessionParams; result: null };
+  "provider/archiveSession": { params: StoredSessionParams; result: null };
+  "provider/unarchiveSession": { params: StoredSessionParams; result: null };
+  "provider/listSubagents": { params: StoredSessionParams; result: Task[] };
   "provider/call": { params: ProviderCallParams; result: unknown };
+  "provider/rateLimits": { params: ProviderRateLimitsParams; result: RateLimit[] };
+  "provider/login": { params: LoginParams; result: LoginStart };
+  "provider/finishLogin": { params: FinishLoginParams; result: null };
+  "provider/cancelLogin": { params: CancelLoginParams; result: null };
+  "provider/logout": { params: ProviderParams; result: null };
   "session/start": { params: StartParams; result: StartResult };
   "session/fork": { params: ForkParams; result: StartResult };
   "session/send": { params: SendParams; result: SendResult };
   "session/wait": { params: WaitParams; result: TurnResult };
-  "session/info": { params: SessionParams; result: SessionInfo };
   "session/state": { params: SessionParams; result: SessionState };
-  "session/interrupt": { params: SessionParams; result: null };
-  "session/interruptTurn": { params: TurnParams; result: null };
-  "session/setModel": { params: ValueParams; result: null };
-  "session/setEffort": { params: ValueParams; result: null };
-  "session/setPermissionMode": { params: ValueParams; result: null };
-  "session/setTitle": { params: ValueParams; result: null };
+  "session/interrupt": { params: InterruptParams; result: null };
+  "session/setModel": { params: SetModelParams; result: null };
+  "session/setEffort": { params: SetEffortParams; result: null };
+  "session/setPermissionMode": { params: SetPermissionModeParams; result: null };
+  "session/setTitle": { params: SetTitleParams; result: null };
+  "session/setGoal": { params: SetGoalParams; result: null };
   "session/compact": { params: CompactParams; result: null };
   "session/rewind": { params: TurnParams; result: RewindResult };
   "session/stopTask": { params: StopTaskParams; result: null };
   "session/rateLimits": { params: SessionParams; result: RateLimit[] };
-  "session/pendingRequests": { params: SessionParams; result: Event[] };
   "session/call": { params: CallParams; result: unknown };
+  "session/respond": { params: RespondParams; result: null };
   "session/close": { params: SessionParams; result: null };
-  "request/respond": { params: RespondParams; result: null };
 }
 
 /** Notifications from the library: method name to params. */
 export interface Notifications {
   "session/event": EventNotification;
   "session/closed": ClosedNotification;
+  "provider/event": ProviderEventNotification;
   "tool/cancel": ToolCancelParams;
 }
 
@@ -72,7 +78,7 @@ export const PermissionMode = {
 export type PermissionMode = (typeof PermissionMode)[keyof typeof PermissionMode] | (string & {});
 
 export interface InitializeParams {
-  /** Default: 1. */
+  /** Default: 2. */
   protocol_version?: number;
   providers?: Record<string, unknown>;
 }
@@ -85,6 +91,7 @@ export interface InitializeResult {
 
 export interface ProviderInfo {
   name: string;
+  harness: string;
   capabilities: Capabilities;
 }
 
@@ -94,10 +101,9 @@ export interface Capabilities {
   images?: boolean;
   steer?: boolean;
   queue?: boolean;
-  interrupt?: boolean;
-  interrupt_turn?: boolean;
   set_model?: boolean;
   set_effort?: boolean;
+  set_permission_mode?: boolean;
   permission_modes?: PermissionMode[];
   permission_prompt?: boolean;
   user_questions?: boolean;
@@ -108,26 +114,31 @@ export interface Capabilities {
   fork?: boolean;
   fork_at_turn?: boolean;
   rewind?: boolean;
+  rewind_files?: boolean;
   compact?: boolean;
   set_title?: boolean;
   stop_task?: boolean;
-  read_rate_limits?: boolean;
+  set_goal?: boolean;
+  rate_limits?: boolean;
+  call?: boolean;
+  continue_turn?: boolean;
   system_prompt?: boolean;
-  output_schema?: boolean;
+  turn_output_schema?: boolean;
   plans?: boolean;
   tasks?: boolean;
   subagents?: boolean;
   cost_reporting?: boolean;
-  rate_limits?: boolean;
-  hooks?: boolean;
+  rate_limit_events?: boolean;
+  hook_events?: boolean;
   goals?: boolean;
   tool_output_stream?: boolean;
   plan_stream?: boolean;
   rewind_changes_session_id?: boolean;
   requests_from_subagents?: boolean;
   background_turns?: boolean;
-  steer_interrupts_tools?: boolean;
-  dialogs?: boolean;
+  steer_during_compaction?: boolean;
+  fork_while_running?: boolean;
+  fork_subagent?: boolean;
   native_requests?: boolean;
   check?: boolean;
   list_models?: boolean;
@@ -135,11 +146,22 @@ export interface Capabilities {
   read_history?: boolean;
   delete_session?: boolean;
   list_subagents?: boolean;
+  archive_session?: boolean;
+  login?: boolean;
   provider_call?: boolean;
 }
 
 export interface ProviderParams {
   provider: string;
+}
+
+export interface ListModelsParams {
+  provider: string;
+  options?: ListModelsOptions;
+}
+
+export interface ListModelsOptions {
+  cwd?: string;
 }
 
 export interface ListSessionsParams {
@@ -151,6 +173,8 @@ export interface ListSessionsOptions {
   cwd?: string;
   limit?: number;
   offset?: number;
+  archived?: boolean;
+  query?: string;
 }
 
 export interface ReadHistoryParams {
@@ -166,13 +190,7 @@ export interface ReadHistoryOptions {
   offset?: number;
 }
 
-export interface DeleteSessionParams {
-  provider: string;
-  session_id: string;
-  cwd?: string;
-}
-
-export interface ListSubagentsParams {
+export interface StoredSessionParams {
   provider: string;
   session_id: string;
   cwd?: string;
@@ -182,12 +200,40 @@ export interface ProviderCallParams {
   provider: string;
   method: string;
   params?: unknown;
+  cwd?: string;
+}
+
+export interface ProviderRateLimitsParams {
+  provider: string;
+  cwd?: string;
+}
+
+export interface LoginParams {
+  provider: string;
+  options?: LoginOptions;
+}
+
+export interface LoginOptions {
+  method?: string;
+  api_key?: string;
+  paste_code?: boolean;
+}
+
+export interface FinishLoginParams {
+  provider: string;
+  login_id: string;
+  code: string;
+}
+
+export interface CancelLoginParams {
+  provider: string;
+  login_id: string;
 }
 
 export interface StartParams {
   provider: string;
   config?: Config;
-  handle?: string;
+  session?: string;
 }
 
 export interface Config {
@@ -199,9 +245,9 @@ export interface Config {
   append_system_prompt?: string;
   output_schema?: unknown;
   resume_id?: string;
-  fork?: boolean;
-  fork_at_turn?: string;
-  session_id?: string;
+  fork?: Fork;
+  new_session_id?: string;
+  service_tier?: string;
   ephemeral?: boolean;
   title?: string;
   mcp_servers?: Record<string, McpServer>;
@@ -219,6 +265,11 @@ export interface Config {
   provider_options?: unknown;
 }
 
+export interface Fork {
+  id: string;
+  at_turn?: string;
+}
+
 export interface McpServer {
   transport?: McpTransport;
   command?: string;
@@ -227,7 +278,8 @@ export interface McpServer {
   cwd?: string;
   url?: string;
   headers?: Record<string, string>;
-  enabled?: boolean;
+  disabled?: boolean;
+  oauth?: McpOAuth;
   tool_timeout_ms?: number;
   startup_timeout_ms?: number;
   always_load?: boolean;
@@ -237,10 +289,16 @@ export interface McpServer {
 
 export type McpTransport = "stdio" | "http" | "sse";
 
+export interface McpOAuth {
+  client_id: string;
+  client_secret?: string;
+}
+
 export interface ToolDef {
   name: string;
   description?: string;
   input_schema?: unknown;
+  output_schema?: unknown;
   read_only?: boolean;
   needs_approval?: boolean;
   title?: string;
@@ -253,7 +311,8 @@ export interface ToolDef {
 export interface ForkParams {
   session: string;
   config?: Config;
-  handle?: string;
+  at_turn?: string;
+  new_session?: string;
 }
 
 export interface StartResult {
@@ -264,7 +323,7 @@ export interface StartResult {
 
 export interface SessionInfo {
   id?: string;
-  provider?: string;
+  harness?: string;
   cwd?: string;
   model?: string;
   effort?: Effort;
@@ -274,7 +333,8 @@ export interface SessionInfo {
   tools?: string[];
   commands?: SlashCommand[];
   mcp_servers?: McpServerStatus[];
-  context_window: number;
+  pid: number;
+  native_capabilities?: string[];
   raw?: unknown;
 }
 
@@ -283,10 +343,12 @@ export interface SlashCommand {
   description?: string;
   argument_hint?: string;
   /** Default: "command". */
-  kind?: string;
+  kind: SlashCommandKind;
   path?: string;
   scope?: string;
 }
+
+export type SlashCommandKind = "command" | "skill" | "prompt" | "extension";
 
 export interface McpServerStatus {
   name?: string;
@@ -307,11 +369,12 @@ export interface SendParams {
 export interface Input {
   text?: string;
   parts?: Part[];
-  client_id?: string;
+  turn_id?: string;
   /** Default: "queue". */
   delivery?: Delivery;
   model?: string;
   effort?: Effort;
+  service_tier?: string;
   output_schema?: unknown;
   provider_options?: unknown;
 }
@@ -341,14 +404,45 @@ export interface WaitParams {
   timeout_ms?: number;
 }
 
+export interface InterruptParams {
+  session: string;
+  turn_id?: string;
+}
+
 export interface TurnParams {
   session: string;
   turn_id: string;
 }
 
-export interface ValueParams {
+export interface SetModelParams {
   session: string;
-  value: string;
+  model: string;
+}
+
+export interface SetEffortParams {
+  session: string;
+  effort: Effort;
+}
+
+export interface SetPermissionModeParams {
+  session: string;
+  mode: string;
+}
+
+export interface SetTitleParams {
+  session: string;
+  title: string;
+}
+
+export interface SetGoalParams {
+  session: string;
+  goal?: GoalUpdate;
+}
+
+export interface GoalUpdate {
+  objective?: string;
+  status?: string;
+  token_budget?: number;
 }
 
 export interface CompactParams {
@@ -370,54 +464,7 @@ export interface CallParams {
 export interface RespondParams {
   session: string;
   request_id: string;
-  permission?: PermissionResponse;
-  user_input?: UserInputResponse;
-  elicitation?: ElicitationResponse;
-  dialog?: DialogResponse;
-  native?: NativeResponse;
-}
-
-export interface PermissionResponse {
-  /** Default: "deny". */
-  decision?: PermissionDecision;
-  message?: string;
-  updated_input?: unknown;
-  native?: unknown;
-}
-
-export type PermissionDecision = "allow" | "allow_session" | "allow_always" | "deny" | "cancel";
-
-export interface UserInputResponse {
-  answers?: Record<string, string[]>;
-  cancelled?: boolean;
-}
-
-export interface ElicitationResponse {
-  /** Default: "decline". */
-  action?: ElicitationResponseAction;
-  content?: unknown;
-  mcp_meta?: unknown;
-}
-
-export type ElicitationResponseAction = "accept" | "decline" | "cancel";
-
-export interface DialogResponse {
-  /** Default: "cancelled". */
-  behavior?: DialogResponseBehavior;
-  result?: unknown;
-}
-
-export type DialogResponseBehavior = "completed" | "cancelled";
-
-export interface NativeResponse {
-  result?: unknown;
-  error?: NativeResponseError;
-}
-
-export interface NativeResponseError {
-  /** Default: -32603. */
-  code?: number;
-  message?: string;
+  response: unknown;
 }
 
 export interface EventNotification {
@@ -449,12 +496,12 @@ export type Event =
   | ({ type: "permission_request" } & PermissionRequest & EventMeta)
   | ({ type: "user_input_request" } & UserInputRequest & EventMeta)
   | ({ type: "elicitation_request" } & ElicitationRequest & EventMeta)
-  | ({ type: "dialog_request" } & DialogRequest & EventMeta)
   | ({ type: "native_request" } & NativeRequest & EventMeta)
   | ({ type: "request_resolved" } & RequestResolved & EventMeta)
   | ({ type: "rate_limit_updated" } & RateLimitUpdated & EventMeta)
   | ({ type: "hook_run" } & HookRun & EventMeta)
   | ({ type: "goal_updated" } & GoalUpdated & EventMeta)
+  | ({ type: "auth_updated" } & AuthUpdated & EventMeta)
   | ({ type: "conversation_reset" } & ConversationReset & EventMeta)
   | ({ type: "session_id_changed" } & SessionIdChanged & EventMeta)
   | ({ type: "items_removed" } & ItemsRemoved & EventMeta)
@@ -485,12 +532,12 @@ export type EventType =
   | "permission_request"
   | "user_input_request"
   | "elicitation_request"
-  | "dialog_request"
   | "native_request"
   | "request_resolved"
   | "rate_limit_updated"
   | "hook_run"
   | "goal_updated"
+  | "auth_updated"
   | "conversation_reset"
   | "session_id_changed"
   | "items_removed"
@@ -502,10 +549,10 @@ export type EventType =
 export type EventOf<T extends EventType> = Extract<Event, { type: T }>;
 
 export interface EventMeta {
-  provider?: string;
   session_id?: string;
   turn_id?: string;
   time_ms: number;
+  seq: number;
   raw?: unknown;
 }
 
@@ -527,7 +574,7 @@ export type SessionStatus = "idle" | "running" | "compacting" | "waiting";
 export interface TurnStarted {
   native_turn_id?: string;
   origin?: string;
-  client_id?: string;
+  joined_turn_id?: string;
 }
 
 export interface TurnCompleted {
@@ -543,6 +590,8 @@ export interface TurnResult {
   structured_output?: unknown;
   usage: Usage;
   duration_ms: number;
+  first_token_ms: number;
+  api_duration_ms: number;
   steps: number;
   stop_reason?: string;
   error?: ErrorInfo;
@@ -563,6 +612,7 @@ export interface Usage {
   cost_usd: number;
   context_window: number;
   context_tokens: number;
+  cache_expires_at_ms: number;
 }
 
 export interface ErrorInfo {
@@ -606,8 +656,10 @@ export interface Item {
   text?: string;
   tool?: ToolCall;
   turn_id?: string;
-  time_ms: number;
-  client_id?: string;
+  started_at_ms: number;
+  completed_at_ms: number;
+  usage?: Usage;
+  input_turn_id?: string;
   synthetic?: boolean;
   raw?: unknown;
 }
@@ -676,6 +728,7 @@ export interface Image {
   data?: string;
   url?: string;
   path?: string;
+  file_id?: string;
 }
 
 export interface ItemStarted {
@@ -748,7 +801,7 @@ export interface Task {
   output?: string;
   error?: string;
   tool_call_id?: string;
-  parent_id?: string;
+  parent_task_id?: string;
   subagent?: Subagent;
   tool_uses: number;
   last_tool?: string;
@@ -774,27 +827,11 @@ export interface Subagent {
 
 export interface Workflow {
   phases?: WorkflowPhase[];
-  agents?: WorkflowAgent[];
 }
 
 export interface WorkflowPhase {
   index: number;
   title?: string;
-}
-
-export interface WorkflowAgent {
-  index: number;
-  phase: number;
-  label?: string;
-  state?: string;
-  agent_id?: string;
-  model?: string;
-  attempt: number;
-  tokens: number;
-  tool_calls: number;
-  duration_ms: number;
-  prompt?: string;
-  result?: string;
 }
 
 export interface Compaction {
@@ -821,6 +858,7 @@ export interface Notice {
   level: NoticeLevel;
   code?: string;
   message?: string;
+  data?: unknown;
 }
 
 export type NoticeLevel = "info" | "warning" | "error";
@@ -842,16 +880,22 @@ export interface PermissionRequest {
   plan?: string;
   decisions?: PermissionDecision[];
   subagent_id?: string;
+  unchecked?: boolean;
+  reason_kind?: string;
+  matched_rule?: string;
+  needs_user?: boolean;
 }
 
 export type PermissionKind = "tool" | "command" | "file_change" | "grant" | "plan_approval";
+
+export type PermissionDecision = "allow" | "allow_session" | "allow_always" | "deny" | "cancel";
 
 export interface UserInputRequest {
   id?: string;
   title?: string;
   questions?: Question[];
   tool_call_id?: string;
-  is_async?: boolean;
+  non_blocking?: boolean;
   subagent_id?: string;
 }
 
@@ -879,7 +923,7 @@ export interface ElicitationRequest {
   server?: string;
   message?: string;
   /** Default: "form". */
-  mode?: string;
+  mode: ElicitationRequestMode;
   schema?: unknown;
   url?: string;
   elicitation_id?: string;
@@ -889,13 +933,7 @@ export interface ElicitationRequest {
   subagent_id?: string;
 }
 
-export interface DialogRequest {
-  id?: string;
-  kind?: string;
-  data?: unknown;
-  tool_use_id?: string;
-  subagent_id?: string;
-}
+export type ElicitationRequestMode = "form" | "url";
 
 export interface NativeRequest {
   id?: string;
@@ -910,7 +948,7 @@ export interface RequestResolved {
   outcome: RequestOutcome;
 }
 
-export type RequestKind = "permission" | "user_input" | "elicitation" | "dialog" | "native";
+export type RequestKind = "permission" | "user_input" | "elicitation" | "native";
 
 export type RequestOutcome = "pending" | "answered" | "withdrawn";
 
@@ -940,10 +978,18 @@ export interface HookRun {
   status?: string;
   /** Default: "none". */
   outcome: HookOutcome;
-  output?: string;
+  entries?: HookEntry[];
 }
 
 export type HookOutcome = "none" | "succeeded" | "failed" | "blocked";
+
+export interface HookEntry {
+  /** Default: "other". */
+  kind: HookEntryKind;
+  text?: string;
+}
+
+export type HookEntryKind = "warning" | "stop" | "feedback" | "context" | "error" | "other";
 
 export interface GoalUpdated {
   goal?: Goal;
@@ -958,9 +1004,23 @@ export interface Goal {
   time_used_ms: number;
 }
 
+export interface AuthUpdated {
+  login_id?: string;
+  ok?: boolean;
+  error?: string;
+  auth?: AuthStatus;
+}
+
+export interface AuthStatus {
+  authenticated?: boolean;
+  method?: string;
+  email?: string;
+  plan?: string;
+  raw?: unknown;
+}
+
 export interface ConversationReset {
   trigger?: string;
-  new_session_id?: string;
 }
 
 export interface SessionIdChanged {
@@ -997,6 +1057,11 @@ export interface ClosedNotification {
   error?: ErrorInfo;
 }
 
+export interface ProviderEventNotification {
+  provider: string;
+  event: Event;
+}
+
 export interface ToolCallParams {
   session: string;
   call: ToolCallRequest;
@@ -1012,7 +1077,7 @@ export interface ToolCallRequest {
 export interface ToolResult {
   content?: ToolContent[];
   is_error?: boolean;
-  structured?: unknown;
+  structured_content?: unknown;
 }
 
 export interface ToolContent {
@@ -1024,6 +1089,43 @@ export interface ToolContent {
 }
 
 export type ToolContentType = "text" | "image";
+
+export interface PermissionResponse {
+  /** Default: "deny". */
+  decision: PermissionDecision;
+  message?: string;
+  updated_input?: unknown;
+  native?: unknown;
+  automatic?: boolean;
+}
+
+export interface UserInputResponse {
+  answers?: Record<string, string[]>;
+  unanswered?: Record<string, UnansweredReason>;
+  cancelled?: boolean;
+}
+
+export type UnansweredReason = "skipped" | "replied_in_chat" | "dismissed";
+
+export interface ElicitationResponse {
+  /** Default: "decline". */
+  action: ElicitationResponseAction;
+  content?: unknown;
+  mcp_meta?: unknown;
+}
+
+export type ElicitationResponseAction = "accept" | "decline" | "cancel";
+
+export interface NativeResponse {
+  result?: unknown;
+  error?: NativeResponseError;
+}
+
+export interface NativeResponseError {
+  /** Default: -32603. */
+  code: number;
+  message?: string;
+}
 
 export interface ClaudeOptions {
   path?: string;
@@ -1194,24 +1296,17 @@ export interface PiSessionOptions {
 
 export interface ProviderStatus {
   installed?: boolean;
+  executable?: string;
   version?: string;
   auth?: AuthStatus;
   error?: ErrorInfo;
-}
-
-export interface AuthStatus {
-  authenticated?: boolean;
-  method?: string;
-  email?: string;
-  plan?: string;
-  raw?: unknown;
 }
 
 export interface Model {
   id?: string;
   display_name?: string;
   description?: string;
-  provider?: string;
+  vendor?: string;
   is_default?: boolean;
   resolved_id?: string;
   efforts?: Effort[];
@@ -1225,7 +1320,7 @@ export interface Model {
 
 export interface SessionSummary {
   id?: string;
-  provider?: string;
+  harness?: string;
   title?: string;
   cwd?: string;
   created_at_ms: number;
@@ -1235,7 +1330,15 @@ export interface SessionSummary {
   effort?: Effort;
   first_prompt?: string;
   last_prompt?: string;
+  archived?: boolean;
   raw?: unknown;
+}
+
+export interface LoginStart {
+  login_id?: string;
+  url?: string;
+  user_code?: string;
+  needs_code?: boolean;
 }
 
 export interface SessionState {
@@ -1248,6 +1351,9 @@ export interface SessionState {
   usage: Usage;
   info: SessionInfo;
   background_work?: boolean;
+  seq: number;
+  items?: Item[];
+  capabilities: Capabilities;
 }
 
 export interface RewindResult {

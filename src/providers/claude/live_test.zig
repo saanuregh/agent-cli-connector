@@ -37,7 +37,7 @@ test "live claude fork persists before its first turn" {
     defer provider.deinit();
     var created: std.ArrayList([]const u8) = .empty;
     defer {
-        for (created.items) |id| provider.deleteSession(id, dir, null) catch |e| std.debug.print("  delete {s}: {t}\n", .{ id, e });
+        for (created.items) |id| provider.deleteSession(id, .{ .cwd = dir }, null) catch |e| std.debug.print("  delete {s}: {t}\n", .{ id, e });
         // Removes the project folder only when this check made it and left
         // it empty but for the CLI's empty memory folder.
         if (!project_existed) {

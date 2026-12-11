@@ -18,7 +18,7 @@ const session = @import("session.zig");
 const runtime = @import("runtime.zig");
 const errors = @import("errors.zig");
 pub const Session = session.Session;
-pub const Provider = session.Provider;
+pub const Provider = @import("provider.zig").Provider;
 pub const StartOptions = session.StartOptions;
 pub const Env = runtime.Env;
 pub const Id = runtime.Id;
@@ -45,6 +45,7 @@ test {
     _ = runtime;
     _ = @import("runtime_state.zig");
     _ = @import("process.zig");
+    _ = @import("provider_events.zig");
     _ = providerkit;
     _ = fake;
     _ = rpc;

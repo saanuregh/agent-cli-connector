@@ -18,14 +18,20 @@ impl Client {
     }
 
     /// Lists the models the provider's harness offers.
-    pub async fn list_models(&self, provider: &str) -> Result<Vec<Model>> {
-        let params = ProviderParams {
+    pub async fn list_models(
+        &self,
+        provider: &str,
+        options: ListModelsOptions,
+    ) -> Result<Vec<Model>> {
+        let params = ListModelsParams {
             provider: provider.into(),
+            options,
         };
         self.request(method::PROVIDER_LIST_MODELS, params).await
     }
 
-    /// Lists the stored sessions, newest first.
+    /// Lists the stored sessions, newest first: active ones, or archived ones
+    /// with `archived`.
     pub async fn list_sessions(
         &self,
         provider: &str,
@@ -57,7 +63,7 @@ impl Client {
     /// Deletes a stored session. It cannot be undone. An empty cwd searches
     /// everywhere.
     pub async fn delete_session(&self, provider: &str, session_id: &str, cwd: &str) -> Result<()> {
-        let params = DeleteSessionParams {
+        let params = StoredSessionParams {
             provider: provider.into(),
             session_id: session_id.into(),
             cwd: cwd.into(),
@@ -73,7 +79,7 @@ impl Client {
         session_id: &str,
         cwd: &str,
     ) -> Result<Vec<Task>> {
-        let params = ListSubagentsParams {
+        let params = StoredSessionParams {
             provider: provider.into(),
             session_id: session_id.into(),
             cwd: cwd.into(),
@@ -89,27 +95,22 @@ impl Client {
         provider: &str,
         method: &str,
         params: serde_json::Value,
+        cwd: &str,
     ) -> Result<serde_json::Value> {
         let params = ProviderCallParams {
             provider: provider.into(),
             method: method.into(),
             params: (!params.is_null()).then_some(params),
+            cwd: cwd.into(),
         };
         self.request(method::PROVIDER_CALL, params).await
     }
 }
 
 impl Session {
-    /// Asks the session for its metadata.
-    pub async fn info(&self) -> Result<SessionInfo> {
-        let params = SessionParams {
-            session: self.session_handle(),
-        };
-        self.request(method::SESSION_INFO, params).await
-    }
-
-    /// Reads a snapshot of the session: status, running and queued turns,
-    /// unfinished tasks, pending requests, usage, and info.
+    /// Reads a snapshot of the session: status, running and queued turns, the
+    /// running turn's items, unfinished tasks, pending requests, usage, info,
+    /// capabilities, and the last event's `seq`.
     pub async fn state(&self) -> Result<SessionState> {
         let params = SessionParams {
             session: self.session_handle(),
@@ -117,38 +118,31 @@ impl Session {
         self.request(method::SESSION_STATE, params).await
     }
 
-    /// Stops the running turn. Queued input still runs afterwards.
-    pub async fn interrupt(&self) -> Result<()> {
-        let params = SessionParams {
+    /// Stops one turn, or the running turn when the turn ID is empty: a queued
+    /// turn is dropped and a running turn is interrupted. A turn that already
+    /// ended is not an error, and other queued input still runs.
+    pub async fn interrupt(&self, turn_id: &str) -> Result<()> {
+        let params = InterruptParams {
             session: self.session_handle(),
+            turn_id: turn_id.into(),
         };
         self.request(method::SESSION_INTERRUPT, params).await
     }
 
-    /// Stops one turn: a queued turn is dropped and a running turn is
-    /// interrupted. A turn that already ended is not an error.
-    pub async fn interrupt_turn(&self, turn_id: &str) -> Result<()> {
-        let params = TurnParams {
-            session: self.session_handle(),
-            turn_id: turn_id.into(),
-        };
-        self.request(method::SESSION_INTERRUPT_TURN, params).await
-    }
-
     /// Switches the model for later requests.
     pub async fn set_model(&self, model: &str) -> Result<()> {
-        let params = ValueParams {
+        let params = SetModelParams {
             session: self.session_handle(),
-            value: model.into(),
+            model: model.into(),
         };
         self.request(method::SESSION_SET_MODEL, params).await
     }
 
     /// Changes the reasoning effort, such as `high`.
     pub async fn set_effort(&self, effort: impl Into<Effort>) -> Result<()> {
-        let params = ValueParams {
+        let params = SetEffortParams {
             session: self.session_handle(),
-            value: effort.into().0.into_owned(),
+            effort: effort.into().0.into_owned(),
         };
         self.request(method::SESSION_SET_EFFORT, params).await
     }
@@ -158,9 +152,9 @@ impl Session {
         &self,
         permission_mode: impl Into<PermissionMode>,
     ) -> Result<()> {
-        let params = ValueParams {
+        let params = SetPermissionModeParams {
             session: self.session_handle(),
-            value: permission_mode.into().0.into_owned(),
+            mode: permission_mode.into().0.into_owned(),
         };
         self.request(method::SESSION_SET_PERMISSION_MODE, params)
             .await
@@ -168,9 +162,9 @@ impl Session {
 
     /// Renames the session.
     pub async fn set_title(&self, title: &str) -> Result<()> {
-        let params = ValueParams {
+        let params = SetTitleParams {
             session: self.session_handle(),
-            value: title.into(),
+            title: title.into(),
         };
         self.request(method::SESSION_SET_TITLE, params).await
     }
@@ -212,14 +206,6 @@ impl Session {
             session: self.session_handle(),
         };
         self.request(method::SESSION_RATE_LIMITS, params).await
-    }
-
-    /// Lists the request events still waiting for an answer, in arrival order.
-    pub async fn pending_requests(&self) -> Result<Vec<Event>> {
-        let params = SessionParams {
-            session: self.session_handle(),
-        };
-        self.request(method::SESSION_PENDING_REQUESTS, params).await
     }
 
     /// Sends a native request and returns the harness's answer: a Claude

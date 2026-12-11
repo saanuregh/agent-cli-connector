@@ -20,31 +20,37 @@ pub mod method {
     pub const PROVIDER_LIST_SESSIONS: &str = "provider/listSessions";
     pub const PROVIDER_READ_HISTORY: &str = "provider/readHistory";
     pub const PROVIDER_DELETE_SESSION: &str = "provider/deleteSession";
+    pub const PROVIDER_ARCHIVE_SESSION: &str = "provider/archiveSession";
+    pub const PROVIDER_UNARCHIVE_SESSION: &str = "provider/unarchiveSession";
     pub const PROVIDER_LIST_SUBAGENTS: &str = "provider/listSubagents";
     pub const PROVIDER_CALL: &str = "provider/call";
+    pub const PROVIDER_RATE_LIMITS: &str = "provider/rateLimits";
+    pub const PROVIDER_LOGIN: &str = "provider/login";
+    pub const PROVIDER_FINISH_LOGIN: &str = "provider/finishLogin";
+    pub const PROVIDER_CANCEL_LOGIN: &str = "provider/cancelLogin";
+    pub const PROVIDER_LOGOUT: &str = "provider/logout";
     pub const SESSION_START: &str = "session/start";
     pub const SESSION_FORK: &str = "session/fork";
     pub const SESSION_SEND: &str = "session/send";
     pub const SESSION_WAIT: &str = "session/wait";
-    pub const SESSION_INFO: &str = "session/info";
     pub const SESSION_STATE: &str = "session/state";
     pub const SESSION_INTERRUPT: &str = "session/interrupt";
-    pub const SESSION_INTERRUPT_TURN: &str = "session/interruptTurn";
     pub const SESSION_SET_MODEL: &str = "session/setModel";
     pub const SESSION_SET_EFFORT: &str = "session/setEffort";
     pub const SESSION_SET_PERMISSION_MODE: &str = "session/setPermissionMode";
     pub const SESSION_SET_TITLE: &str = "session/setTitle";
+    pub const SESSION_SET_GOAL: &str = "session/setGoal";
     pub const SESSION_COMPACT: &str = "session/compact";
     pub const SESSION_REWIND: &str = "session/rewind";
     pub const SESSION_STOP_TASK: &str = "session/stopTask";
     pub const SESSION_RATE_LIMITS: &str = "session/rateLimits";
-    pub const SESSION_PENDING_REQUESTS: &str = "session/pendingRequests";
     pub const SESSION_CALL: &str = "session/call";
+    pub const SESSION_RESPOND: &str = "session/respond";
     pub const SESSION_CLOSE: &str = "session/close";
-    pub const REQUEST_RESPOND: &str = "request/respond";
     pub const TOOL_CALL: &str = "tool/call";
     pub const SESSION_EVENT: &str = "session/event";
     pub const SESSION_CLOSED: &str = "session/closed";
+    pub const PROVIDER_EVENT: &str = "provider/event";
     pub const TOOL_CANCEL: &str = "tool/cancel";
 }
 
@@ -147,7 +153,7 @@ pub struct InitializeParams {
 impl Default for InitializeParams {
     fn default() -> Self {
         Self {
-            protocol_version: 1,
+            protocol_version: 2,
             providers: Default::default(),
         }
     }
@@ -165,6 +171,7 @@ pub struct InitializeResult {
 #[serde(default)]
 pub struct ProviderInfo {
     pub name: String,
+    pub harness: String,
     pub capabilities: Capabilities,
 }
 
@@ -182,13 +189,11 @@ pub struct Capabilities {
     #[serde(skip_serializing_if = "is_default")]
     pub queue: bool,
     #[serde(skip_serializing_if = "is_default")]
-    pub interrupt: bool,
-    #[serde(skip_serializing_if = "is_default")]
-    pub interrupt_turn: bool,
-    #[serde(skip_serializing_if = "is_default")]
     pub set_model: bool,
     #[serde(skip_serializing_if = "is_default")]
     pub set_effort: bool,
+    #[serde(skip_serializing_if = "is_default")]
+    pub set_permission_mode: bool,
     #[serde(skip_serializing_if = "is_default")]
     pub permission_modes: Vec<PermissionMode>,
     #[serde(skip_serializing_if = "is_default")]
@@ -210,17 +215,25 @@ pub struct Capabilities {
     #[serde(skip_serializing_if = "is_default")]
     pub rewind: bool,
     #[serde(skip_serializing_if = "is_default")]
+    pub rewind_files: bool,
+    #[serde(skip_serializing_if = "is_default")]
     pub compact: bool,
     #[serde(skip_serializing_if = "is_default")]
     pub set_title: bool,
     #[serde(skip_serializing_if = "is_default")]
     pub stop_task: bool,
     #[serde(skip_serializing_if = "is_default")]
-    pub read_rate_limits: bool,
+    pub set_goal: bool,
+    #[serde(skip_serializing_if = "is_default")]
+    pub rate_limits: bool,
+    #[serde(skip_serializing_if = "is_default")]
+    pub call: bool,
+    #[serde(skip_serializing_if = "is_default")]
+    pub continue_turn: bool,
     #[serde(skip_serializing_if = "is_default")]
     pub system_prompt: bool,
     #[serde(skip_serializing_if = "is_default")]
-    pub output_schema: bool,
+    pub turn_output_schema: bool,
     #[serde(skip_serializing_if = "is_default")]
     pub plans: bool,
     #[serde(skip_serializing_if = "is_default")]
@@ -230,9 +243,9 @@ pub struct Capabilities {
     #[serde(skip_serializing_if = "is_default")]
     pub cost_reporting: bool,
     #[serde(skip_serializing_if = "is_default")]
-    pub rate_limits: bool,
+    pub rate_limit_events: bool,
     #[serde(skip_serializing_if = "is_default")]
-    pub hooks: bool,
+    pub hook_events: bool,
     #[serde(skip_serializing_if = "is_default")]
     pub goals: bool,
     #[serde(skip_serializing_if = "is_default")]
@@ -246,9 +259,11 @@ pub struct Capabilities {
     #[serde(skip_serializing_if = "is_default")]
     pub background_turns: bool,
     #[serde(skip_serializing_if = "is_default")]
-    pub steer_interrupts_tools: bool,
+    pub steer_during_compaction: bool,
     #[serde(skip_serializing_if = "is_default")]
-    pub dialogs: bool,
+    pub fork_while_running: bool,
+    #[serde(skip_serializing_if = "is_default")]
+    pub fork_subagent: bool,
     #[serde(skip_serializing_if = "is_default")]
     pub native_requests: bool,
     #[serde(skip_serializing_if = "is_default")]
@@ -264,6 +279,10 @@ pub struct Capabilities {
     #[serde(skip_serializing_if = "is_default")]
     pub list_subagents: bool,
     #[serde(skip_serializing_if = "is_default")]
+    pub archive_session: bool,
+    #[serde(skip_serializing_if = "is_default")]
+    pub login: bool,
+    #[serde(skip_serializing_if = "is_default")]
     pub provider_call: bool,
 }
 
@@ -271,6 +290,21 @@ pub struct Capabilities {
 #[serde(default)]
 pub struct ProviderParams {
     pub provider: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ListModelsParams {
+    pub provider: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub options: ListModelsOptions,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ListModelsOptions {
+    #[serde(skip_serializing_if = "is_default")]
+    pub cwd: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -290,6 +324,10 @@ pub struct ListSessionsOptions {
     pub limit: i64,
     #[serde(skip_serializing_if = "is_default")]
     pub offset: i64,
+    #[serde(skip_serializing_if = "is_default")]
+    pub archived: bool,
+    #[serde(skip_serializing_if = "is_default")]
+    pub query: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -316,16 +354,7 @@ pub struct ReadHistoryOptions {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct DeleteSessionParams {
-    pub provider: String,
-    pub session_id: String,
-    #[serde(skip_serializing_if = "is_default")]
-    pub cwd: String,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ListSubagentsParams {
+pub struct StoredSessionParams {
     pub provider: String,
     pub session_id: String,
     #[serde(skip_serializing_if = "is_default")]
@@ -339,6 +368,50 @@ pub struct ProviderCallParams {
     pub method: String,
     #[serde(skip_serializing_if = "is_default")]
     pub params: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "is_default")]
+    pub cwd: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProviderRateLimitsParams {
+    pub provider: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub cwd: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LoginParams {
+    pub provider: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub options: LoginOptions,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LoginOptions {
+    #[serde(skip_serializing_if = "is_default")]
+    pub method: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub api_key: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub paste_code: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FinishLoginParams {
+    pub provider: String,
+    pub login_id: String,
+    pub code: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CancelLoginParams {
+    pub provider: String,
+    pub login_id: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -348,7 +421,7 @@ pub struct StartParams {
     #[serde(skip_serializing_if = "is_default")]
     pub config: Config,
     #[serde(skip_serializing_if = "is_default")]
-    pub handle: String,
+    pub session: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -371,11 +444,11 @@ pub struct Config {
     #[serde(skip_serializing_if = "is_default")]
     pub resume_id: String,
     #[serde(skip_serializing_if = "is_default")]
-    pub fork: bool,
+    pub fork: Option<Fork>,
     #[serde(skip_serializing_if = "is_default")]
-    pub fork_at_turn: String,
+    pub new_session_id: String,
     #[serde(skip_serializing_if = "is_default")]
-    pub session_id: String,
+    pub service_tier: String,
     #[serde(skip_serializing_if = "is_default")]
     pub ephemeral: bool,
     #[serde(skip_serializing_if = "is_default")]
@@ -410,6 +483,14 @@ pub struct Config {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct Fork {
+    pub id: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub at_turn: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct McpServer {
     #[serde(skip_serializing_if = "is_default")]
     pub transport: Option<McpTransport>,
@@ -426,7 +507,9 @@ pub struct McpServer {
     #[serde(skip_serializing_if = "is_default")]
     pub headers: Option<HashMap<String, String>>,
     #[serde(skip_serializing_if = "is_default")]
-    pub enabled: Option<bool>,
+    pub disabled: bool,
+    #[serde(skip_serializing_if = "is_default")]
+    pub oauth: Option<McpOAuth>,
     #[serde(skip_serializing_if = "is_default")]
     pub tool_timeout_ms: i64,
     #[serde(skip_serializing_if = "is_default")]
@@ -450,12 +533,22 @@ pub enum McpTransport {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct McpOAuth {
+    pub client_id: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub client_secret: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ToolDef {
     pub name: String,
     #[serde(skip_serializing_if = "is_default")]
     pub description: String,
     #[serde(skip_serializing_if = "is_default")]
     pub input_schema: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "is_default")]
+    pub output_schema: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "is_default")]
     pub read_only: bool,
     #[serde(skip_serializing_if = "is_default")]
@@ -479,7 +572,9 @@ pub struct ForkParams {
     #[serde(skip_serializing_if = "is_default")]
     pub config: Config,
     #[serde(skip_serializing_if = "is_default")]
-    pub handle: String,
+    pub at_turn: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub new_session: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -496,7 +591,7 @@ pub struct SessionInfo {
     #[serde(skip_serializing_if = "is_default")]
     pub id: String,
     #[serde(skip_serializing_if = "is_default")]
-    pub provider: String,
+    pub harness: String,
     #[serde(skip_serializing_if = "is_default")]
     pub cwd: String,
     #[serde(skip_serializing_if = "is_default")]
@@ -516,12 +611,14 @@ pub struct SessionInfo {
     #[serde(skip_serializing_if = "is_default")]
     pub mcp_servers: Vec<McpServerStatus>,
     #[serde(skip_serializing_if = "is_default")]
-    pub context_window: i64,
+    pub pid: i64,
+    #[serde(skip_serializing_if = "is_default")]
+    pub native_capabilities: Vec<String>,
     #[serde(skip_serializing_if = "is_default")]
     pub raw: Option<serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SlashCommand {
     #[serde(skip_serializing_if = "is_default")]
@@ -530,24 +627,22 @@ pub struct SlashCommand {
     pub description: String,
     #[serde(skip_serializing_if = "is_default")]
     pub argument_hint: String,
-    pub kind: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub kind: SlashCommandKind,
     #[serde(skip_serializing_if = "is_default")]
     pub path: String,
     #[serde(skip_serializing_if = "is_default")]
     pub scope: String,
 }
 
-impl Default for SlashCommand {
-    fn default() -> Self {
-        Self {
-            name: Default::default(),
-            description: Default::default(),
-            argument_hint: Default::default(),
-            kind: String::from("command"),
-            path: Default::default(),
-            scope: Default::default(),
-        }
-    }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlashCommandKind {
+    #[default]
+    Command,
+    Skill,
+    Prompt,
+    Extension,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -584,13 +679,15 @@ pub struct Input {
     #[serde(skip_serializing_if = "is_default")]
     pub parts: Vec<Part>,
     #[serde(skip_serializing_if = "is_default")]
-    pub client_id: String,
+    pub turn_id: String,
     #[serde(skip_serializing_if = "is_default")]
     pub delivery: Delivery,
     #[serde(skip_serializing_if = "is_default")]
     pub model: String,
     #[serde(skip_serializing_if = "is_default")]
     pub effort: Effort,
+    #[serde(skip_serializing_if = "is_default")]
+    pub service_tier: String,
     #[serde(skip_serializing_if = "is_default")]
     pub output_schema: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "is_default")]
@@ -653,6 +750,14 @@ pub struct WaitParams {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct InterruptParams {
+    pub session: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub turn_id: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TurnParams {
     pub session: String,
     pub turn_id: String,
@@ -660,9 +765,49 @@ pub struct TurnParams {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct ValueParams {
+pub struct SetModelParams {
     pub session: String,
-    pub value: String,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SetEffortParams {
+    pub session: String,
+    pub effort: Effort,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SetPermissionModeParams {
+    pub session: String,
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SetTitleParams {
+    pub session: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SetGoalParams {
+    pub session: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub goal: Option<GoalUpdate>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GoalUpdate {
+    #[serde(skip_serializing_if = "is_default")]
+    pub objective: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub status: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub token_budget: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -694,112 +839,7 @@ pub struct CallParams {
 pub struct RespondParams {
     pub session: String,
     pub request_id: String,
-    #[serde(skip_serializing_if = "is_default")]
-    pub permission: Option<PermissionResponse>,
-    #[serde(skip_serializing_if = "is_default")]
-    pub user_input: Option<UserInputResponse>,
-    #[serde(skip_serializing_if = "is_default")]
-    pub elicitation: Option<ElicitationResponse>,
-    #[serde(skip_serializing_if = "is_default")]
-    pub dialog: Option<DialogResponse>,
-    #[serde(skip_serializing_if = "is_default")]
-    pub native: Option<NativeResponse>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PermissionResponse {
-    #[serde(skip_serializing_if = "is_default")]
-    pub decision: PermissionDecision,
-    #[serde(skip_serializing_if = "is_default")]
-    pub message: String,
-    #[serde(skip_serializing_if = "is_default")]
-    pub updated_input: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "is_default")]
-    pub native: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PermissionDecision {
-    Allow,
-    AllowSession,
-    AllowAlways,
-    #[default]
-    Deny,
-    Cancel,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct UserInputResponse {
-    #[serde(skip_serializing_if = "is_default")]
-    pub answers: Option<HashMap<String, Vec<String>>>,
-    #[serde(skip_serializing_if = "is_default")]
-    pub cancelled: bool,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ElicitationResponse {
-    #[serde(skip_serializing_if = "is_default")]
-    pub action: ElicitationResponseAction,
-    #[serde(skip_serializing_if = "is_default")]
-    pub content: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "is_default")]
-    pub mcp_meta: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ElicitationResponseAction {
-    Accept,
-    #[default]
-    Decline,
-    Cancel,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct DialogResponse {
-    #[serde(skip_serializing_if = "is_default")]
-    pub behavior: DialogResponseBehavior,
-    #[serde(skip_serializing_if = "is_default")]
-    pub result: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DialogResponseBehavior {
-    Completed,
-    #[default]
-    Cancelled,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct NativeResponse {
-    #[serde(skip_serializing_if = "is_default")]
-    pub result: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "is_default")]
-    pub error: Option<NativeResponseError>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct NativeResponseError {
-    pub code: i64,
-    #[serde(skip_serializing_if = "is_default")]
-    pub message: String,
-}
-
-impl Default for NativeResponseError {
-    fn default() -> Self {
-        Self {
-            code: -32603,
-            message: Default::default(),
-        }
-    }
+    pub response: serde_json::Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -815,13 +855,13 @@ pub struct Event {
     #[serde(flatten)]
     pub payload: EventPayload,
     #[serde(default, skip_serializing_if = "is_default")]
-    pub provider: String,
-    #[serde(default, skip_serializing_if = "is_default")]
     pub session_id: String,
     #[serde(default, skip_serializing_if = "is_default")]
     pub turn_id: String,
     #[serde(default, skip_serializing_if = "is_default")]
     pub time_ms: i64,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub seq: i64,
     #[serde(default, skip_serializing_if = "is_default")]
     pub raw: Option<serde_json::Value>,
 }
@@ -851,12 +891,12 @@ pub enum EventPayload {
     PermissionRequest(PermissionRequest),
     UserInputRequest(UserInputRequest),
     ElicitationRequest(ElicitationRequest),
-    DialogRequest(DialogRequest),
     NativeRequest(NativeRequest),
     RequestResolved(RequestResolved),
     RateLimitUpdated(RateLimitUpdated),
     HookRun(HookRun),
     GoalUpdated(GoalUpdated),
+    AuthUpdated(AuthUpdated),
     ConversationReset(ConversationReset),
     SessionIdChanged(SessionIdChanged),
     ItemsRemoved(ItemsRemoved),
@@ -907,7 +947,7 @@ pub struct TurnStarted {
     #[serde(skip_serializing_if = "is_default")]
     pub origin: String,
     #[serde(skip_serializing_if = "is_default")]
-    pub client_id: String,
+    pub joined_turn_id: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -933,6 +973,10 @@ pub struct TurnResult {
     pub usage: Usage,
     #[serde(skip_serializing_if = "is_default")]
     pub duration_ms: i64,
+    #[serde(skip_serializing_if = "is_default")]
+    pub first_token_ms: i64,
+    #[serde(skip_serializing_if = "is_default")]
+    pub api_duration_ms: i64,
     #[serde(skip_serializing_if = "is_default")]
     pub steps: i64,
     #[serde(skip_serializing_if = "is_default")]
@@ -977,6 +1021,8 @@ pub struct Usage {
     pub context_window: i64,
     #[serde(skip_serializing_if = "is_default")]
     pub context_tokens: i64,
+    #[serde(skip_serializing_if = "is_default")]
+    pub cache_expires_at_ms: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1043,9 +1089,13 @@ pub struct Item {
     #[serde(skip_serializing_if = "is_default")]
     pub turn_id: String,
     #[serde(skip_serializing_if = "is_default")]
-    pub time_ms: i64,
+    pub started_at_ms: i64,
     #[serde(skip_serializing_if = "is_default")]
-    pub client_id: String,
+    pub completed_at_ms: i64,
+    #[serde(skip_serializing_if = "is_default")]
+    pub usage: Option<Usage>,
+    #[serde(skip_serializing_if = "is_default")]
+    pub input_turn_id: String,
     #[serde(skip_serializing_if = "is_default")]
     pub synthetic: bool,
     #[serde(skip_serializing_if = "is_default")]
@@ -1171,6 +1221,8 @@ pub struct Image {
     pub url: String,
     #[serde(skip_serializing_if = "is_default")]
     pub path: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub file_id: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1292,7 +1344,7 @@ pub struct Task {
     #[serde(skip_serializing_if = "is_default")]
     pub tool_call_id: String,
     #[serde(skip_serializing_if = "is_default")]
-    pub parent_id: String,
+    pub parent_task_id: String,
     #[serde(skip_serializing_if = "is_default")]
     pub subagent: Option<Subagent>,
     #[serde(skip_serializing_if = "is_default")]
@@ -1353,8 +1405,6 @@ pub struct Subagent {
 pub struct Workflow {
     #[serde(skip_serializing_if = "is_default")]
     pub phases: Vec<WorkflowPhase>,
-    #[serde(skip_serializing_if = "is_default")]
-    pub agents: Vec<WorkflowAgent>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1364,35 +1414,6 @@ pub struct WorkflowPhase {
     pub index: i64,
     #[serde(skip_serializing_if = "is_default")]
     pub title: String,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct WorkflowAgent {
-    #[serde(skip_serializing_if = "is_default")]
-    pub index: i64,
-    #[serde(skip_serializing_if = "is_default")]
-    pub phase: i64,
-    #[serde(skip_serializing_if = "is_default")]
-    pub label: String,
-    #[serde(skip_serializing_if = "is_default")]
-    pub state: String,
-    #[serde(skip_serializing_if = "is_default")]
-    pub agent_id: String,
-    #[serde(skip_serializing_if = "is_default")]
-    pub model: String,
-    #[serde(skip_serializing_if = "is_default")]
-    pub attempt: i64,
-    #[serde(skip_serializing_if = "is_default")]
-    pub tokens: i64,
-    #[serde(skip_serializing_if = "is_default")]
-    pub tool_calls: i64,
-    #[serde(skip_serializing_if = "is_default")]
-    pub duration_ms: i64,
-    #[serde(skip_serializing_if = "is_default")]
-    pub prompt: String,
-    #[serde(skip_serializing_if = "is_default")]
-    pub result: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1440,6 +1461,8 @@ pub struct Notice {
     pub code: String,
     #[serde(skip_serializing_if = "is_default")]
     pub message: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub data: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1484,6 +1507,14 @@ pub struct PermissionRequest {
     pub decisions: Vec<PermissionDecision>,
     #[serde(skip_serializing_if = "is_default")]
     pub subagent_id: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub unchecked: bool,
+    #[serde(skip_serializing_if = "is_default")]
+    pub reason_kind: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub matched_rule: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub needs_user: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1495,6 +1526,17 @@ pub enum PermissionKind {
     FileChange,
     Grant,
     PlanApproval,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionDecision {
+    Allow,
+    AllowSession,
+    AllowAlways,
+    #[default]
+    Deny,
+    Cancel,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1509,7 +1551,7 @@ pub struct UserInputRequest {
     #[serde(skip_serializing_if = "is_default")]
     pub tool_call_id: String,
     #[serde(skip_serializing_if = "is_default")]
-    pub is_async: bool,
+    pub non_blocking: bool,
     #[serde(skip_serializing_if = "is_default")]
     pub subagent_id: String,
 }
@@ -1550,7 +1592,7 @@ pub struct QuestionOption {
     pub preview: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ElicitationRequest {
     #[serde(skip_serializing_if = "is_default")]
@@ -1559,7 +1601,8 @@ pub struct ElicitationRequest {
     pub server: String,
     #[serde(skip_serializing_if = "is_default")]
     pub message: String,
-    pub mode: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub mode: ElicitationRequestMode,
     #[serde(skip_serializing_if = "is_default")]
     pub schema: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "is_default")]
@@ -1576,37 +1619,12 @@ pub struct ElicitationRequest {
     pub subagent_id: String,
 }
 
-impl Default for ElicitationRequest {
-    fn default() -> Self {
-        Self {
-            id: Default::default(),
-            server: Default::default(),
-            message: Default::default(),
-            mode: String::from("form"),
-            schema: Default::default(),
-            url: Default::default(),
-            elicitation_id: Default::default(),
-            mcp_meta: Default::default(),
-            title: Default::default(),
-            description: Default::default(),
-            subagent_id: Default::default(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct DialogRequest {
-    #[serde(skip_serializing_if = "is_default")]
-    pub id: String,
-    #[serde(skip_serializing_if = "is_default")]
-    pub kind: String,
-    #[serde(skip_serializing_if = "is_default")]
-    pub data: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "is_default")]
-    pub tool_use_id: String,
-    #[serde(skip_serializing_if = "is_default")]
-    pub subagent_id: String,
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ElicitationRequestMode {
+    #[default]
+    Form,
+    Url,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1637,7 +1655,6 @@ pub enum RequestKind {
     Permission,
     UserInput,
     Elicitation,
-    Dialog,
     Native,
 }
 
@@ -1703,7 +1720,7 @@ pub struct HookRun {
     #[serde(skip_serializing_if = "is_default")]
     pub outcome: HookOutcome,
     #[serde(skip_serializing_if = "is_default")]
-    pub output: String,
+    pub entries: Vec<HookEntry>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1714,6 +1731,27 @@ pub enum HookOutcome {
     Succeeded,
     Failed,
     Blocked,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HookEntry {
+    #[serde(skip_serializing_if = "is_default")]
+    pub kind: HookEntryKind,
+    #[serde(skip_serializing_if = "is_default")]
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookEntryKind {
+    Warning,
+    Stop,
+    Feedback,
+    Context,
+    Error,
+    #[default]
+    Other,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1742,11 +1780,37 @@ pub struct Goal {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct AuthUpdated {
+    #[serde(skip_serializing_if = "is_default")]
+    pub login_id: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub ok: bool,
+    #[serde(skip_serializing_if = "is_default")]
+    pub error: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub auth: Option<AuthStatus>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuthStatus {
+    #[serde(skip_serializing_if = "is_default")]
+    pub authenticated: bool,
+    #[serde(skip_serializing_if = "is_default")]
+    pub method: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub email: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub plan: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub raw: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ConversationReset {
     #[serde(skip_serializing_if = "is_default")]
     pub trigger: String,
-    #[serde(skip_serializing_if = "is_default")]
-    pub new_session_id: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1814,6 +1878,13 @@ pub struct ClosedNotification {
     pub error: Option<ErrorInfo>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderEventNotification {
+    #[serde(default)]
+    pub provider: String,
+    pub event: Event,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ToolCallParams {
@@ -1842,7 +1913,7 @@ pub struct ToolResult {
     #[serde(skip_serializing_if = "is_default")]
     pub is_error: bool,
     #[serde(skip_serializing_if = "is_default")]
-    pub structured: Option<serde_json::Value>,
+    pub structured_content: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1864,6 +1935,87 @@ pub enum ToolContentType {
     #[default]
     Text,
     Image,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PermissionResponse {
+    #[serde(skip_serializing_if = "is_default")]
+    pub decision: PermissionDecision,
+    #[serde(skip_serializing_if = "is_default")]
+    pub message: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub updated_input: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "is_default")]
+    pub native: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "is_default")]
+    pub automatic: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UserInputResponse {
+    #[serde(skip_serializing_if = "is_default")]
+    pub answers: Option<HashMap<String, Vec<String>>>,
+    #[serde(skip_serializing_if = "is_default")]
+    pub unanswered: Option<HashMap<String, UnansweredReason>>,
+    #[serde(skip_serializing_if = "is_default")]
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnansweredReason {
+    #[default]
+    Skipped,
+    RepliedInChat,
+    Dismissed,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ElicitationResponse {
+    #[serde(skip_serializing_if = "is_default")]
+    pub action: ElicitationResponseAction,
+    #[serde(skip_serializing_if = "is_default")]
+    pub content: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "is_default")]
+    pub mcp_meta: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ElicitationResponseAction {
+    Accept,
+    #[default]
+    Decline,
+    Cancel,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NativeResponse {
+    #[serde(skip_serializing_if = "is_default")]
+    pub result: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "is_default")]
+    pub error: Option<NativeResponseError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NativeResponseError {
+    pub code: i64,
+    #[serde(skip_serializing_if = "is_default")]
+    pub message: String,
+}
+
+impl Default for NativeResponseError {
+    fn default() -> Self {
+        Self {
+            code: -32603,
+            message: Default::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -2196,26 +2348,13 @@ pub struct ProviderStatus {
     #[serde(skip_serializing_if = "is_default")]
     pub installed: bool,
     #[serde(skip_serializing_if = "is_default")]
+    pub executable: String,
+    #[serde(skip_serializing_if = "is_default")]
     pub version: String,
     #[serde(skip_serializing_if = "is_default")]
     pub auth: Option<AuthStatus>,
     #[serde(skip_serializing_if = "is_default")]
     pub error: Option<ErrorInfo>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AuthStatus {
-    #[serde(skip_serializing_if = "is_default")]
-    pub authenticated: bool,
-    #[serde(skip_serializing_if = "is_default")]
-    pub method: String,
-    #[serde(skip_serializing_if = "is_default")]
-    pub email: String,
-    #[serde(skip_serializing_if = "is_default")]
-    pub plan: String,
-    #[serde(skip_serializing_if = "is_default")]
-    pub raw: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -2228,7 +2367,7 @@ pub struct Model {
     #[serde(skip_serializing_if = "is_default")]
     pub description: String,
     #[serde(skip_serializing_if = "is_default")]
-    pub provider: String,
+    pub vendor: String,
     #[serde(skip_serializing_if = "is_default")]
     pub is_default: bool,
     #[serde(skip_serializing_if = "is_default")]
@@ -2255,7 +2394,7 @@ pub struct SessionSummary {
     #[serde(skip_serializing_if = "is_default")]
     pub id: String,
     #[serde(skip_serializing_if = "is_default")]
-    pub provider: String,
+    pub harness: String,
     #[serde(skip_serializing_if = "is_default")]
     pub title: String,
     #[serde(skip_serializing_if = "is_default")]
@@ -2275,7 +2414,22 @@ pub struct SessionSummary {
     #[serde(skip_serializing_if = "is_default")]
     pub last_prompt: String,
     #[serde(skip_serializing_if = "is_default")]
+    pub archived: bool,
+    #[serde(skip_serializing_if = "is_default")]
     pub raw: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LoginStart {
+    #[serde(skip_serializing_if = "is_default")]
+    pub login_id: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub url: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub user_code: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub needs_code: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -2297,6 +2451,12 @@ pub struct SessionState {
     pub info: SessionInfo,
     #[serde(skip_serializing_if = "is_default")]
     pub background_work: bool,
+    #[serde(skip_serializing_if = "is_default")]
+    pub seq: i64,
+    #[serde(skip_serializing_if = "is_default")]
+    pub items: Vec<Item>,
+    #[serde(skip_serializing_if = "is_default")]
+    pub capabilities: Capabilities,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

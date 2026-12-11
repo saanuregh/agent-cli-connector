@@ -16,13 +16,14 @@ func (c *Client) Check(ctx context.Context, provider string) (*ProviderStatus, e
 }
 
 // ListModels lists the models the provider's harness offers.
-func (c *Client) ListModels(ctx context.Context, provider string) ([]Model, error) {
+func (c *Client) ListModels(ctx context.Context, provider string, options ListModelsOptions) ([]Model, error) {
 	var out []Model
-	err := c.call(ctx, MethodProviderListModels, ProviderParams{Provider: provider}, &out)
+	err := c.call(ctx, MethodProviderListModels, ListModelsParams{Provider: provider, Options: options}, &out)
 	return out, err
 }
 
-// ListSessions lists the stored sessions, newest first.
+// ListSessions lists the stored sessions, newest first: active ones, or
+// archived ones with `archived`.
 func (c *Client) ListSessions(ctx context.Context, provider string, options ListSessionsOptions) ([]SessionSummary, error) {
 	var out []SessionSummary
 	err := c.call(ctx, MethodProviderListSessions, ListSessionsParams{Provider: provider, Options: options}, &out)
@@ -40,14 +41,14 @@ func (c *Client) ReadHistory(ctx context.Context, provider string, sessionID str
 // DeleteSession deletes a stored session. It cannot be undone. An empty cwd
 // searches everywhere.
 func (c *Client) DeleteSession(ctx context.Context, provider string, sessionID string, cwd string) error {
-	return c.call(ctx, MethodProviderDeleteSession, DeleteSessionParams{Provider: provider, SessionID: sessionID, Cwd: cwd}, nil)
+	return c.call(ctx, MethodProviderDeleteSession, StoredSessionParams{Provider: provider, SessionID: sessionID, Cwd: cwd}, nil)
 }
 
 // ListSubagents lists the subagents a stored session ran. An empty cwd searches
 // everywhere.
 func (c *Client) ListSubagents(ctx context.Context, provider string, sessionID string, cwd string) ([]Task, error) {
 	var out []Task
-	err := c.call(ctx, MethodProviderListSubagents, ListSubagentsParams{Provider: provider, SessionID: sessionID, Cwd: cwd}, &out)
+	err := c.call(ctx, MethodProviderListSubagents, StoredSessionParams{Provider: provider, SessionID: sessionID, Cwd: cwd}, &out)
 	return out, err
 }
 
@@ -55,16 +56,17 @@ func (c *Client) ListSubagents(ctx context.Context, provider string, sessionID s
 // method like `account/read`, and returns the harness's answer. params is any
 // JSON value; nil sends none. The result is decoded into result; nil discards
 // it.
-func (c *Client) Call(ctx context.Context, provider string, method string, params any, result any) error {
+func (c *Client) Call(ctx context.Context, provider string, method string, params any, cwd string, result any) error {
 	paramsJSON, err := marshalRaw(params)
 	if err != nil {
 		return err
 	}
-	return c.call(ctx, MethodProviderCall, ProviderCallParams{Provider: provider, Method: method, Params: paramsJSON}, result)
+	return c.call(ctx, MethodProviderCall, ProviderCallParams{Provider: provider, Method: method, Params: paramsJSON, Cwd: cwd}, result)
 }
 
-// State reads a snapshot of the session: status, running and queued turns,
-// unfinished tasks, pending requests, usage, and info.
+// State reads a snapshot of the session: status, running and queued turns, the
+// running turn's items, unfinished tasks, pending requests, usage, info,
+// capabilities, and the last event's `seq`.
 func (s *Session) State(ctx context.Context) (*SessionState, error) {
 	var out SessionState
 	if err := s.client.call(ctx, MethodSessionState, SessionParams{Session: s.handle}, &out); err != nil {
@@ -73,36 +75,32 @@ func (s *Session) State(ctx context.Context) (*SessionState, error) {
 	return &out, nil
 }
 
-// Interrupt stops the running turn. Queued input still runs afterwards.
-func (s *Session) Interrupt(ctx context.Context) error {
-	return s.client.call(ctx, MethodSessionInterrupt, SessionParams{Session: s.handle}, nil)
-}
-
-// InterruptTurn stops one turn: a queued turn is dropped and a running turn is
-// interrupted. A turn that already ended is not an error.
-func (s *Session) InterruptTurn(ctx context.Context, turnID string) error {
-	return s.client.call(ctx, MethodSessionInterruptTurn, TurnParams{Session: s.handle, TurnID: turnID}, nil)
+// Interrupt stops one turn, or the running turn when the turn ID is empty: a
+// queued turn is dropped and a running turn is interrupted. A turn that already
+// ended is not an error, and other queued input still runs.
+func (s *Session) Interrupt(ctx context.Context, turnID string) error {
+	return s.client.call(ctx, MethodSessionInterrupt, InterruptParams{Session: s.handle, TurnID: turnID}, nil)
 }
 
 // SetModel switches the model for later requests.
 func (s *Session) SetModel(ctx context.Context, model string) error {
-	return s.client.call(ctx, MethodSessionSetModel, ValueParams{Session: s.handle, Value: model}, nil)
+	return s.client.call(ctx, MethodSessionSetModel, SetModelParams{Session: s.handle, Model: model}, nil)
 }
 
 // SetEffort changes the reasoning effort, such as `high`.
 func (s *Session) SetEffort(ctx context.Context, effort Effort) error {
-	return s.client.call(ctx, MethodSessionSetEffort, ValueParams{Session: s.handle, Value: string(effort)}, nil)
+	return s.client.call(ctx, MethodSessionSetEffort, SetEffortParams{Session: s.handle, Effort: string(effort)}, nil)
 }
 
 // SetPermissionMode changes how tool calls are approved, such as
 // `accept_edits`.
 func (s *Session) SetPermissionMode(ctx context.Context, permissionMode PermissionMode) error {
-	return s.client.call(ctx, MethodSessionSetPermissionMode, ValueParams{Session: s.handle, Value: string(permissionMode)}, nil)
+	return s.client.call(ctx, MethodSessionSetPermissionMode, SetPermissionModeParams{Session: s.handle, Mode: string(permissionMode)}, nil)
 }
 
 // SetTitle renames the session.
 func (s *Session) SetTitle(ctx context.Context, title string) error {
-	return s.client.call(ctx, MethodSessionSetTitle, ValueParams{Session: s.handle, Value: title}, nil)
+	return s.client.call(ctx, MethodSessionSetTitle, SetTitleParams{Session: s.handle, Title: title}, nil)
 }
 
 // Compact compacts the context and returns after compaction finished.
@@ -133,14 +131,6 @@ func (s *Session) StopTask(ctx context.Context, taskID string) error {
 func (s *Session) RateLimits(ctx context.Context) ([]RateLimit, error) {
 	var out []RateLimit
 	err := s.client.call(ctx, MethodSessionRateLimits, SessionParams{Session: s.handle}, &out)
-	return out, err
-}
-
-// PendingRequests lists the request events still waiting for an answer, in
-// arrival order.
-func (s *Session) PendingRequests(ctx context.Context) ([]Event, error) {
-	var out []Event
-	err := s.client.call(ctx, MethodSessionPendingRequests, SessionParams{Session: s.handle}, &out)
 	return out, err
 }
 

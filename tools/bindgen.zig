@@ -41,13 +41,17 @@ const option_types: []const type = blk: {
 /// The protocol types, in `rpc.zig` order. Everything they reference is
 /// exported too.
 const roots = [_]type{
-    rpc.InitializeParams,   rpc.InitializeResult,  rpc.ProviderInfo,        rpc.ProviderParams,
-    rpc.ListSessionsParams, rpc.ReadHistoryParams, rpc.DeleteSessionParams, rpc.ListSubagentsParams,
-    rpc.ProviderCallParams, rpc.StartParams,       rpc.ForkParams,          rpc.StartResult,
-    rpc.SessionParams,      rpc.SendParams,        rpc.SendResult,          rpc.WaitParams,
-    rpc.TurnParams,         rpc.ValueParams,       rpc.CompactParams,       rpc.StopTaskParams,
-    rpc.CallParams,         rpc.RespondParams,     rpc.EventNotification,   rpc.ClosedNotification,
-    rpc.ToolCallParams,     types.Event,           types.ToolResult,
+    rpc.InitializeParams,        rpc.InitializeResult,          rpc.ProviderInfo,        rpc.ProviderParams,
+    rpc.ListModelsParams,        rpc.ListSessionsParams,        rpc.ReadHistoryParams,   rpc.StoredSessionParams,
+    rpc.ProviderCallParams,      rpc.ProviderRateLimitsParams,  rpc.LoginParams,         rpc.FinishLoginParams,
+    rpc.CancelLoginParams,       rpc.StartParams,               rpc.ForkParams,          rpc.StartResult,
+    rpc.SessionParams,           rpc.SendParams,                rpc.SendResult,          rpc.WaitParams,
+    rpc.InterruptParams,         rpc.TurnParams,                rpc.SetModelParams,      rpc.SetEffortParams,
+    rpc.SetPermissionModeParams, rpc.SetTitleParams,            rpc.SetGoalParams,       rpc.CompactParams,
+    rpc.StopTaskParams,          rpc.CallParams,                rpc.RespondParams,       rpc.EventNotification,
+    rpc.ClosedNotification,      rpc.ProviderEventNotification, rpc.ToolCallParams,      types.Event,
+    types.ToolResult,            types.PermissionResponse,      types.UserInputResponse, types.ElicitationResponse,
+    types.NativeResponse,
 } ++ option_types;
 
 const Method = struct {
@@ -63,32 +67,37 @@ const Method = struct {
 const methods = [_]Method{
     .{ .name = "initialize", .Params = rpc.InitializeParams, .Result = rpc.InitializeResult },
     .{ .name = "provider/check", .Params = rpc.ProviderParams, .Result = types.ProviderStatus, .doc = "Reports whether the provider's harness is installed and signed in, without starting a session. Problems with the harness are in the status's `error`; this fails only when the check could not run." },
-    .{ .name = "provider/listModels", .Params = rpc.ProviderParams, .Result = []const types.Model, .doc = "Lists the models the provider's harness offers." },
-    .{ .name = "provider/listSessions", .Params = rpc.ListSessionsParams, .Result = []const types.SessionSummary, .doc = "Lists the stored sessions, newest first." },
+    .{ .name = "provider/listModels", .Params = rpc.ListModelsParams, .Result = []const types.Model, .doc = "Lists the models the provider's harness offers." },
+    .{ .name = "provider/listSessions", .Params = rpc.ListSessionsParams, .Result = []const types.SessionSummary, .doc = "Lists the stored sessions, newest first: active ones, or archived ones with `archived`." },
     .{ .name = "provider/readHistory", .Params = rpc.ReadHistoryParams, .Result = []const types.Item, .doc = "Reads the transcript of a stored session without starting it. Offsets count back from the newest item." },
-    .{ .name = "provider/deleteSession", .Params = rpc.DeleteSessionParams, .Result = void, .doc = "Deletes a stored session. It cannot be undone. An empty cwd searches everywhere." },
-    .{ .name = "provider/listSubagents", .Params = rpc.ListSubagentsParams, .Result = []const types.Task, .doc = "Lists the subagents a stored session ran. An empty cwd searches everywhere." },
+    .{ .name = "provider/deleteSession", .Params = rpc.StoredSessionParams, .Result = void, .doc = "Deletes a stored session. It cannot be undone. An empty cwd searches everywhere." },
+    .{ .name = "provider/archiveSession", .Params = rpc.StoredSessionParams, .Result = void, .doc = "Moves a stored session out of the default session list. An empty cwd searches everywhere." },
+    .{ .name = "provider/unarchiveSession", .Params = rpc.StoredSessionParams, .Result = void, .doc = "Brings an archived session back into the default session list. An empty cwd searches everywhere." },
+    .{ .name = "provider/listSubagents", .Params = rpc.StoredSessionParams, .Result = []const types.Task, .doc = "Lists the subagents a stored session ran. An empty cwd searches everywhere." },
     .{ .name = "provider/call", .Params = rpc.ProviderCallParams, .Result = ?RawJson, .doc = "Sends a native request that needs no session, such as a Codex app-server method like `account/read`, and returns the harness's answer." },
+    .{ .name = "provider/rateLimits", .Params = rpc.ProviderRateLimitsParams, .Result = []const types.RateLimit, .doc = "Reads the account's plan usage windows with the provider's own settings, without a session." },
+    .{ .name = "provider/login", .Params = rpc.LoginParams, .Result = types.LoginStart, .doc = "Starts a sign-in. Open the returned URL; when it needs a code, finish with `finishLogin`. The result arrives as an `auth_updated` provider event." },
+    .{ .name = "provider/finishLogin", .Params = rpc.FinishLoginParams, .Result = void, .doc = "Finishes a sign-in with the code the user pasted." },
+    .{ .name = "provider/cancelLogin", .Params = rpc.CancelLoginParams, .Result = void, .doc = "Abandons a sign-in." },
+    .{ .name = "provider/logout", .Params = rpc.ProviderParams, .Result = void, .doc = "Signs the harness out of its account." },
     .{ .name = "session/start", .Params = rpc.StartParams, .Result = rpc.StartResult },
     .{ .name = "session/fork", .Params = rpc.ForkParams, .Result = rpc.StartResult },
     .{ .name = "session/send", .Params = rpc.SendParams, .Result = rpc.SendResult },
     .{ .name = "session/wait", .Params = rpc.WaitParams, .Result = types.TurnResult },
-    .{ .name = "session/info", .Params = rpc.SessionParams, .Result = types.SessionInfo, .doc = "Asks the session for its metadata." },
-    .{ .name = "session/state", .Params = rpc.SessionParams, .Result = types.SessionState, .doc = "Reads a snapshot of the session: status, running and queued turns, unfinished tasks, pending requests, usage, and info." },
-    .{ .name = "session/interrupt", .Params = rpc.SessionParams, .Result = void, .doc = "Stops the running turn. Queued input still runs afterwards." },
-    .{ .name = "session/interruptTurn", .Params = rpc.TurnParams, .Result = void, .doc = "Stops one turn: a queued turn is dropped and a running turn is interrupted. A turn that already ended is not an error." },
-    .{ .name = "session/setModel", .Params = rpc.ValueParams, .Result = void, .doc = "Switches the model for later requests." },
-    .{ .name = "session/setEffort", .Params = rpc.ValueParams, .Result = void, .doc = "Changes the reasoning effort, such as `high`." },
-    .{ .name = "session/setPermissionMode", .Params = rpc.ValueParams, .Result = void, .doc = "Changes how tool calls are approved, such as `accept_edits`." },
-    .{ .name = "session/setTitle", .Params = rpc.ValueParams, .Result = void, .doc = "Renames the session." },
+    .{ .name = "session/state", .Params = rpc.SessionParams, .Result = types.SessionState, .doc = "Reads a snapshot of the session: status, running and queued turns, the running turn's items, unfinished tasks, pending requests, usage, info, capabilities, and the last event's `seq`." },
+    .{ .name = "session/interrupt", .Params = rpc.InterruptParams, .Result = void, .doc = "Stops one turn, or the running turn when the turn ID is empty: a queued turn is dropped and a running turn is interrupted. A turn that already ended is not an error, and other queued input still runs." },
+    .{ .name = "session/setModel", .Params = rpc.SetModelParams, .Result = void, .doc = "Switches the model for later requests." },
+    .{ .name = "session/setEffort", .Params = rpc.SetEffortParams, .Result = void, .doc = "Changes the reasoning effort, such as `high`." },
+    .{ .name = "session/setPermissionMode", .Params = rpc.SetPermissionModeParams, .Result = void, .doc = "Changes how tool calls are approved, such as `accept_edits`." },
+    .{ .name = "session/setTitle", .Params = rpc.SetTitleParams, .Result = void, .doc = "Renames the session." },
+    .{ .name = "session/setGoal", .Params = rpc.SetGoalParams, .Result = void, .doc = "Sets the goal the harness works towards across turns; null clears it. The change arrives as `goal_updated`." },
     .{ .name = "session/compact", .Params = rpc.CompactParams, .Result = void, .doc = "Compacts the context and returns after compaction finished. Instructions guide the summary where the harness supports it; empty gives none." },
     .{ .name = "session/rewind", .Params = rpc.TurnParams, .Result = types.RewindResult, .doc = "Drops a turn and every later turn from the conversation and returns the session ID afterwards, which changes on some harnesses. File changes are not undone." },
     .{ .name = "session/stopTask", .Params = rpc.StopTaskParams, .Result = void, .doc = "Stops one background task, such as a subagent, without interrupting the turn." },
     .{ .name = "session/rateLimits", .Params = rpc.SessionParams, .Result = []const types.RateLimit, .doc = "Reads the account's plan usage windows." },
-    .{ .name = "session/pendingRequests", .Params = rpc.SessionParams, .Result = []const types.Event, .doc = "Lists the request events still waiting for an answer, in arrival order." },
     .{ .name = "session/call", .Params = rpc.CallParams, .Result = ?RawJson, .doc = "Sends a native request and returns the harness's answer: a Claude control request subtype, a Codex app-server method, or a Pi command. Reaches every harness feature, including ones newer than this library." },
+    .{ .name = "session/respond", .Params = rpc.RespondParams, .Result = void },
     .{ .name = "session/close", .Params = rpc.SessionParams, .Result = void },
-    .{ .name = "request/respond", .Params = rpc.RespondParams, .Result = void },
 };
 
 const Notification = struct { name: []const u8, Params: type };
@@ -97,6 +106,7 @@ const Notification = struct { name: []const u8, Params: type };
 const notifications = [_]Notification{
     .{ .name = "session/event", .Params = rpc.EventNotification },
     .{ .name = "session/closed", .Params = rpc.ClosedNotification },
+    .{ .name = "provider/event", .Params = rpc.ProviderEventNotification },
     .{ .name = "tool/cancel", .Params = rpc.ToolCancelParams },
 };
 
@@ -187,7 +197,7 @@ const input_defs: []const Def = blk: {
 };
 
 fn visit(comptime list: []const Def, comptime T: type, comptime context: []const u8) []const Def {
-    if (T == void or T == RawJson) return list;
+    if (T == void or comptime isAnyJson(T)) return list;
     switch (@typeInfo(T)) {
         .optional => |o| return visit(list, o.child, context),
         .pointer => |p| {
@@ -225,6 +235,13 @@ fn visit(comptime list: []const Def, comptime T: type, comptime context: []const
         .@"union" => @compileError("bindgen: a union must be the one union field of a struct with jsonStringify: " ++ @typeName(T)),
         else => @compileError("bindgen: unsupported type " ++ @typeName(T)),
     }
+}
+
+/// Types the bindings see as any JSON: `RawJson`, and `types.Response`,
+/// a union not inside a flattened struct, which bindgen cannot generate
+/// yet (its variant names clash with `Event` variants).
+fn isAnyJson(comptime T: type) bool {
+    return T == RawJson or T == types.Response;
 }
 
 fn find(comptime list: []const Def, comptime T: type) ?usize {
@@ -516,21 +533,16 @@ const wrappers = [_]Wrapper{
     .{ .method = "provider/deleteSession" },
     .{ .method = "provider/listSubagents" },
     .{ .method = "provider/call" },
-    // Go's FetchInfo and TypeScript's info also keep the info they read.
-    .{ .method = "session/info", .hand_written = &.{ .go, .typescript } },
     .{ .method = "session/state" },
     .{ .method = "session/interrupt" },
-    .{ .method = "session/interruptTurn" },
-    .{ .method = "session/setModel", .renames = &.{.{ "value", "model" }} },
-    .{ .method = "session/setEffort", .renames = &.{.{ "value", "effort" }} },
-    .{ .method = "session/setPermissionMode", .renames = &.{.{ "value", "permission_mode" }} },
-    .{ .method = "session/setTitle", .renames = &.{.{ "value", "title" }} },
+    .{ .method = "session/setModel" },
+    .{ .method = "session/setEffort" },
+    .{ .method = "session/setPermissionMode", .renames = &.{.{ "mode", "permission_mode" }} },
+    .{ .method = "session/setTitle" },
     .{ .method = "session/compact" },
     .{ .method = "session/rewind" },
     .{ .method = "session/stopTask" },
     .{ .method = "session/rateLimits" },
-    // TypeScript adds the answering helpers to the events.
-    .{ .method = "session/pendingRequests", .hand_written = &.{.typescript} },
     .{ .method = "session/call" },
 };
 
@@ -889,7 +901,7 @@ fn emitRustMethods(w: *Writer) Writer.Error!void {
 
 /// The protocol type names `T` refers to.
 fn tsNames(comptime T: type) []const []const u8 {
-    if (T == void or T == RawJson) return &.{};
+    if (T == void or comptime isAnyJson(T)) return &.{};
     return switch (@typeInfo(T)) {
         .optional => |o| tsNames(o.child),
         .pointer => |p| if (p.child == u8) &.{} else tsNames(p.child),
@@ -1171,7 +1183,7 @@ fn schemaFieldRef(jw: *std.json.Stringify, comptime f: Field) !void {
 }
 
 fn schemaRef(jw: *std.json.Stringify, comptime T: type) !void {
-    if (T == RawJson) {
+    if (comptime isAnyJson(T)) {
         try jw.beginObject();
         return jw.endObject();
     }
@@ -1232,7 +1244,7 @@ fn schemaType(jw: *std.json.Stringify, comptime name: []const u8) !void {
 
 fn tsRef(comptime T: type) []const u8 {
     if (T == void) return "null";
-    if (T == RawJson) return "unknown";
+    if (comptime isAnyJson(T)) return "unknown";
     return switch (@typeInfo(T)) {
         .optional => |o| if (o.child == RawJson) "unknown" else tsRef(o.child) ++ " | null",
         .pointer => |p| if (p.child == u8) "string" else blk: {
@@ -1341,7 +1353,7 @@ fn tsInterface(w: *Writer, comptime name: []const u8, comptime fields: []const F
 // ---------------------------------------------------------------- Go
 
 fn goRef(comptime T: type) []const u8 {
-    if (T == RawJson) return "json.RawMessage";
+    if (comptime isAnyJson(T)) return "json.RawMessage";
     return switch (@typeInfo(T)) {
         .optional => |o| if (isRecord(o.child) or switch (@typeInfo(o.child)) {
             .bool, .int, .float => true,
@@ -1623,7 +1635,7 @@ fn goFlattened(w: *Writer, comptime d: Def) !void {
 // ---------------------------------------------------------------- Rust
 
 fn rustRef(comptime T: type) []const u8 {
-    if (T == RawJson) return "serde_json::Value";
+    if (comptime isAnyJson(T)) return "serde_json::Value";
     return switch (@typeInfo(T)) {
         .optional => |o| "Option<" ++ rustRef(o.child) ++ ">",
         .pointer => |p| if (p.child == u8) "String" else "Vec<" ++ rustRef(p.child) ++ ">",

@@ -143,6 +143,21 @@ pub fn fromValue(comptime T: type, a: Allocator, v: Value) !T {
     return std.json.parseFromValueLeaky(T, a, v, .{ .ignore_unknown_fields = true });
 }
 
+/// Converts a union written by `write` (one object tagged with "type" and
+/// holding the variant's fields) back into `U`. Every variant must be a
+/// struct.
+pub fn fromTaggedValue(comptime U: type, a: Allocator, v: Value) std.json.ParseFromValueError!U {
+    if (v != .object) return error.UnexpectedToken;
+    const tag = v.object.get("type") orelse return error.MissingField;
+    if (tag != .string) return error.UnexpectedToken;
+    const info = @typeInfo(U).@"union";
+    inline for (info.field_names, info.field_types) |name, P| {
+        if (std.mem.eql(u8, tag.string, name))
+            return @unionInit(U, name, try std.json.parseFromValueLeaky(P, a, v, .{ .ignore_unknown_fields = true }));
+    }
+    return error.InvalidEnumTag;
+}
+
 // ---------------------------------------------------------------- building
 
 /// A JSON object under construction, for native messages. Keys keep
@@ -446,6 +461,11 @@ test "renamed and new wire fields round-trip" {
         .archive_session = true,
         .login = true,
     }, &.{ "set_permission_mode", "rewind_files", "set_goal", "rate_limits", "call", "continue_turn", "turn_output_schema", "rate_limit_events", "hook_events", "steer_during_compaction", "fork_while_running", "fork_subagent", "archive_session", "login" });
+
+    try expectRoundTrip(a, types.Response{ .permission = .{ .decision = .deny, .message = "no" } }, &.{ "type", "decision", "message" });
+    try expectRoundTrip(a, types.Response{ .native = .{ .result = .of("{\"ok\":true}") } }, &.{ "type", "result" });
+    try expectRoundTrip(a, types.LoginStart{ .login_id = "l1", .url = "https://x", .user_code = "C", .needs_code = true }, &.{ "login_id", "url", "user_code", "needs_code" });
+    try expectRoundTrip(a, types.GoalUpdate{ .objective = "ship", .status = "active", .token_budget = 9 }, &.{ "objective", "status", "token_budget" });
 
     const hook: types.Event = .{ .payload = .{ .hook_run = .{ .entries = &.{.{ .kind = .@"error", .text = "bad" }} } } };
     try std.testing.expect(std.mem.indexOf(u8, try stringify(a, hook), "\"entries\":[{\"kind\":\"error\",\"text\":\"bad\"}]") != null);

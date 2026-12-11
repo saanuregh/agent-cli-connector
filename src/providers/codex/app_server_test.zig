@@ -269,7 +269,7 @@ test "provider call reaches a short-lived and a shared app-server" {
         const provider = try root.create(fixture.env, .{ .path = fixture.path, .shared_server = shared });
         defer provider.deinit();
         try std.testing.expect(provider.capabilities().provider_call);
-        const result = try provider.call("account/read", .of("{}"), a, null);
+        const result = try provider.call(a, "account/read", .of("{}"), .{}, null);
         try std.testing.expectEqualStrings("{\"method\":\"account/read\"}", result.?.bytes);
     }
     const calls = try fixture.linesWith("wire.log", "\"account/read\"");
@@ -286,7 +286,7 @@ test "command prefixes wrap the app-server; a shared app-server ignores the sess
     {
         const provider = try root.create(fixture.env, .{ .path = fixture.path, .command_prefix = prefix });
         defer provider.deinit();
-        _ = try provider.call("account/read", null, a, null);
+        _ = try provider.call(a, "account/read", null, .{}, null);
         const session = try provider.start(.{ .config = .{ .command_prefix = &.{ fixture.wrapper_path, "session-level" } } }, null);
         session.deinit();
     }

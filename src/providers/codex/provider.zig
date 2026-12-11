@@ -173,7 +173,8 @@ pub fn acquire(provider: *Provider, diag: ?*Diagnostics) Error!*Client {
 
 /// Sends an app-server method that needs no thread, such as account/read,
 /// on the shared app-server or a short-lived one, and returns the result.
-fn call(ptr: *anyopaque, method: []const u8, params: ?agent.json.RawJson, a: Allocator, diag: ?*Diagnostics) Error!?agent.json.RawJson {
+/// `opts.cwd` is unused: Codex methods carry their cwd in the params.
+fn call(ptr: *anyopaque, a: Allocator, method: []const u8, params: ?agent.json.RawJson, _: types.CallOptions, diag: ?*Diagnostics) Error!?agent.json.RawJson {
     const client = try acquire(of(ptr), diag);
     defer client.release();
     return try client.callRaw(a, method, if (params) |raw| raw.bytes else null, .{}, diag);
@@ -217,7 +218,7 @@ fn listPages(client: *Client, a: Allocator, method: []const u8, params: *ObjectB
     }
 }
 
-fn listModels(ptr: *anyopaque, a: Allocator, diag: ?*Diagnostics) Error![]const types.Model {
+fn listModels(ptr: *anyopaque, a: Allocator, _: types.ListModelsOptions, diag: ?*Diagnostics) Error![]const types.Model {
     const provider = of(ptr);
     const client = try acquire(provider, diag);
     defer client.release();

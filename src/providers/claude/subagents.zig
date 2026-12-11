@@ -40,10 +40,10 @@ const Links = struct {
 /// Lists subagent transcripts (subagents/**/agent-<id>.jsonl with their
 /// agent-<id>.meta.json sidecars) and workflow run summaries
 /// (workflows/<run>.json). A workflow's members have its run ID as parent.
-pub fn listSubagents(ptr: *anyopaque, a: Allocator, session_id: []const u8, cwd: []const u8, diag: ?*Diagnostics) errors.Error![]const types.Task {
+pub fn listSubagents(ptr: *anyopaque, a: Allocator, session_id: []const u8, opts: types.StoredSessionOptions, diag: ?*Diagnostics) errors.Error![]const types.Task {
     const provider: *Provider = @ptrCast(@alignCast(ptr));
     const io = provider.env.io;
-    const path = try history.findTranscript(provider, a, .{}, session_id, cwd, diag);
+    const path = try history.findTranscript(provider, a, .{}, session_id, opts.cwd, diag);
     const graph = history.Graph.read(io, a, path) catch |e| return errors.fail(diag, .internal, "claude: read transcript: {t}", .{e});
     const links = try parentCalls(a, graph);
     const session_dir = history.withoutTranscriptSuffix(path);

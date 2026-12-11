@@ -169,7 +169,7 @@ fn authStatus(a: Allocator, account: JsonView) Allocator.Error!types.AuthStatus 
 /// The models from the initialize handshake of a short-lived process. It
 /// loads no MCP servers, hooks, or tools, but reads user settings, so
 /// model overrides and gateway variables there apply.
-fn listModels(ptr: *anyopaque, a: Allocator, diag: ?*Diagnostics) errors.Error![]const types.Model {
+fn listModels(ptr: *anyopaque, a: Allocator, _: types.ListModelsOptions, diag: ?*Diagnostics) errors.Error![]const types.Model {
     const provider: *Provider = @ptrCast(@alignCast(ptr));
     const isolated = try Isolated.open(provider, a, &.{"user"}, diag);
     defer isolated.close(provider);

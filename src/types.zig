@@ -799,6 +799,49 @@ pub const ReadHistoryOptions = struct {
     offset: u32 = 0,
 };
 
+/// Where a stored session lives, for the provider methods that act on one
+/// (`deleteSession`, `archiveSession`, `unarchiveSession`,
+/// `listSubagents`). An empty `cwd` searches everywhere.
+pub const StoredSessionOptions = struct {
+    cwd: []const u8 = "",
+};
+
+pub const ListModelsOptions = struct {
+    /// The project directory whose settings apply; empty uses none.
+    cwd: []const u8 = "",
+};
+
+/// Options of provider calls that need no session (`Provider.call`,
+/// `Provider.rateLimits`).
+pub const CallOptions = struct {
+    /// The directory the call runs in; empty uses the provider's default.
+    cwd: []const u8 = "",
+};
+
+pub const LoginOptions = struct {
+    /// The sign-in method, such as "chatgpt" or "api_key"; empty picks the
+    /// harness's default.
+    method: []const u8 = "",
+    /// The key for method "api_key". A secret: never logged or put on a
+    /// command line.
+    api_key: []const u8 = "",
+    /// Ask for a code to paste back (`Provider.finishLogin`) instead of a
+    /// browser redirect.
+    paste_code: bool = false,
+};
+
+/// A sign-in that `Provider.login` started. It ends with an `auth_updated`
+/// event on the provider's event stream.
+pub const LoginStart = struct {
+    login_id: []const u8 = "",
+    /// The page to open; empty when the sign-in needs none.
+    url: []const u8 = "",
+    /// The code to enter on that page, for device-code flows.
+    user_code: []const u8 = "",
+    /// Finish with `Provider.finishLogin` and the code the page shows.
+    needs_code: bool = false,
+};
+
 pub const RateLimit = struct {
     /// Such as "five_hour" or "primary".
     name: []const u8 = "",
@@ -817,6 +860,15 @@ pub const Goal = struct {
     token_budget: i64 = 0,
     iterations: u32 = 0,
     time_used_ms: i64 = 0,
+};
+
+/// The goal `Session.setGoal` sets; null clears it.
+pub const GoalUpdate = struct {
+    objective: []const u8 = "",
+    /// Such as "active" or "paused"; empty keeps the harness's default.
+    status: []const u8 = "",
+    /// Zero means no budget.
+    token_budget: i64 = 0,
 };
 
 // ---------------------------------------------------------------- requests
@@ -939,11 +991,22 @@ pub const NativeResponse = struct {
     @"error": ?struct { code: i64 = -32603, message: []const u8 = "" } = null,
 };
 
+/// An answer to a request. On the wire it is one object tagged with
+/// `"type"` (the variant name) holding the variant's fields.
 pub const Response = union(enum) {
     permission: PermissionResponse,
     user_input: UserInputResponse,
     elicitation: ElicitationResponse,
     native: NativeResponse,
+
+    pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !Response {
+        const v = try std.json.Value.jsonParse(a, source, options);
+        return jsonParseFromValue(a, v, options);
+    }
+
+    pub fn jsonParseFromValue(a: std.mem.Allocator, v: std.json.Value, _: std.json.ParseOptions) std.json.ParseFromValueError!Response {
+        return @import("json.zig").fromTaggedValue(Response, a, v);
+    }
 };
 
 pub const RequestKind = enum { permission, user_input, elicitation, native };
@@ -1056,6 +1119,16 @@ pub const Event = struct {
             entries: []const HookEntry = &.{},
         },
         goal_updated: struct { goal: ?Goal = null },
+        /// A sign-in ended or the account changed (provider event stream).
+        auth_updated: struct {
+            /// The `LoginStart.login_id` it ends; empty for other account
+            /// changes.
+            login_id: []const u8 = "",
+            ok: bool = false,
+            @"error": []const u8 = "",
+            /// The sign-in state afterwards, when known.
+            auth: ?AuthStatus = null,
+        },
         conversation_reset: struct { trigger: []const u8 = "" },
         /// The session continues under a new native ID (the value for
         /// `Config.resume_id`).

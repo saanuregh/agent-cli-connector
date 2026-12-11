@@ -1,7 +1,8 @@
-//! The public interfaces: a `Provider` starts `Session`s for one harness. A
-//! session is one live conversation. Input goes in with `send` or `run`,
-//! events come out of `nextEvent`, and requests (permissions, questions,
-//! elicitations, native requests) are answered with `respond`.
+//! The session interface: a `Provider` (provider.zig) starts `Session`s for
+//! one harness. A session is one live conversation. Input goes in with
+//! `send` or `run`, events come out of `nextEvent`, and requests
+//! (permissions, questions, elicitations, native requests) are answered
+//! with `respond`.
 //!
 //! The parts only providers use (`initSession`, the vtables) are public
 //! through `providerkit`, not through the host namespace.
@@ -86,6 +87,7 @@ pub const SessionVTable = struct {
     set_effort: ?*const fn (s: *Session, effort: types.Effort, diag: ?*Diagnostics) Error!void = null,
     set_permission_mode: ?*const fn (s: *Session, mode: types.PermissionMode, diag: ?*Diagnostics) Error!void = null,
     set_title: ?*const fn (s: *Session, title: []const u8, diag: ?*Diagnostics) Error!void = null,
+    set_goal: ?*const fn (s: *Session, goal: ?types.GoalUpdate, diag: ?*Diagnostics) Error!void = null,
     compact: ?*const fn (s: *Session, instructions: []const u8, diag: ?*Diagnostics) Error!void = null,
     /// Allocates the result from `a`; an empty `session_id` means the
     /// session ID did not change.
@@ -239,6 +241,12 @@ pub const Session = struct {
         return s.optional("set_title", s.vtable.set_title, .{title}, diag);
     }
 
+    /// Sets the goal the harness works towards across turns; null clears
+    /// it. The change arrives as `goal_updated`.
+    pub fn setGoal(s: *Session, goal: ?types.GoalUpdate, diag: ?*Diagnostics) Error!void {
+        return s.optional("set_goal", s.vtable.set_goal, .{goal}, diag);
+    }
+
     /// Compacts the context; returns after compaction finished.
     pub fn compact(s: *Session, instructions: []const u8, diag: ?*Diagnostics) Error!void {
         return s.optional("compact", s.vtable.compact, .{instructions}, diag);
@@ -281,7 +289,8 @@ pub const Session = struct {
         return f(s, o, native.slice(), diag);
     }
 
-    /// Reads the account's plan usage windows.
+    /// Reads the account's plan usage windows as this session's harness
+    /// process sees them.
     pub fn rateLimits(s: *Session, a: Allocator, diag: ?*Diagnostics) Error![]const types.RateLimit {
         try s.rt.ensureOpen(diag);
         const f = s.vtable.rate_limits orelse return s.unsupported("rate_limits", diag);
@@ -457,96 +466,3 @@ fn validate(p: *const Pending, resp: types.Response, diag: ?*Diagnostics) Error!
 fn mismatch(p: *const Pending, diag: ?*Diagnostics) Error {
     return errors.fail(diag, .invalid_answer, "request {s} is a {t} request", .{ p.id.slice(), p.kind });
 }
-
-/// A harness integration. Create one with a provider's `create`, such as
-/// `agent.claude.create(env, .{})`.
-pub const Provider = struct {
-    ptr: *anyopaque,
-    vtable: *const ProviderVTable,
-
-    pub fn name(p: Provider) []const u8 {
-        return p.vtable.name;
-    }
-
-    /// The provider's features. Method flags follow the vtables.
-    pub fn capabilities(p: Provider) types.Capabilities {
-        return providerkit.deriveCapabilities(p.vtable.capabilities, p.vtable.session, p.vtable);
-    }
-
-    /// Launches a new, resumed, or forked session. Returns after the
-    /// harness finished its startup handshake, so startup failures surface
-    /// here. Fails with `invalid_params` when the config sets both
-    /// `resume_id` and `fork`.
-    pub fn start(p: Provider, opts: StartOptions, diag: ?*Diagnostics) Error!*Session {
-        try providerkit.checkResume(opts.config, diag);
-        return p.vtable.start(p.ptr, opts, diag);
-    }
-
-    /// Reports whether the harness is installed and signed in, without
-    /// starting a session. Problems with the harness are in the status's
-    /// `error`; this fails only when the check could not run.
-    pub fn check(p: Provider, a: Allocator, diag: ?*Diagnostics) Error!types.ProviderStatus {
-        const f = p.vtable.check orelse return errors.unsupported(diag, p.name(), "check");
-        return f(p.ptr, a, diag);
-    }
-
-    pub fn listModels(p: Provider, a: Allocator, diag: ?*Diagnostics) Error![]const types.Model {
-        const f = p.vtable.list_models orelse return errors.unsupported(diag, p.name(), "list_models");
-        return f(p.ptr, a, diag);
-    }
-
-    /// Persisted sessions, newest first.
-    pub fn listSessions(p: Provider, a: Allocator, opts: types.ListSessionsOptions, diag: ?*Diagnostics) Error![]const types.SessionSummary {
-        const f = p.vtable.list_sessions orelse return errors.unsupported(diag, p.name(), "list_sessions");
-        return f(p.ptr, a, opts, diag);
-    }
-
-    /// The persisted transcript of a session, without starting it.
-    pub fn readHistory(p: Provider, a: Allocator, session_id: []const u8, opts: types.ReadHistoryOptions, diag: ?*Diagnostics) Error![]const types.Item {
-        const f = p.vtable.read_history orelse return errors.unsupported(diag, p.name(), "read_history");
-        return f(p.ptr, a, session_id, opts, diag);
-    }
-
-    /// Deletes a persisted session. Cannot be undone.
-    pub fn deleteSession(p: Provider, session_id: []const u8, cwd: []const u8, diag: ?*Diagnostics) Error!void {
-        const f = p.vtable.delete_session orelse return errors.unsupported(diag, p.name(), "delete_session");
-        return f(p.ptr, session_id, cwd, diag);
-    }
-
-    /// The subagents a persisted session ran.
-    pub fn listSubagents(p: Provider, a: Allocator, session_id: []const u8, cwd: []const u8, diag: ?*Diagnostics) Error![]const types.Task {
-        const f = p.vtable.list_subagents orelse return errors.unsupported(diag, p.name(), "list_subagents");
-        return f(p.ptr, a, session_id, cwd, diag);
-    }
-
-    /// Sends a native request without a session and returns the harness's
-    /// answer, such as Codex's `account/read`.
-    pub fn call(p: Provider, method: []const u8, params: ?RawJson, a: Allocator, diag: ?*Diagnostics) Error!?RawJson {
-        const f = p.vtable.call orelse return errors.unsupported(diag, p.name(), "call");
-        return f(p.ptr, method, params, a, diag);
-    }
-
-    pub fn deinit(p: Provider) void {
-        p.vtable.deinit(p.ptr);
-    }
-};
-
-/// Implemented by providers; see `Provider`. Optional entries left null are
-/// reported as unsupported, and their capability flags as false.
-pub const ProviderVTable = struct {
-    name: []const u8,
-    capabilities: types.Capabilities,
-    /// The vtable of the provider's sessions, for their method flags.
-    session: *const SessionVTable,
-    start: *const fn (ptr: *anyopaque, opts: StartOptions, diag: ?*Diagnostics) Error!*Session,
-    deinit: *const fn (ptr: *anyopaque) void,
-    check: ?*const fn (ptr: *anyopaque, a: Allocator, diag: ?*Diagnostics) Error!types.ProviderStatus = null,
-    list_models: ?*const fn (ptr: *anyopaque, a: Allocator, diag: ?*Diagnostics) Error![]const types.Model = null,
-    list_sessions: ?*const fn (ptr: *anyopaque, a: Allocator, opts: types.ListSessionsOptions, diag: ?*Diagnostics) Error![]const types.SessionSummary = null,
-    read_history: ?*const fn (ptr: *anyopaque, a: Allocator, session_id: []const u8, opts: types.ReadHistoryOptions, diag: ?*Diagnostics) Error![]const types.Item = null,
-    delete_session: ?*const fn (ptr: *anyopaque, session_id: []const u8, cwd: []const u8, diag: ?*Diagnostics) Error!void = null,
-    list_subagents: ?*const fn (ptr: *anyopaque, a: Allocator, session_id: []const u8, cwd: []const u8, diag: ?*Diagnostics) Error![]const types.Task = null,
-    /// Sends a native request that needs no session, such as a Codex
-    /// app-server method.
-    call: ?*const fn (ptr: *anyopaque, method: []const u8, params: ?RawJson, a: Allocator, diag: ?*Diagnostics) Error!?RawJson = null,
-};

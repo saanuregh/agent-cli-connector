@@ -86,10 +86,9 @@ fn sessionSummary(a: Allocator, thread: JsonView) Error!?types.SessionSummary {
     };
 }
 
-/// Permanently deletes a thread. `cwd` is unused: Codex finds threads by
-/// ID.
-pub fn deleteSession(ptr: *anyopaque, session_id: []const u8, cwd: []const u8, diag: ?*Diagnostics) Error!void {
-    _ = cwd;
+/// Permanently deletes a thread. `opts.cwd` is unused: Codex finds threads
+/// by ID.
+pub fn deleteSession(ptr: *anyopaque, session_id: []const u8, _: types.StoredSessionOptions, diag: ?*Diagnostics) Error!void {
     const provider = provider_module.of(ptr);
     var arena: std.heap.ArenaAllocator = .init(provider.env.gpa);
     defer arena.deinit();
@@ -251,8 +250,7 @@ fn parseTimeMs(time: JsonView) i64 {
 /// The subagents a persisted thread started, including nested ones, from
 /// the subagent items of its history and its subagent threads' histories.
 /// A subagent thread that cannot be read is skipped.
-pub fn listSubagents(ptr: *anyopaque, a: Allocator, session_id: []const u8, cwd: []const u8, diag: ?*Diagnostics) Error![]const types.Task {
-    _ = cwd;
+pub fn listSubagents(ptr: *anyopaque, a: Allocator, session_id: []const u8, _: types.StoredSessionOptions, diag: ?*Diagnostics) Error![]const types.Task {
     const provider = provider_module.of(ptr);
     const client = try provider_module.acquire(provider, diag);
     defer client.release();

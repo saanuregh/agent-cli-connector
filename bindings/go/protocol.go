@@ -16,30 +16,36 @@ const (
 	MethodProviderListSessions     = "provider/listSessions"
 	MethodProviderReadHistory      = "provider/readHistory"
 	MethodProviderDeleteSession    = "provider/deleteSession"
+	MethodProviderArchiveSession   = "provider/archiveSession"
+	MethodProviderUnarchiveSession = "provider/unarchiveSession"
 	MethodProviderListSubagents    = "provider/listSubagents"
 	MethodProviderCall             = "provider/call"
+	MethodProviderRateLimits       = "provider/rateLimits"
+	MethodProviderLogin            = "provider/login"
+	MethodProviderFinishLogin      = "provider/finishLogin"
+	MethodProviderCancelLogin      = "provider/cancelLogin"
+	MethodProviderLogout           = "provider/logout"
 	MethodSessionStart             = "session/start"
 	MethodSessionFork              = "session/fork"
 	MethodSessionSend              = "session/send"
 	MethodSessionWait              = "session/wait"
-	MethodSessionInfo              = "session/info"
 	MethodSessionState             = "session/state"
 	MethodSessionInterrupt         = "session/interrupt"
-	MethodSessionInterruptTurn     = "session/interruptTurn"
 	MethodSessionSetModel          = "session/setModel"
 	MethodSessionSetEffort         = "session/setEffort"
 	MethodSessionSetPermissionMode = "session/setPermissionMode"
 	MethodSessionSetTitle          = "session/setTitle"
+	MethodSessionSetGoal           = "session/setGoal"
 	MethodSessionCompact           = "session/compact"
 	MethodSessionRewind            = "session/rewind"
 	MethodSessionStopTask          = "session/stopTask"
 	MethodSessionRateLimits        = "session/rateLimits"
-	MethodSessionPendingRequests   = "session/pendingRequests"
 	MethodSessionCall              = "session/call"
+	MethodSessionRespond           = "session/respond"
 	MethodSessionClose             = "session/close"
-	MethodRequestRespond           = "request/respond"
 	NotificationSessionEvent       = "session/event"
 	NotificationSessionClosed      = "session/closed"
+	NotificationProviderEvent      = "provider/event"
 	NotificationToolCancel         = "tool/cancel"
 	RequestToolCall                = "tool/call"
 )
@@ -80,7 +86,7 @@ type InitializeParams struct {
 // UnmarshalJSON applies the protocol defaults to missing fields.
 func (x *InitializeParams) UnmarshalJSON(data []byte) error {
 	type plain InitializeParams
-	p := plain{ProtocolVersion: 1}
+	p := plain{ProtocolVersion: 2}
 	if err := json.Unmarshal(data, &p); err != nil {
 		return err
 	}
@@ -96,6 +102,7 @@ type InitializeResult struct {
 
 type ProviderInfo struct {
 	Name         string       `json:"name"`
+	Harness      string       `json:"harness"`
 	Capabilities Capabilities `json:"capabilities"`
 }
 
@@ -105,10 +112,9 @@ type Capabilities struct {
 	Images                 bool             `json:"images,omitempty"`
 	Steer                  bool             `json:"steer,omitempty"`
 	Queue                  bool             `json:"queue,omitempty"`
-	Interrupt              bool             `json:"interrupt,omitempty"`
-	InterruptTurn          bool             `json:"interrupt_turn,omitempty"`
 	SetModel               bool             `json:"set_model,omitempty"`
 	SetEffort              bool             `json:"set_effort,omitempty"`
+	SetPermissionMode      bool             `json:"set_permission_mode,omitempty"`
 	PermissionModes        []PermissionMode `json:"permission_modes,omitempty"`
 	PermissionPrompt       bool             `json:"permission_prompt,omitempty"`
 	UserQuestions          bool             `json:"user_questions,omitempty"`
@@ -119,26 +125,31 @@ type Capabilities struct {
 	Fork                   bool             `json:"fork,omitempty"`
 	ForkAtTurn             bool             `json:"fork_at_turn,omitempty"`
 	Rewind                 bool             `json:"rewind,omitempty"`
+	RewindFiles            bool             `json:"rewind_files,omitempty"`
 	Compact                bool             `json:"compact,omitempty"`
 	SetTitle               bool             `json:"set_title,omitempty"`
 	StopTask               bool             `json:"stop_task,omitempty"`
-	ReadRateLimits         bool             `json:"read_rate_limits,omitempty"`
+	SetGoal                bool             `json:"set_goal,omitempty"`
+	RateLimits             bool             `json:"rate_limits,omitempty"`
+	Call                   bool             `json:"call,omitempty"`
+	ContinueTurn           bool             `json:"continue_turn,omitempty"`
 	SystemPrompt           bool             `json:"system_prompt,omitempty"`
-	OutputSchema           bool             `json:"output_schema,omitempty"`
+	TurnOutputSchema       bool             `json:"turn_output_schema,omitempty"`
 	Plans                  bool             `json:"plans,omitempty"`
 	Tasks                  bool             `json:"tasks,omitempty"`
 	Subagents              bool             `json:"subagents,omitempty"`
 	CostReporting          bool             `json:"cost_reporting,omitempty"`
-	RateLimits             bool             `json:"rate_limits,omitempty"`
-	Hooks                  bool             `json:"hooks,omitempty"`
+	RateLimitEvents        bool             `json:"rate_limit_events,omitempty"`
+	HookEvents             bool             `json:"hook_events,omitempty"`
 	Goals                  bool             `json:"goals,omitempty"`
 	ToolOutputStream       bool             `json:"tool_output_stream,omitempty"`
 	PlanStream             bool             `json:"plan_stream,omitempty"`
 	RewindChangesSessionID bool             `json:"rewind_changes_session_id,omitempty"`
 	RequestsFromSubagents  bool             `json:"requests_from_subagents,omitempty"`
 	BackgroundTurns        bool             `json:"background_turns,omitempty"`
-	SteerInterruptsTools   bool             `json:"steer_interrupts_tools,omitempty"`
-	Dialogs                bool             `json:"dialogs,omitempty"`
+	SteerDuringCompaction  bool             `json:"steer_during_compaction,omitempty"`
+	ForkWhileRunning       bool             `json:"fork_while_running,omitempty"`
+	ForkSubagent           bool             `json:"fork_subagent,omitempty"`
 	NativeRequests         bool             `json:"native_requests,omitempty"`
 	Check                  bool             `json:"check,omitempty"`
 	ListModels             bool             `json:"list_models,omitempty"`
@@ -146,11 +157,22 @@ type Capabilities struct {
 	ReadHistory            bool             `json:"read_history,omitempty"`
 	DeleteSession          bool             `json:"delete_session,omitempty"`
 	ListSubagents          bool             `json:"list_subagents,omitempty"`
+	ArchiveSession         bool             `json:"archive_session,omitempty"`
+	Login                  bool             `json:"login,omitempty"`
 	ProviderCall           bool             `json:"provider_call,omitempty"`
 }
 
 type ProviderParams struct {
 	Provider string `json:"provider"`
+}
+
+type ListModelsParams struct {
+	Provider string            `json:"provider"`
+	Options  ListModelsOptions `json:"options,omitzero"`
+}
+
+type ListModelsOptions struct {
+	Cwd string `json:"cwd,omitempty"`
 }
 
 type ListSessionsParams struct {
@@ -159,9 +181,11 @@ type ListSessionsParams struct {
 }
 
 type ListSessionsOptions struct {
-	Cwd    string `json:"cwd,omitempty"`
-	Limit  int64  `json:"limit,omitempty"`
-	Offset int64  `json:"offset,omitempty"`
+	Cwd      string `json:"cwd,omitempty"`
+	Limit    int64  `json:"limit,omitempty"`
+	Offset   int64  `json:"offset,omitempty"`
+	Archived bool   `json:"archived,omitempty"`
+	Query    string `json:"query,omitempty"`
 }
 
 type ReadHistoryParams struct {
@@ -177,13 +201,7 @@ type ReadHistoryOptions struct {
 	Offset     int64  `json:"offset,omitempty"`
 }
 
-type DeleteSessionParams struct {
-	Provider  string `json:"provider"`
-	SessionID string `json:"session_id"`
-	Cwd       string `json:"cwd,omitempty"`
-}
-
-type ListSubagentsParams struct {
+type StoredSessionParams struct {
 	Provider  string `json:"provider"`
 	SessionID string `json:"session_id"`
 	Cwd       string `json:"cwd,omitempty"`
@@ -193,12 +211,40 @@ type ProviderCallParams struct {
 	Provider string          `json:"provider"`
 	Method   string          `json:"method"`
 	Params   json.RawMessage `json:"params,omitempty"`
+	Cwd      string          `json:"cwd,omitempty"`
+}
+
+type ProviderRateLimitsParams struct {
+	Provider string `json:"provider"`
+	Cwd      string `json:"cwd,omitempty"`
+}
+
+type LoginParams struct {
+	Provider string       `json:"provider"`
+	Options  LoginOptions `json:"options,omitzero"`
+}
+
+type LoginOptions struct {
+	Method    string `json:"method,omitempty"`
+	APIKey    string `json:"api_key,omitempty"`
+	PasteCode bool   `json:"paste_code,omitempty"`
+}
+
+type FinishLoginParams struct {
+	Provider string `json:"provider"`
+	LoginID  string `json:"login_id"`
+	Code     string `json:"code"`
+}
+
+type CancelLoginParams struct {
+	Provider string `json:"provider"`
+	LoginID  string `json:"login_id"`
 }
 
 type StartParams struct {
 	Provider string `json:"provider"`
 	Config   Config `json:"config,omitzero"`
-	Handle   string `json:"handle,omitempty"`
+	Session  string `json:"session,omitempty"`
 }
 
 type Config struct {
@@ -210,9 +256,9 @@ type Config struct {
 	AppendSystemPrompt    string               `json:"append_system_prompt,omitempty"`
 	OutputSchema          json.RawMessage      `json:"output_schema,omitempty"`
 	ResumeID              string               `json:"resume_id,omitempty"`
-	Fork                  bool                 `json:"fork,omitempty"`
-	ForkAtTurn            string               `json:"fork_at_turn,omitempty"`
-	SessionID             string               `json:"session_id,omitempty"`
+	Fork                  *Fork                `json:"fork,omitempty"`
+	NewSessionID          string               `json:"new_session_id,omitempty"`
+	ServiceTier           string               `json:"service_tier,omitempty"`
 	Ephemeral             bool                 `json:"ephemeral,omitempty"`
 	Title                 string               `json:"title,omitempty"`
 	McpServers            map[string]McpServer `json:"mcp_servers,omitempty"`
@@ -230,6 +276,11 @@ type Config struct {
 	ProviderOptions       json.RawMessage      `json:"provider_options,omitempty"`
 }
 
+type Fork struct {
+	ID     string `json:"id"`
+	AtTurn string `json:"at_turn,omitempty"`
+}
+
 type McpServer struct {
 	Transport        McpTransport      `json:"transport,omitempty"`
 	Command          string            `json:"command,omitempty"`
@@ -238,7 +289,8 @@ type McpServer struct {
 	Cwd              string            `json:"cwd,omitempty"`
 	URL              string            `json:"url,omitempty"`
 	Headers          map[string]string `json:"headers,omitempty"`
-	Enabled          *bool             `json:"enabled,omitempty"`
+	Disabled         bool              `json:"disabled,omitempty"`
+	Oauth            *McpOAuth         `json:"oauth,omitempty"`
 	ToolTimeoutMs    int64             `json:"tool_timeout_ms,omitempty"`
 	StartupTimeoutMs int64             `json:"startup_timeout_ms,omitempty"`
 	AlwaysLoad       bool              `json:"always_load,omitempty"`
@@ -254,10 +306,16 @@ const (
 	McpTransportSse   McpTransport = "sse"
 )
 
+type McpOAuth struct {
+	ClientID     string `json:"client_id"`
+	ClientSecret string `json:"client_secret,omitempty"`
+}
+
 type ToolDef struct {
 	Name          string          `json:"name"`
 	Description   string          `json:"description,omitempty"`
 	InputSchema   json.RawMessage `json:"input_schema,omitempty"`
+	OutputSchema  json.RawMessage `json:"output_schema,omitempty"`
 	ReadOnly      bool            `json:"read_only,omitempty"`
 	NeedsApproval bool            `json:"needs_approval,omitempty"`
 	Title         string          `json:"title,omitempty"`
@@ -268,9 +326,10 @@ type ToolDef struct {
 }
 
 type ForkParams struct {
-	Session string `json:"session"`
-	Config  Config `json:"config,omitzero"`
-	Handle  string `json:"handle,omitempty"`
+	Session    string `json:"session"`
+	Config     Config `json:"config,omitzero"`
+	AtTurn     string `json:"at_turn,omitempty"`
+	NewSession string `json:"new_session,omitempty"`
 }
 
 type StartResult struct {
@@ -280,40 +339,50 @@ type StartResult struct {
 }
 
 type SessionInfo struct {
-	ID             string            `json:"id,omitempty"`
-	Provider       string            `json:"provider,omitempty"`
-	Cwd            string            `json:"cwd,omitempty"`
-	Model          string            `json:"model,omitempty"`
-	Effort         Effort            `json:"effort,omitempty"`
-	PermissionMode PermissionMode    `json:"permission_mode,omitempty"`
-	Title          string            `json:"title,omitempty"`
-	Version        string            `json:"version,omitempty"`
-	Tools          []string          `json:"tools,omitempty"`
-	Commands       []SlashCommand    `json:"commands,omitempty"`
-	McpServers     []McpServerStatus `json:"mcp_servers,omitempty"`
-	ContextWindow  int64             `json:"context_window,omitempty"`
-	Raw            json.RawMessage   `json:"raw,omitempty"`
+	ID                 string            `json:"id,omitempty"`
+	Harness            string            `json:"harness,omitempty"`
+	Cwd                string            `json:"cwd,omitempty"`
+	Model              string            `json:"model,omitempty"`
+	Effort             Effort            `json:"effort,omitempty"`
+	PermissionMode     PermissionMode    `json:"permission_mode,omitempty"`
+	Title              string            `json:"title,omitempty"`
+	Version            string            `json:"version,omitempty"`
+	Tools              []string          `json:"tools,omitempty"`
+	Commands           []SlashCommand    `json:"commands,omitempty"`
+	McpServers         []McpServerStatus `json:"mcp_servers,omitempty"`
+	Pid                int64             `json:"pid,omitempty"`
+	NativeCapabilities []string          `json:"native_capabilities,omitempty"`
+	Raw                json.RawMessage   `json:"raw,omitempty"`
 }
 
 type SlashCommand struct {
-	Name         string `json:"name,omitempty"`
-	Description  string `json:"description,omitempty"`
-	ArgumentHint string `json:"argument_hint,omitempty"`
-	Kind         string `json:"kind,omitempty"`
-	Path         string `json:"path,omitempty"`
-	Scope        string `json:"scope,omitempty"`
+	Name         string           `json:"name,omitempty"`
+	Description  string           `json:"description,omitempty"`
+	ArgumentHint string           `json:"argument_hint,omitempty"`
+	Kind         SlashCommandKind `json:"kind,omitempty"`
+	Path         string           `json:"path,omitempty"`
+	Scope        string           `json:"scope,omitempty"`
 }
 
 // UnmarshalJSON applies the protocol defaults to missing fields.
 func (x *SlashCommand) UnmarshalJSON(data []byte) error {
 	type plain SlashCommand
-	p := plain{Kind: "command"}
+	p := plain{Kind: SlashCommandKindCommand}
 	if err := json.Unmarshal(data, &p); err != nil {
 		return err
 	}
 	*x = SlashCommand(p)
 	return nil
 }
+
+type SlashCommandKind string
+
+const (
+	SlashCommandKindCommand   SlashCommandKind = "command"
+	SlashCommandKindSkill     SlashCommandKind = "skill"
+	SlashCommandKindPrompt    SlashCommandKind = "prompt"
+	SlashCommandKindExtension SlashCommandKind = "extension"
+)
 
 type McpServerStatus struct {
 	Name   string `json:"name,omitempty"`
@@ -345,10 +414,11 @@ func (x *SendParams) UnmarshalJSON(data []byte) error {
 type Input struct {
 	Text            string          `json:"text,omitempty"`
 	Parts           []Part          `json:"parts,omitempty"`
-	ClientID        string          `json:"client_id,omitempty"`
+	TurnID          string          `json:"turn_id,omitempty"`
 	Delivery        Delivery        `json:"delivery,omitempty"`
 	Model           string          `json:"model,omitempty"`
 	Effort          Effort          `json:"effort,omitempty"`
+	ServiceTier     string          `json:"service_tier,omitempty"`
 	OutputSchema    json.RawMessage `json:"output_schema,omitempty"`
 	ProviderOptions json.RawMessage `json:"provider_options,omitempty"`
 }
@@ -413,14 +483,45 @@ type WaitParams struct {
 	TimeoutMs int64  `json:"timeout_ms,omitempty"`
 }
 
+type InterruptParams struct {
+	Session string `json:"session"`
+	TurnID  string `json:"turn_id,omitempty"`
+}
+
 type TurnParams struct {
 	Session string `json:"session"`
 	TurnID  string `json:"turn_id"`
 }
 
-type ValueParams struct {
+type SetModelParams struct {
 	Session string `json:"session"`
-	Value   string `json:"value"`
+	Model   string `json:"model"`
+}
+
+type SetEffortParams struct {
+	Session string `json:"session"`
+	Effort  Effort `json:"effort"`
+}
+
+type SetPermissionModeParams struct {
+	Session string `json:"session"`
+	Mode    string `json:"mode"`
+}
+
+type SetTitleParams struct {
+	Session string `json:"session"`
+	Title   string `json:"title"`
+}
+
+type SetGoalParams struct {
+	Session string      `json:"session"`
+	Goal    *GoalUpdate `json:"goal,omitempty"`
+}
+
+type GoalUpdate struct {
+	Objective   string `json:"objective,omitempty"`
+	Status      string `json:"status,omitempty"`
+	TokenBudget int64  `json:"token_budget,omitempty"`
 }
 
 type CompactParams struct {
@@ -440,115 +541,9 @@ type CallParams struct {
 }
 
 type RespondParams struct {
-	Session     string               `json:"session"`
-	RequestID   string               `json:"request_id"`
-	Permission  *PermissionResponse  `json:"permission,omitempty"`
-	UserInput   *UserInputResponse   `json:"user_input,omitempty"`
-	Elicitation *ElicitationResponse `json:"elicitation,omitempty"`
-	Dialog      *DialogResponse      `json:"dialog,omitempty"`
-	Native      *NativeResponse      `json:"native,omitempty"`
-}
-
-type PermissionResponse struct {
-	Decision     PermissionDecision `json:"decision,omitempty"`
-	Message      string             `json:"message,omitempty"`
-	UpdatedInput json.RawMessage    `json:"updated_input,omitempty"`
-	Native       json.RawMessage    `json:"native,omitempty"`
-}
-
-// UnmarshalJSON applies the protocol defaults to missing fields.
-func (x *PermissionResponse) UnmarshalJSON(data []byte) error {
-	type plain PermissionResponse
-	p := plain{Decision: PermissionDecisionDeny}
-	if err := json.Unmarshal(data, &p); err != nil {
-		return err
-	}
-	*x = PermissionResponse(p)
-	return nil
-}
-
-type PermissionDecision string
-
-const (
-	PermissionDecisionAllow        PermissionDecision = "allow"
-	PermissionDecisionAllowSession PermissionDecision = "allow_session"
-	PermissionDecisionAllowAlways  PermissionDecision = "allow_always"
-	PermissionDecisionDeny         PermissionDecision = "deny"
-	PermissionDecisionCancel       PermissionDecision = "cancel"
-)
-
-type UserInputResponse struct {
-	Answers   map[string][]string `json:"answers,omitempty"`
-	Cancelled bool                `json:"cancelled,omitempty"`
-}
-
-type ElicitationResponse struct {
-	Action  ElicitationResponseAction `json:"action,omitempty"`
-	Content json.RawMessage           `json:"content,omitempty"`
-	McpMeta json.RawMessage           `json:"mcp_meta,omitempty"`
-}
-
-// UnmarshalJSON applies the protocol defaults to missing fields.
-func (x *ElicitationResponse) UnmarshalJSON(data []byte) error {
-	type plain ElicitationResponse
-	p := plain{Action: ElicitationResponseActionDecline}
-	if err := json.Unmarshal(data, &p); err != nil {
-		return err
-	}
-	*x = ElicitationResponse(p)
-	return nil
-}
-
-type ElicitationResponseAction string
-
-const (
-	ElicitationResponseActionAccept  ElicitationResponseAction = "accept"
-	ElicitationResponseActionDecline ElicitationResponseAction = "decline"
-	ElicitationResponseActionCancel  ElicitationResponseAction = "cancel"
-)
-
-type DialogResponse struct {
-	Behavior DialogResponseBehavior `json:"behavior,omitempty"`
-	Result   json.RawMessage        `json:"result,omitempty"`
-}
-
-// UnmarshalJSON applies the protocol defaults to missing fields.
-func (x *DialogResponse) UnmarshalJSON(data []byte) error {
-	type plain DialogResponse
-	p := plain{Behavior: DialogResponseBehaviorCancelled}
-	if err := json.Unmarshal(data, &p); err != nil {
-		return err
-	}
-	*x = DialogResponse(p)
-	return nil
-}
-
-type DialogResponseBehavior string
-
-const (
-	DialogResponseBehaviorCompleted DialogResponseBehavior = "completed"
-	DialogResponseBehaviorCancelled DialogResponseBehavior = "cancelled"
-)
-
-type NativeResponse struct {
-	Result json.RawMessage      `json:"result,omitempty"`
-	Error  *NativeResponseError `json:"error,omitempty"`
-}
-
-type NativeResponseError struct {
-	Code    int64  `json:"code,omitempty"`
-	Message string `json:"message,omitempty"`
-}
-
-// UnmarshalJSON applies the protocol defaults to missing fields.
-func (x *NativeResponseError) UnmarshalJSON(data []byte) error {
-	type plain NativeResponseError
-	p := plain{Code: -32603}
-	if err := json.Unmarshal(data, &p); err != nil {
-		return err
-	}
-	*x = NativeResponseError(p)
-	return nil
+	Session   string          `json:"session"`
+	RequestID string          `json:"request_id"`
+	Response  json.RawMessage `json:"response"`
 }
 
 type EventNotification struct {
@@ -565,10 +560,10 @@ type Event struct {
 }
 
 type EventMeta struct {
-	Provider  string          `json:"provider,omitempty"`
 	SessionID string          `json:"session_id,omitempty"`
 	TurnID    string          `json:"turn_id,omitempty"`
 	TimeMs    int64           `json:"time_ms,omitempty"`
+	Seq       int64           `json:"seq,omitempty"`
 	Raw       json.RawMessage `json:"raw,omitempty"`
 }
 
@@ -597,12 +592,12 @@ const (
 	EventTypePermissionRequest  EventType = "permission_request"
 	EventTypeUserInputRequest   EventType = "user_input_request"
 	EventTypeElicitationRequest EventType = "elicitation_request"
-	EventTypeDialogRequest      EventType = "dialog_request"
 	EventTypeNativeRequest      EventType = "native_request"
 	EventTypeRequestResolved    EventType = "request_resolved"
 	EventTypeRateLimitUpdated   EventType = "rate_limit_updated"
 	EventTypeHookRun            EventType = "hook_run"
 	EventTypeGoalUpdated        EventType = "goal_updated"
+	EventTypeAuthUpdated        EventType = "auth_updated"
 	EventTypeConversationReset  EventType = "conversation_reset"
 	EventTypeSessionIDChanged   EventType = "session_id_changed"
 	EventTypeItemsRemoved       EventType = "items_removed"
@@ -638,12 +633,12 @@ func (Notice) EventType() EventType             { return EventTypeNotice }
 func (PermissionRequest) EventType() EventType  { return EventTypePermissionRequest }
 func (UserInputRequest) EventType() EventType   { return EventTypeUserInputRequest }
 func (ElicitationRequest) EventType() EventType { return EventTypeElicitationRequest }
-func (DialogRequest) EventType() EventType      { return EventTypeDialogRequest }
 func (NativeRequest) EventType() EventType      { return EventTypeNativeRequest }
 func (RequestResolved) EventType() EventType    { return EventTypeRequestResolved }
 func (RateLimitUpdated) EventType() EventType   { return EventTypeRateLimitUpdated }
 func (HookRun) EventType() EventType            { return EventTypeHookRun }
 func (GoalUpdated) EventType() EventType        { return EventTypeGoalUpdated }
+func (AuthUpdated) EventType() EventType        { return EventTypeAuthUpdated }
 func (ConversationReset) EventType() EventType  { return EventTypeConversationReset }
 func (SessionIdChanged) EventType() EventType   { return EventTypeSessionIDChanged }
 func (ItemsRemoved) EventType() EventType       { return EventTypeItemsRemoved }
@@ -791,10 +786,6 @@ func decodeEventPayload(t EventType, data []byte) (EventPayload, error) {
 		var p ElicitationRequest
 		err := json.Unmarshal(data, &p)
 		return p, err
-	case EventTypeDialogRequest:
-		var p DialogRequest
-		err := json.Unmarshal(data, &p)
-		return p, err
 	case EventTypeNativeRequest:
 		var p NativeRequest
 		err := json.Unmarshal(data, &p)
@@ -813,6 +804,10 @@ func decodeEventPayload(t EventType, data []byte) (EventPayload, error) {
 		return p, err
 	case EventTypeGoalUpdated:
 		var p GoalUpdated
+		err := json.Unmarshal(data, &p)
+		return p, err
+	case EventTypeAuthUpdated:
+		var p AuthUpdated
 		err := json.Unmarshal(data, &p)
 		return p, err
 	case EventTypeConversationReset:
@@ -869,7 +864,7 @@ const (
 type TurnStarted struct {
 	NativeTurnID string `json:"native_turn_id,omitempty"`
 	Origin       string `json:"origin,omitempty"`
-	ClientID     string `json:"client_id,omitempty"`
+	JoinedTurnID string `json:"joined_turn_id,omitempty"`
 }
 
 type TurnCompleted struct {
@@ -895,6 +890,8 @@ type TurnResult struct {
 	StructuredOutput json.RawMessage `json:"structured_output,omitempty"`
 	Usage            Usage           `json:"usage,omitzero"`
 	DurationMs       int64           `json:"duration_ms,omitempty"`
+	FirstTokenMs     int64           `json:"first_token_ms,omitempty"`
+	APIDurationMs    int64           `json:"api_duration_ms,omitempty"`
 	Steps            int64           `json:"steps,omitempty"`
 	StopReason       string          `json:"stop_reason,omitempty"`
 	Error            *ErrorInfo      `json:"error,omitempty"`
@@ -932,6 +929,7 @@ type Usage struct {
 	CostUSD          float64 `json:"cost_usd,omitempty"`
 	ContextWindow    int64   `json:"context_window,omitempty"`
 	ContextTokens    int64   `json:"context_tokens,omitempty"`
+	CacheExpiresAtMs int64   `json:"cache_expires_at_ms,omitempty"`
 }
 
 type ErrorInfo struct {
@@ -978,18 +976,20 @@ const (
 )
 
 type Item struct {
-	ID         string          `json:"id,omitempty"`
-	Kind       ItemKind        `json:"kind,omitempty"`
-	Status     ItemStatus      `json:"status,omitempty"`
-	ParentID   string          `json:"parent_id,omitempty"`
-	SubagentID string          `json:"subagent_id,omitempty"`
-	Text       string          `json:"text,omitempty"`
-	Tool       *ToolCall       `json:"tool,omitempty"`
-	TurnID     string          `json:"turn_id,omitempty"`
-	TimeMs     int64           `json:"time_ms,omitempty"`
-	ClientID   string          `json:"client_id,omitempty"`
-	Synthetic  bool            `json:"synthetic,omitempty"`
-	Raw        json.RawMessage `json:"raw,omitempty"`
+	ID            string          `json:"id,omitempty"`
+	Kind          ItemKind        `json:"kind,omitempty"`
+	Status        ItemStatus      `json:"status,omitempty"`
+	ParentID      string          `json:"parent_id,omitempty"`
+	SubagentID    string          `json:"subagent_id,omitempty"`
+	Text          string          `json:"text,omitempty"`
+	Tool          *ToolCall       `json:"tool,omitempty"`
+	TurnID        string          `json:"turn_id,omitempty"`
+	StartedAtMs   int64           `json:"started_at_ms,omitempty"`
+	CompletedAtMs int64           `json:"completed_at_ms,omitempty"`
+	Usage         *Usage          `json:"usage,omitempty"`
+	InputTurnID   string          `json:"input_turn_id,omitempty"`
+	Synthetic     bool            `json:"synthetic,omitempty"`
+	Raw           json.RawMessage `json:"raw,omitempty"`
 }
 
 // UnmarshalJSON applies the protocol defaults to missing fields.
@@ -1107,6 +1107,7 @@ type Image struct {
 	Data      string `json:"data,omitempty"`
 	URL       string `json:"url,omitempty"`
 	Path      string `json:"path,omitempty"`
+	FileID    string `json:"file_id,omitempty"`
 }
 
 type ItemStarted struct {
@@ -1228,23 +1229,23 @@ func (x *TaskUpdated) UnmarshalJSON(data []byte) error {
 }
 
 type Task struct {
-	ID          string     `json:"id,omitempty"`
-	Kind        TaskKind   `json:"kind,omitempty"`
-	NativeKind  string     `json:"native_kind,omitempty"`
-	Status      TaskStatus `json:"status,omitempty"`
-	Description string     `json:"description,omitempty"`
-	Summary     string     `json:"summary,omitempty"`
-	Output      string     `json:"output,omitempty"`
-	Error       string     `json:"error,omitempty"`
-	ToolCallID  string     `json:"tool_call_id,omitempty"`
-	ParentID    string     `json:"parent_id,omitempty"`
-	Subagent    *Subagent  `json:"subagent,omitempty"`
-	ToolUses    int64      `json:"tool_uses,omitempty"`
-	LastTool    string     `json:"last_tool,omitempty"`
-	DurationMs  int64      `json:"duration_ms,omitempty"`
-	Usage       *Usage     `json:"usage,omitempty"`
-	Workflow    *Workflow  `json:"workflow,omitempty"`
-	Hidden      bool       `json:"hidden,omitempty"`
+	ID           string     `json:"id,omitempty"`
+	Kind         TaskKind   `json:"kind,omitempty"`
+	NativeKind   string     `json:"native_kind,omitempty"`
+	Status       TaskStatus `json:"status,omitempty"`
+	Description  string     `json:"description,omitempty"`
+	Summary      string     `json:"summary,omitempty"`
+	Output       string     `json:"output,omitempty"`
+	Error        string     `json:"error,omitempty"`
+	ToolCallID   string     `json:"tool_call_id,omitempty"`
+	ParentTaskID string     `json:"parent_task_id,omitempty"`
+	Subagent     *Subagent  `json:"subagent,omitempty"`
+	ToolUses     int64      `json:"tool_uses,omitempty"`
+	LastTool     string     `json:"last_tool,omitempty"`
+	DurationMs   int64      `json:"duration_ms,omitempty"`
+	Usage        *Usage     `json:"usage,omitempty"`
+	Workflow     *Workflow  `json:"workflow,omitempty"`
+	Hidden       bool       `json:"hidden,omitempty"`
 }
 
 // UnmarshalJSON applies the protocol defaults to missing fields.
@@ -1288,27 +1289,11 @@ type Subagent struct {
 
 type Workflow struct {
 	Phases []WorkflowPhase `json:"phases,omitempty"`
-	Agents []WorkflowAgent `json:"agents,omitempty"`
 }
 
 type WorkflowPhase struct {
 	Index int64  `json:"index,omitempty"`
 	Title string `json:"title,omitempty"`
-}
-
-type WorkflowAgent struct {
-	Index      int64  `json:"index,omitempty"`
-	Phase      int64  `json:"phase,omitempty"`
-	Label      string `json:"label,omitempty"`
-	State      string `json:"state,omitempty"`
-	AgentID    string `json:"agent_id,omitempty"`
-	Model      string `json:"model,omitempty"`
-	Attempt    int64  `json:"attempt,omitempty"`
-	Tokens     int64  `json:"tokens,omitempty"`
-	ToolCalls  int64  `json:"tool_calls,omitempty"`
-	DurationMs int64  `json:"duration_ms,omitempty"`
-	Prompt     string `json:"prompt,omitempty"`
-	Result     string `json:"result,omitempty"`
 }
 
 type Compaction struct {
@@ -1331,9 +1316,10 @@ type Retry struct {
 }
 
 type Notice struct {
-	Level   NoticeLevel `json:"level,omitempty"`
-	Code    string      `json:"code,omitempty"`
-	Message string      `json:"message,omitempty"`
+	Level   NoticeLevel     `json:"level,omitempty"`
+	Code    string          `json:"code,omitempty"`
+	Message string          `json:"message,omitempty"`
+	Data    json.RawMessage `json:"data,omitempty"`
 }
 
 // UnmarshalJSON applies the protocol defaults to missing fields.
@@ -1371,6 +1357,10 @@ type PermissionRequest struct {
 	Plan        string               `json:"plan,omitempty"`
 	Decisions   []PermissionDecision `json:"decisions,omitempty"`
 	SubagentID  string               `json:"subagent_id,omitempty"`
+	Unchecked   bool                 `json:"unchecked,omitempty"`
+	ReasonKind  string               `json:"reason_kind,omitempty"`
+	MatchedRule string               `json:"matched_rule,omitempty"`
+	NeedsUser   bool                 `json:"needs_user,omitempty"`
 }
 
 // UnmarshalJSON applies the protocol defaults to missing fields.
@@ -1394,13 +1384,23 @@ const (
 	PermissionKindPlanApproval PermissionKind = "plan_approval"
 )
 
+type PermissionDecision string
+
+const (
+	PermissionDecisionAllow        PermissionDecision = "allow"
+	PermissionDecisionAllowSession PermissionDecision = "allow_session"
+	PermissionDecisionAllowAlways  PermissionDecision = "allow_always"
+	PermissionDecisionDeny         PermissionDecision = "deny"
+	PermissionDecisionCancel       PermissionDecision = "cancel"
+)
+
 type UserInputRequest struct {
-	ID         string     `json:"id,omitempty"`
-	Title      string     `json:"title,omitempty"`
-	Questions  []Question `json:"questions,omitempty"`
-	ToolCallID string     `json:"tool_call_id,omitempty"`
-	IsAsync    bool       `json:"is_async,omitempty"`
-	SubagentID string     `json:"subagent_id,omitempty"`
+	ID          string     `json:"id,omitempty"`
+	Title       string     `json:"title,omitempty"`
+	Questions   []Question `json:"questions,omitempty"`
+	ToolCallID  string     `json:"tool_call_id,omitempty"`
+	NonBlocking bool       `json:"non_blocking,omitempty"`
+	SubagentID  string     `json:"subagent_id,omitempty"`
 }
 
 type Question struct {
@@ -1423,23 +1423,23 @@ type QuestionOption struct {
 }
 
 type ElicitationRequest struct {
-	ID            string          `json:"id,omitempty"`
-	Server        string          `json:"server,omitempty"`
-	Message       string          `json:"message,omitempty"`
-	Mode          string          `json:"mode,omitempty"`
-	Schema        json.RawMessage `json:"schema,omitempty"`
-	URL           string          `json:"url,omitempty"`
-	ElicitationID string          `json:"elicitation_id,omitempty"`
-	McpMeta       json.RawMessage `json:"mcp_meta,omitempty"`
-	Title         string          `json:"title,omitempty"`
-	Description   string          `json:"description,omitempty"`
-	SubagentID    string          `json:"subagent_id,omitempty"`
+	ID            string                 `json:"id,omitempty"`
+	Server        string                 `json:"server,omitempty"`
+	Message       string                 `json:"message,omitempty"`
+	Mode          ElicitationRequestMode `json:"mode,omitempty"`
+	Schema        json.RawMessage        `json:"schema,omitempty"`
+	URL           string                 `json:"url,omitempty"`
+	ElicitationID string                 `json:"elicitation_id,omitempty"`
+	McpMeta       json.RawMessage        `json:"mcp_meta,omitempty"`
+	Title         string                 `json:"title,omitempty"`
+	Description   string                 `json:"description,omitempty"`
+	SubagentID    string                 `json:"subagent_id,omitempty"`
 }
 
 // UnmarshalJSON applies the protocol defaults to missing fields.
 func (x *ElicitationRequest) UnmarshalJSON(data []byte) error {
 	type plain ElicitationRequest
-	p := plain{Mode: "form"}
+	p := plain{Mode: ElicitationRequestModeForm}
 	if err := json.Unmarshal(data, &p); err != nil {
 		return err
 	}
@@ -1447,13 +1447,12 @@ func (x *ElicitationRequest) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-type DialogRequest struct {
-	ID         string          `json:"id,omitempty"`
-	Kind       string          `json:"kind,omitempty"`
-	Data       json.RawMessage `json:"data,omitempty"`
-	ToolUseID  string          `json:"tool_use_id,omitempty"`
-	SubagentID string          `json:"subagent_id,omitempty"`
-}
+type ElicitationRequestMode string
+
+const (
+	ElicitationRequestModeForm ElicitationRequestMode = "form"
+	ElicitationRequestModeURL  ElicitationRequestMode = "url"
+)
 
 type NativeRequest struct {
 	ID         string          `json:"id,omitempty"`
@@ -1474,7 +1473,6 @@ const (
 	RequestKindPermission  RequestKind = "permission"
 	RequestKindUserInput   RequestKind = "user_input"
 	RequestKindElicitation RequestKind = "elicitation"
-	RequestKindDialog      RequestKind = "dialog"
 	RequestKindNative      RequestKind = "native"
 )
 
@@ -1527,7 +1525,7 @@ type HookRun struct {
 	Done    bool        `json:"done,omitempty"`
 	Status  string      `json:"status,omitempty"`
 	Outcome HookOutcome `json:"outcome,omitempty"`
-	Output  string      `json:"output,omitempty"`
+	Entries []HookEntry `json:"entries,omitempty"`
 }
 
 // UnmarshalJSON applies the protocol defaults to missing fields.
@@ -1550,6 +1548,33 @@ const (
 	HookOutcomeBlocked   HookOutcome = "blocked"
 )
 
+type HookEntry struct {
+	Kind HookEntryKind `json:"kind,omitempty"`
+	Text string        `json:"text,omitempty"`
+}
+
+// UnmarshalJSON applies the protocol defaults to missing fields.
+func (x *HookEntry) UnmarshalJSON(data []byte) error {
+	type plain HookEntry
+	p := plain{Kind: HookEntryKindOther}
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	*x = HookEntry(p)
+	return nil
+}
+
+type HookEntryKind string
+
+const (
+	HookEntryKindWarning  HookEntryKind = "warning"
+	HookEntryKindStop     HookEntryKind = "stop"
+	HookEntryKindFeedback HookEntryKind = "feedback"
+	HookEntryKindContext  HookEntryKind = "context"
+	HookEntryKindError    HookEntryKind = "error"
+	HookEntryKindOther    HookEntryKind = "other"
+)
+
 type GoalUpdated struct {
 	Goal *Goal `json:"goal,omitempty"`
 }
@@ -1563,9 +1588,23 @@ type Goal struct {
 	TimeUsedMs  int64  `json:"time_used_ms,omitempty"`
 }
 
+type AuthUpdated struct {
+	LoginID string      `json:"login_id,omitempty"`
+	Ok      bool        `json:"ok,omitempty"`
+	Error   string      `json:"error,omitempty"`
+	Auth    *AuthStatus `json:"auth,omitempty"`
+}
+
+type AuthStatus struct {
+	Authenticated bool            `json:"authenticated,omitempty"`
+	Method        string          `json:"method,omitempty"`
+	Email         string          `json:"email,omitempty"`
+	Plan          string          `json:"plan,omitempty"`
+	Raw           json.RawMessage `json:"raw,omitempty"`
+}
+
 type ConversationReset struct {
-	Trigger      string `json:"trigger,omitempty"`
-	NewSessionID string `json:"new_session_id,omitempty"`
+	Trigger string `json:"trigger,omitempty"`
 }
 
 type SessionIdChanged struct {
@@ -1623,6 +1662,11 @@ type ClosedNotification struct {
 	Error   *ErrorInfo `json:"error,omitempty"`
 }
 
+type ProviderEventNotification struct {
+	Provider string `json:"provider"`
+	Event    Event  `json:"event"`
+}
+
 type ToolCallParams struct {
 	Session string          `json:"session"`
 	Call    ToolCallRequest `json:"call"`
@@ -1636,9 +1680,9 @@ type ToolCallRequest struct {
 }
 
 type ToolResult struct {
-	Content    []ToolContent   `json:"content,omitempty"`
-	IsError    bool            `json:"is_error,omitempty"`
-	Structured json.RawMessage `json:"structured,omitempty"`
+	Content           []ToolContent   `json:"content,omitempty"`
+	IsError           bool            `json:"is_error,omitempty"`
+	StructuredContent json.RawMessage `json:"structured_content,omitempty"`
 }
 
 type ToolContent struct {
@@ -1665,6 +1709,85 @@ const (
 	ToolContentTypeText  ToolContentType = "text"
 	ToolContentTypeImage ToolContentType = "image"
 )
+
+type PermissionResponse struct {
+	Decision     PermissionDecision `json:"decision,omitempty"`
+	Message      string             `json:"message,omitempty"`
+	UpdatedInput json.RawMessage    `json:"updated_input,omitempty"`
+	Native       json.RawMessage    `json:"native,omitempty"`
+	Automatic    bool               `json:"automatic,omitempty"`
+}
+
+// UnmarshalJSON applies the protocol defaults to missing fields.
+func (x *PermissionResponse) UnmarshalJSON(data []byte) error {
+	type plain PermissionResponse
+	p := plain{Decision: PermissionDecisionDeny}
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	*x = PermissionResponse(p)
+	return nil
+}
+
+type UserInputResponse struct {
+	Answers    map[string][]string         `json:"answers,omitempty"`
+	Unanswered map[string]UnansweredReason `json:"unanswered,omitempty"`
+	Cancelled  bool                        `json:"cancelled,omitempty"`
+}
+
+type UnansweredReason string
+
+const (
+	UnansweredReasonSkipped       UnansweredReason = "skipped"
+	UnansweredReasonRepliedInChat UnansweredReason = "replied_in_chat"
+	UnansweredReasonDismissed     UnansweredReason = "dismissed"
+)
+
+type ElicitationResponse struct {
+	Action  ElicitationResponseAction `json:"action,omitempty"`
+	Content json.RawMessage           `json:"content,omitempty"`
+	McpMeta json.RawMessage           `json:"mcp_meta,omitempty"`
+}
+
+// UnmarshalJSON applies the protocol defaults to missing fields.
+func (x *ElicitationResponse) UnmarshalJSON(data []byte) error {
+	type plain ElicitationResponse
+	p := plain{Action: ElicitationResponseActionDecline}
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	*x = ElicitationResponse(p)
+	return nil
+}
+
+type ElicitationResponseAction string
+
+const (
+	ElicitationResponseActionAccept  ElicitationResponseAction = "accept"
+	ElicitationResponseActionDecline ElicitationResponseAction = "decline"
+	ElicitationResponseActionCancel  ElicitationResponseAction = "cancel"
+)
+
+type NativeResponse struct {
+	Result json.RawMessage      `json:"result,omitempty"`
+	Error  *NativeResponseError `json:"error,omitempty"`
+}
+
+type NativeResponseError struct {
+	Code    int64  `json:"code,omitempty"`
+	Message string `json:"message,omitempty"`
+}
+
+// UnmarshalJSON applies the protocol defaults to missing fields.
+func (x *NativeResponseError) UnmarshalJSON(data []byte) error {
+	type plain NativeResponseError
+	p := plain{Code: -32603}
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	*x = NativeResponseError(p)
+	return nil
+}
 
 type ClaudeOptions struct {
 	Path             string            `json:"path,omitempty"`
@@ -1834,25 +1957,18 @@ type PiSessionOptions struct {
 }
 
 type ProviderStatus struct {
-	Installed bool        `json:"installed,omitempty"`
-	Version   string      `json:"version,omitempty"`
-	Auth      *AuthStatus `json:"auth,omitempty"`
-	Error     *ErrorInfo  `json:"error,omitempty"`
-}
-
-type AuthStatus struct {
-	Authenticated bool            `json:"authenticated,omitempty"`
-	Method        string          `json:"method,omitempty"`
-	Email         string          `json:"email,omitempty"`
-	Plan          string          `json:"plan,omitempty"`
-	Raw           json.RawMessage `json:"raw,omitempty"`
+	Installed  bool        `json:"installed,omitempty"`
+	Executable string      `json:"executable,omitempty"`
+	Version    string      `json:"version,omitempty"`
+	Auth       *AuthStatus `json:"auth,omitempty"`
+	Error      *ErrorInfo  `json:"error,omitempty"`
 }
 
 type Model struct {
 	ID                 string          `json:"id,omitempty"`
 	DisplayName        string          `json:"display_name,omitempty"`
 	Description        string          `json:"description,omitempty"`
-	Provider           string          `json:"provider,omitempty"`
+	Vendor             string          `json:"vendor,omitempty"`
 	IsDefault          bool            `json:"is_default,omitempty"`
 	ResolvedID         string          `json:"resolved_id,omitempty"`
 	Efforts            []Effort        `json:"efforts,omitempty"`
@@ -1866,7 +1982,7 @@ type Model struct {
 
 type SessionSummary struct {
 	ID          string          `json:"id,omitempty"`
-	Provider    string          `json:"provider,omitempty"`
+	Harness     string          `json:"harness,omitempty"`
 	Title       string          `json:"title,omitempty"`
 	Cwd         string          `json:"cwd,omitempty"`
 	CreatedAtMs int64           `json:"created_at_ms,omitempty"`
@@ -1876,7 +1992,15 @@ type SessionSummary struct {
 	Effort      Effort          `json:"effort,omitempty"`
 	FirstPrompt string          `json:"first_prompt,omitempty"`
 	LastPrompt  string          `json:"last_prompt,omitempty"`
+	Archived    bool            `json:"archived,omitempty"`
 	Raw         json.RawMessage `json:"raw,omitempty"`
+}
+
+type LoginStart struct {
+	LoginID   string `json:"login_id,omitempty"`
+	URL       string `json:"url,omitempty"`
+	UserCode  string `json:"user_code,omitempty"`
+	NeedsCode bool   `json:"needs_code,omitempty"`
 }
 
 type SessionState struct {
@@ -1888,6 +2012,9 @@ type SessionState struct {
 	Usage           Usage         `json:"usage,omitzero"`
 	Info            SessionInfo   `json:"info,omitzero"`
 	BackgroundWork  bool          `json:"background_work,omitempty"`
+	Seq             int64         `json:"seq,omitempty"`
+	Items           []Item        `json:"items,omitempty"`
+	Capabilities    Capabilities  `json:"capabilities,omitzero"`
 }
 
 // UnmarshalJSON applies the protocol defaults to missing fields.

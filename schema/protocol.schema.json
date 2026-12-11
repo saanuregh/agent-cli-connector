@@ -21,7 +21,7 @@
     },
     "provider/listModels": {
       "params": {
-        "$ref": "#/$defs/ProviderParams"
+        "$ref": "#/$defs/ListModelsParams"
       },
       "result": {
         "type": "array",
@@ -54,7 +54,23 @@
     },
     "provider/deleteSession": {
       "params": {
-        "$ref": "#/$defs/DeleteSessionParams"
+        "$ref": "#/$defs/StoredSessionParams"
+      },
+      "result": {
+        "type": "null"
+      }
+    },
+    "provider/archiveSession": {
+      "params": {
+        "$ref": "#/$defs/StoredSessionParams"
+      },
+      "result": {
+        "type": "null"
+      }
+    },
+    "provider/unarchiveSession": {
+      "params": {
+        "$ref": "#/$defs/StoredSessionParams"
       },
       "result": {
         "type": "null"
@@ -62,7 +78,7 @@
     },
     "provider/listSubagents": {
       "params": {
-        "$ref": "#/$defs/ListSubagentsParams"
+        "$ref": "#/$defs/StoredSessionParams"
       },
       "result": {
         "type": "array",
@@ -76,6 +92,49 @@
         "$ref": "#/$defs/ProviderCallParams"
       },
       "result": {}
+    },
+    "provider/rateLimits": {
+      "params": {
+        "$ref": "#/$defs/ProviderRateLimitsParams"
+      },
+      "result": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/RateLimit"
+        }
+      }
+    },
+    "provider/login": {
+      "params": {
+        "$ref": "#/$defs/LoginParams"
+      },
+      "result": {
+        "$ref": "#/$defs/LoginStart"
+      }
+    },
+    "provider/finishLogin": {
+      "params": {
+        "$ref": "#/$defs/FinishLoginParams"
+      },
+      "result": {
+        "type": "null"
+      }
+    },
+    "provider/cancelLogin": {
+      "params": {
+        "$ref": "#/$defs/CancelLoginParams"
+      },
+      "result": {
+        "type": "null"
+      }
+    },
+    "provider/logout": {
+      "params": {
+        "$ref": "#/$defs/ProviderParams"
+      },
+      "result": {
+        "type": "null"
+      }
     },
     "session/start": {
       "params": {
@@ -109,14 +168,6 @@
         "$ref": "#/$defs/TurnResult"
       }
     },
-    "session/info": {
-      "params": {
-        "$ref": "#/$defs/SessionParams"
-      },
-      "result": {
-        "$ref": "#/$defs/SessionInfo"
-      }
-    },
     "session/state": {
       "params": {
         "$ref": "#/$defs/SessionParams"
@@ -127,15 +178,7 @@
     },
     "session/interrupt": {
       "params": {
-        "$ref": "#/$defs/SessionParams"
-      },
-      "result": {
-        "type": "null"
-      }
-    },
-    "session/interruptTurn": {
-      "params": {
-        "$ref": "#/$defs/TurnParams"
+        "$ref": "#/$defs/InterruptParams"
       },
       "result": {
         "type": "null"
@@ -143,7 +186,7 @@
     },
     "session/setModel": {
       "params": {
-        "$ref": "#/$defs/ValueParams"
+        "$ref": "#/$defs/SetModelParams"
       },
       "result": {
         "type": "null"
@@ -151,7 +194,7 @@
     },
     "session/setEffort": {
       "params": {
-        "$ref": "#/$defs/ValueParams"
+        "$ref": "#/$defs/SetEffortParams"
       },
       "result": {
         "type": "null"
@@ -159,7 +202,7 @@
     },
     "session/setPermissionMode": {
       "params": {
-        "$ref": "#/$defs/ValueParams"
+        "$ref": "#/$defs/SetPermissionModeParams"
       },
       "result": {
         "type": "null"
@@ -167,7 +210,15 @@
     },
     "session/setTitle": {
       "params": {
-        "$ref": "#/$defs/ValueParams"
+        "$ref": "#/$defs/SetTitleParams"
+      },
+      "result": {
+        "type": "null"
+      }
+    },
+    "session/setGoal": {
+      "params": {
+        "$ref": "#/$defs/SetGoalParams"
       },
       "result": {
         "type": "null"
@@ -208,34 +259,23 @@
         }
       }
     },
-    "session/pendingRequests": {
-      "params": {
-        "$ref": "#/$defs/SessionParams"
-      },
-      "result": {
-        "type": "array",
-        "items": {
-          "$ref": "#/$defs/Event"
-        }
-      }
-    },
     "session/call": {
       "params": {
         "$ref": "#/$defs/CallParams"
       },
       "result": {}
     },
-    "session/close": {
+    "session/respond": {
       "params": {
-        "$ref": "#/$defs/SessionParams"
+        "$ref": "#/$defs/RespondParams"
       },
       "result": {
         "type": "null"
       }
     },
-    "request/respond": {
+    "session/close": {
       "params": {
-        "$ref": "#/$defs/RespondParams"
+        "$ref": "#/$defs/SessionParams"
       },
       "result": {
         "type": "null"
@@ -248,6 +288,9 @@
     },
     "session/closed": {
       "$ref": "#/$defs/ClosedNotification"
+    },
+    "provider/event": {
+      "$ref": "#/$defs/ProviderEventNotification"
     },
     "tool/cancel": {
       "$ref": "#/$defs/ToolCancelParams"
@@ -274,7 +317,7 @@
               "minimum": 0
             }
           ],
-          "default": 1
+          "default": 2
         },
         "providers": {
           "anyOf": [
@@ -318,12 +361,16 @@
         "name": {
           "type": "string"
         },
+        "harness": {
+          "type": "string"
+        },
         "capabilities": {
           "$ref": "#/$defs/Capabilities"
         }
       },
       "required": [
         "name",
+        "harness",
         "capabilities"
       ]
     },
@@ -345,16 +392,13 @@
         "queue": {
           "type": "boolean"
         },
-        "interrupt": {
-          "type": "boolean"
-        },
-        "interrupt_turn": {
-          "type": "boolean"
-        },
         "set_model": {
           "type": "boolean"
         },
         "set_effort": {
+          "type": "boolean"
+        },
+        "set_permission_mode": {
           "type": "boolean"
         },
         "permission_modes": {
@@ -390,6 +434,9 @@
         "rewind": {
           "type": "boolean"
         },
+        "rewind_files": {
+          "type": "boolean"
+        },
         "compact": {
           "type": "boolean"
         },
@@ -399,13 +446,22 @@
         "stop_task": {
           "type": "boolean"
         },
-        "read_rate_limits": {
+        "set_goal": {
+          "type": "boolean"
+        },
+        "rate_limits": {
+          "type": "boolean"
+        },
+        "call": {
+          "type": "boolean"
+        },
+        "continue_turn": {
           "type": "boolean"
         },
         "system_prompt": {
           "type": "boolean"
         },
-        "output_schema": {
+        "turn_output_schema": {
           "type": "boolean"
         },
         "plans": {
@@ -420,10 +476,10 @@
         "cost_reporting": {
           "type": "boolean"
         },
-        "rate_limits": {
+        "rate_limit_events": {
           "type": "boolean"
         },
-        "hooks": {
+        "hook_events": {
           "type": "boolean"
         },
         "goals": {
@@ -444,10 +500,13 @@
         "background_turns": {
           "type": "boolean"
         },
-        "steer_interrupts_tools": {
+        "steer_during_compaction": {
           "type": "boolean"
         },
-        "dialogs": {
+        "fork_while_running": {
+          "type": "boolean"
+        },
+        "fork_subagent": {
           "type": "boolean"
         },
         "native_requests": {
@@ -471,6 +530,12 @@
         "list_subagents": {
           "type": "boolean"
         },
+        "archive_session": {
+          "type": "boolean"
+        },
+        "login": {
+          "type": "boolean"
+        },
         "provider_call": {
           "type": "boolean"
         }
@@ -486,6 +551,28 @@
       "required": [
         "provider"
       ]
+    },
+    "ListModelsParams": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": "string"
+        },
+        "options": {
+          "$ref": "#/$defs/ListModelsOptions"
+        }
+      },
+      "required": [
+        "provider"
+      ]
+    },
+    "ListModelsOptions": {
+      "type": "object",
+      "properties": {
+        "cwd": {
+          "type": "string"
+        }
+      }
     },
     "ListSessionsParams": {
       "type": "object",
@@ -514,6 +601,12 @@
         "offset": {
           "type": "integer",
           "minimum": 0
+        },
+        "archived": {
+          "type": "boolean"
+        },
+        "query": {
+          "type": "string"
         }
       }
     },
@@ -554,25 +647,7 @@
         }
       }
     },
-    "DeleteSessionParams": {
-      "type": "object",
-      "properties": {
-        "provider": {
-          "type": "string"
-        },
-        "session_id": {
-          "type": "string"
-        },
-        "cwd": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "provider",
-        "session_id"
-      ]
-    },
-    "ListSubagentsParams": {
+    "StoredSessionParams": {
       "type": "object",
       "properties": {
         "provider": {
@@ -599,11 +674,90 @@
         "method": {
           "type": "string"
         },
-        "params": {}
+        "params": {},
+        "cwd": {
+          "type": "string"
+        }
       },
       "required": [
         "provider",
         "method"
+      ]
+    },
+    "ProviderRateLimitsParams": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": "string"
+        },
+        "cwd": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider"
+      ]
+    },
+    "LoginParams": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": "string"
+        },
+        "options": {
+          "$ref": "#/$defs/LoginOptions"
+        }
+      },
+      "required": [
+        "provider"
+      ]
+    },
+    "LoginOptions": {
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string"
+        },
+        "api_key": {
+          "type": "string"
+        },
+        "paste_code": {
+          "type": "boolean"
+        }
+      }
+    },
+    "FinishLoginParams": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": "string"
+        },
+        "login_id": {
+          "type": "string"
+        },
+        "code": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider",
+        "login_id",
+        "code"
+      ]
+    },
+    "CancelLoginParams": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": "string"
+        },
+        "login_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider",
+        "login_id"
       ]
     },
     "StartParams": {
@@ -615,7 +769,7 @@
         "config": {
           "$ref": "#/$defs/Config"
         },
-        "handle": {
+        "session": {
           "type": "string"
         }
       },
@@ -649,12 +803,19 @@
           "type": "string"
         },
         "fork": {
-          "type": "boolean"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Fork"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
-        "fork_at_turn": {
+        "new_session_id": {
           "type": "string"
         },
-        "session_id": {
+        "service_tier": {
           "type": "string"
         },
         "ephemeral": {
@@ -741,6 +902,20 @@
         "provider_options": {}
       }
     },
+    "Fork": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "at_turn": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ]
+    },
     "McpServer": {
       "type": "object",
       "properties": {
@@ -795,10 +970,13 @@
             }
           ]
         },
-        "enabled": {
+        "disabled": {
+          "type": "boolean"
+        },
+        "oauth": {
           "anyOf": [
             {
-              "type": "boolean"
+              "$ref": "#/$defs/McpOAuth"
             },
             {
               "type": "null"
@@ -836,6 +1014,20 @@
         "sse"
       ]
     },
+    "McpOAuth": {
+      "type": "object",
+      "properties": {
+        "client_id": {
+          "type": "string"
+        },
+        "client_secret": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "client_id"
+      ]
+    },
     "ToolDef": {
       "type": "object",
       "properties": {
@@ -846,6 +1038,7 @@
           "type": "string"
         },
         "input_schema": {},
+        "output_schema": {},
         "read_only": {
           "type": "boolean"
         },
@@ -881,7 +1074,10 @@
         "config": {
           "$ref": "#/$defs/Config"
         },
-        "handle": {
+        "at_turn": {
+          "type": "string"
+        },
+        "new_session": {
           "type": "string"
         }
       },
@@ -914,7 +1110,7 @@
         "id": {
           "type": "string"
         },
-        "provider": {
+        "harness": {
           "type": "string"
         },
         "cwd": {
@@ -953,8 +1149,15 @@
             "$ref": "#/$defs/McpServerStatus"
           }
         },
-        "context_window": {
-          "type": "integer"
+        "pid": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "native_capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         },
         "raw": {}
       }
@@ -974,7 +1177,7 @@
         "kind": {
           "allOf": [
             {
-              "type": "string"
+              "$ref": "#/$defs/SlashCommandKind"
             }
           ],
           "default": "command"
@@ -986,6 +1189,15 @@
           "type": "string"
         }
       }
+    },
+    "SlashCommandKind": {
+      "type": "string",
+      "enum": [
+        "command",
+        "skill",
+        "prompt",
+        "extension"
+      ]
     },
     "McpServerStatus": {
       "type": "object",
@@ -1042,7 +1254,7 @@
             "$ref": "#/$defs/Part"
           }
         },
-        "client_id": {
+        "turn_id": {
           "type": "string"
         },
         "delivery": {
@@ -1058,6 +1270,9 @@
         },
         "effort": {
           "$ref": "#/$defs/Effort"
+        },
+        "service_tier": {
+          "type": "string"
         },
         "output_schema": {},
         "provider_options": {}
@@ -1141,6 +1356,20 @@
         "turn_id"
       ]
     },
+    "InterruptParams": {
+      "type": "object",
+      "properties": {
+        "session": {
+          "type": "string"
+        },
+        "turn_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session"
+      ]
+    },
     "TurnParams": {
       "type": "object",
       "properties": {
@@ -1156,20 +1385,100 @@
         "turn_id"
       ]
     },
-    "ValueParams": {
+    "SetModelParams": {
       "type": "object",
       "properties": {
         "session": {
           "type": "string"
         },
-        "value": {
+        "model": {
           "type": "string"
         }
       },
       "required": [
         "session",
-        "value"
+        "model"
       ]
+    },
+    "SetEffortParams": {
+      "type": "object",
+      "properties": {
+        "session": {
+          "type": "string"
+        },
+        "effort": {
+          "$ref": "#/$defs/Effort"
+        }
+      },
+      "required": [
+        "session",
+        "effort"
+      ]
+    },
+    "SetPermissionModeParams": {
+      "type": "object",
+      "properties": {
+        "session": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session",
+        "mode"
+      ]
+    },
+    "SetTitleParams": {
+      "type": "object",
+      "properties": {
+        "session": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session",
+        "title"
+      ]
+    },
+    "SetGoalParams": {
+      "type": "object",
+      "properties": {
+        "session": {
+          "type": "string"
+        },
+        "goal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GoalUpdate"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "session"
+      ]
+    },
+    "GoalUpdate": {
+      "type": "object",
+      "properties": {
+        "objective": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "token_budget": {
+          "type": "integer"
+        }
+      }
     },
     "CompactParams": {
       "type": "object",
@@ -1225,189 +1534,13 @@
         "request_id": {
           "type": "string"
         },
-        "permission": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/PermissionResponse"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "user_input": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/UserInputResponse"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "elicitation": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ElicitationResponse"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "dialog": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/DialogResponse"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "native": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/NativeResponse"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
+        "response": {}
       },
       "required": [
         "session",
-        "request_id"
+        "request_id",
+        "response"
       ]
-    },
-    "PermissionResponse": {
-      "type": "object",
-      "properties": {
-        "decision": {
-          "allOf": [
-            {
-              "$ref": "#/$defs/PermissionDecision"
-            }
-          ],
-          "default": "deny"
-        },
-        "message": {
-          "type": "string"
-        },
-        "updated_input": {},
-        "native": {}
-      }
-    },
-    "PermissionDecision": {
-      "type": "string",
-      "enum": [
-        "allow",
-        "allow_session",
-        "allow_always",
-        "deny",
-        "cancel"
-      ]
-    },
-    "UserInputResponse": {
-      "type": "object",
-      "properties": {
-        "answers": {
-          "anyOf": [
-            {
-              "type": "object",
-              "additionalProperties": {
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              }
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "cancelled": {
-          "type": "boolean"
-        }
-      }
-    },
-    "ElicitationResponse": {
-      "type": "object",
-      "properties": {
-        "action": {
-          "allOf": [
-            {
-              "$ref": "#/$defs/ElicitationResponseAction"
-            }
-          ],
-          "default": "decline"
-        },
-        "content": {},
-        "mcp_meta": {}
-      }
-    },
-    "ElicitationResponseAction": {
-      "type": "string",
-      "enum": [
-        "accept",
-        "decline",
-        "cancel"
-      ]
-    },
-    "DialogResponse": {
-      "type": "object",
-      "properties": {
-        "behavior": {
-          "allOf": [
-            {
-              "$ref": "#/$defs/DialogResponseBehavior"
-            }
-          ],
-          "default": "cancelled"
-        },
-        "result": {}
-      }
-    },
-    "DialogResponseBehavior": {
-      "type": "string",
-      "enum": [
-        "completed",
-        "cancelled"
-      ]
-    },
-    "NativeResponse": {
-      "type": "object",
-      "properties": {
-        "result": {},
-        "error": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/NativeResponseError"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      }
-    },
-    "NativeResponseError": {
-      "type": "object",
-      "properties": {
-        "code": {
-          "allOf": [
-            {
-              "type": "integer"
-            }
-          ],
-          "default": -32603
-        },
-        "message": {
-          "type": "string"
-        }
-      }
     },
     "EventNotification": {
       "type": "object",
@@ -1894,27 +2027,6 @@
               "type": "object",
               "properties": {
                 "type": {
-                  "const": "dialog_request"
-                }
-              },
-              "required": [
-                "type"
-              ]
-            },
-            {
-              "$ref": "#/$defs/DialogRequest"
-            },
-            {
-              "$ref": "#/$defs/EventMeta"
-            }
-          ]
-        },
-        {
-          "allOf": [
-            {
-              "type": "object",
-              "properties": {
-                "type": {
                   "const": "native_request"
                 }
               },
@@ -2008,6 +2120,27 @@
             },
             {
               "$ref": "#/$defs/GoalUpdated"
+            },
+            {
+              "$ref": "#/$defs/EventMeta"
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "const": "auth_updated"
+                }
+              },
+              "required": [
+                "type"
+              ]
+            },
+            {
+              "$ref": "#/$defs/AuthUpdated"
             },
             {
               "$ref": "#/$defs/EventMeta"
@@ -2145,9 +2278,6 @@
     "EventMeta": {
       "type": "object",
       "properties": {
-        "provider": {
-          "type": "string"
-        },
         "session_id": {
           "type": "string"
         },
@@ -2156,6 +2286,10 @@
         },
         "time_ms": {
           "type": "integer"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0
         },
         "raw": {}
       }
@@ -2185,12 +2319,12 @@
         "permission_request",
         "user_input_request",
         "elicitation_request",
-        "dialog_request",
         "native_request",
         "request_resolved",
         "rate_limit_updated",
         "hook_run",
         "goal_updated",
+        "auth_updated",
         "conversation_reset",
         "session_id_changed",
         "items_removed",
@@ -2253,7 +2387,7 @@
         "origin": {
           "type": "string"
         },
-        "client_id": {
+        "joined_turn_id": {
           "type": "string"
         }
       }
@@ -2294,6 +2428,12 @@
           "$ref": "#/$defs/Usage"
         },
         "duration_ms": {
+          "type": "integer"
+        },
+        "first_token_ms": {
+          "type": "integer"
+        },
+        "api_duration_ms": {
           "type": "integer"
         },
         "steps": {
@@ -2361,6 +2501,9 @@
           "type": "integer"
         },
         "context_tokens": {
+          "type": "integer"
+        },
+        "cache_expires_at_ms": {
           "type": "integer"
         }
       }
@@ -2465,10 +2608,23 @@
         "turn_id": {
           "type": "string"
         },
-        "time_ms": {
+        "started_at_ms": {
           "type": "integer"
         },
-        "client_id": {
+        "completed_at_ms": {
+          "type": "integer"
+        },
+        "usage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Usage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "input_turn_id": {
           "type": "string"
         },
         "synthetic": {
@@ -2636,6 +2792,9 @@
           "type": "string"
         },
         "path": {
+          "type": "string"
+        },
+        "file_id": {
           "type": "string"
         }
       }
@@ -2828,7 +2987,7 @@
         "tool_call_id": {
           "type": "string"
         },
-        "parent_id": {
+        "parent_task_id": {
           "type": "string"
         },
         "subagent": {
@@ -2929,12 +3088,6 @@
           "items": {
             "$ref": "#/$defs/WorkflowPhase"
           }
-        },
-        "agents": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/WorkflowAgent"
-          }
         }
       }
     },
@@ -2946,51 +3099,6 @@
           "minimum": 0
         },
         "title": {
-          "type": "string"
-        }
-      }
-    },
-    "WorkflowAgent": {
-      "type": "object",
-      "properties": {
-        "index": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "phase": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "label": {
-          "type": "string"
-        },
-        "state": {
-          "type": "string"
-        },
-        "agent_id": {
-          "type": "string"
-        },
-        "model": {
-          "type": "string"
-        },
-        "attempt": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "tokens": {
-          "type": "integer"
-        },
-        "tool_calls": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "duration_ms": {
-          "type": "integer"
-        },
-        "prompt": {
-          "type": "string"
-        },
-        "result": {
           "type": "string"
         }
       }
@@ -3063,7 +3171,8 @@
         },
         "message": {
           "type": "string"
-        }
+        },
+        "data": {}
       }
     },
     "NoticeLevel": {
@@ -3133,6 +3242,18 @@
         },
         "subagent_id": {
           "type": "string"
+        },
+        "unchecked": {
+          "type": "boolean"
+        },
+        "reason_kind": {
+          "type": "string"
+        },
+        "matched_rule": {
+          "type": "string"
+        },
+        "needs_user": {
+          "type": "boolean"
         }
       }
     },
@@ -3144,6 +3265,16 @@
         "file_change",
         "grant",
         "plan_approval"
+      ]
+    },
+    "PermissionDecision": {
+      "type": "string",
+      "enum": [
+        "allow",
+        "allow_session",
+        "allow_always",
+        "deny",
+        "cancel"
       ]
     },
     "UserInputRequest": {
@@ -3164,7 +3295,7 @@
         "tool_call_id": {
           "type": "string"
         },
-        "is_async": {
+        "non_blocking": {
           "type": "boolean"
         },
         "subagent_id": {
@@ -3239,7 +3370,7 @@
         "mode": {
           "allOf": [
             {
-              "type": "string"
+              "$ref": "#/$defs/ElicitationRequestMode"
             }
           ],
           "default": "form"
@@ -3263,23 +3394,12 @@
         }
       }
     },
-    "DialogRequest": {
-      "type": "object",
-      "properties": {
-        "id": {
-          "type": "string"
-        },
-        "kind": {
-          "type": "string"
-        },
-        "data": {},
-        "tool_use_id": {
-          "type": "string"
-        },
-        "subagent_id": {
-          "type": "string"
-        }
-      }
+    "ElicitationRequestMode": {
+      "type": "string",
+      "enum": [
+        "form",
+        "url"
+      ]
     },
     "NativeRequest": {
       "type": "object",
@@ -3321,7 +3441,6 @@
         "permission",
         "user_input",
         "elicitation",
-        "dialog",
         "native"
       ]
     },
@@ -3412,8 +3531,11 @@
           ],
           "default": "none"
         },
-        "output": {
-          "type": "string"
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/HookEntry"
+          }
         }
       }
     },
@@ -3424,6 +3546,33 @@
         "succeeded",
         "failed",
         "blocked"
+      ]
+    },
+    "HookEntry": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/HookEntryKind"
+            }
+          ],
+          "default": "other"
+        },
+        "text": {
+          "type": "string"
+        }
+      }
+    },
+    "HookEntryKind": {
+      "type": "string",
+      "enum": [
+        "warning",
+        "stop",
+        "feedback",
+        "context",
+        "error",
+        "other"
       ]
     },
     "GoalUpdated": {
@@ -3465,13 +3614,52 @@
         }
       }
     },
+    "AuthUpdated": {
+      "type": "object",
+      "properties": {
+        "login_id": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "error": {
+          "type": "string"
+        },
+        "auth": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AuthStatus"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "AuthStatus": {
+      "type": "object",
+      "properties": {
+        "authenticated": {
+          "type": "boolean"
+        },
+        "method": {
+          "type": "string"
+        },
+        "email": {
+          "type": "string"
+        },
+        "plan": {
+          "type": "string"
+        },
+        "raw": {}
+      }
+    },
     "ConversationReset": {
       "type": "object",
       "properties": {
         "trigger": {
-          "type": "string"
-        },
-        "new_session_id": {
           "type": "string"
         }
       }
@@ -3578,6 +3766,21 @@
         "session"
       ]
     },
+    "ProviderEventNotification": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": "string"
+        },
+        "event": {
+          "$ref": "#/$defs/Event"
+        }
+      },
+      "required": [
+        "provider",
+        "event"
+      ]
+    },
     "ToolCallParams": {
       "type": "object",
       "properties": {
@@ -3620,7 +3823,7 @@
         "is_error": {
           "type": "boolean"
         },
-        "structured": {}
+        "structured_content": {}
       }
     },
     "ToolContent": {
@@ -3651,6 +3854,127 @@
         "text",
         "image"
       ]
+    },
+    "PermissionResponse": {
+      "type": "object",
+      "properties": {
+        "decision": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/PermissionDecision"
+            }
+          ],
+          "default": "deny"
+        },
+        "message": {
+          "type": "string"
+        },
+        "updated_input": {},
+        "native": {},
+        "automatic": {
+          "type": "boolean"
+        }
+      }
+    },
+    "UserInputResponse": {
+      "type": "object",
+      "properties": {
+        "answers": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "unanswered": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/UnansweredReason"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cancelled": {
+          "type": "boolean"
+        }
+      }
+    },
+    "UnansweredReason": {
+      "type": "string",
+      "enum": [
+        "skipped",
+        "replied_in_chat",
+        "dismissed"
+      ]
+    },
+    "ElicitationResponse": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/ElicitationResponseAction"
+            }
+          ],
+          "default": "decline"
+        },
+        "content": {},
+        "mcp_meta": {}
+      }
+    },
+    "ElicitationResponseAction": {
+      "type": "string",
+      "enum": [
+        "accept",
+        "decline",
+        "cancel"
+      ]
+    },
+    "NativeResponse": {
+      "type": "object",
+      "properties": {
+        "result": {},
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NativeResponseError"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "NativeResponseError": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "allOf": [
+            {
+              "type": "integer"
+            }
+          ],
+          "default": -32603
+        },
+        "message": {
+          "type": "string"
+        }
+      }
     },
     "ClaudeOptions": {
       "type": "object",
@@ -4246,6 +4570,9 @@
         "installed": {
           "type": "boolean"
         },
+        "executable": {
+          "type": "string"
+        },
         "version": {
           "type": "string"
         },
@@ -4271,24 +4598,6 @@
         }
       }
     },
-    "AuthStatus": {
-      "type": "object",
-      "properties": {
-        "authenticated": {
-          "type": "boolean"
-        },
-        "method": {
-          "type": "string"
-        },
-        "email": {
-          "type": "string"
-        },
-        "plan": {
-          "type": "string"
-        },
-        "raw": {}
-      }
-    },
     "Model": {
       "type": "object",
       "properties": {
@@ -4301,7 +4610,7 @@
         "description": {
           "type": "string"
         },
-        "provider": {
+        "vendor": {
           "type": "string"
         },
         "is_default": {
@@ -4346,7 +4655,7 @@
         "id": {
           "type": "string"
         },
-        "provider": {
+        "harness": {
           "type": "string"
         },
         "title": {
@@ -4376,7 +4685,27 @@
         "last_prompt": {
           "type": "string"
         },
+        "archived": {
+          "type": "boolean"
+        },
         "raw": {}
+      }
+    },
+    "LoginStart": {
+      "type": "object",
+      "properties": {
+        "login_id": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "user_code": {
+          "type": "string"
+        },
+        "needs_code": {
+          "type": "boolean"
+        }
       }
     },
     "SessionState": {
@@ -4419,6 +4748,19 @@
         },
         "background_work": {
           "type": "boolean"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Item"
+          }
+        },
+        "capabilities": {
+          "$ref": "#/$defs/Capabilities"
         }
       }
     },
