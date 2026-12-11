@@ -7,48 +7,60 @@ import "context"
 // Check reports whether the provider's harness is installed and signed in,
 // without starting a session. Problems with the harness are in the status's
 // `error`; this fails only when the check could not run.
-func (c *Client) Check(ctx context.Context, provider string) (*ProviderStatus, error) {
+func (p *Provider) Check(ctx context.Context) (*ProviderStatus, error) {
 	var out ProviderStatus
-	if err := c.call(ctx, MethodProviderCheck, ProviderParams{Provider: provider}, &out); err != nil {
+	if err := p.client.call(ctx, MethodProviderCheck, ProviderParams{Provider: p.key}, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
 // ListModels lists the models the provider's harness offers.
-func (c *Client) ListModels(ctx context.Context, provider string, options ListModelsOptions) ([]Model, error) {
+func (p *Provider) ListModels(ctx context.Context, options ListModelsOptions) ([]Model, error) {
 	var out []Model
-	err := c.call(ctx, MethodProviderListModels, ListModelsParams{Provider: provider, Options: options}, &out)
+	err := p.client.call(ctx, MethodProviderListModels, ListModelsParams{Provider: p.key, Options: options}, &out)
 	return out, err
 }
 
 // ListSessions lists the stored sessions, newest first: active ones, or
 // archived ones with `archived`.
-func (c *Client) ListSessions(ctx context.Context, provider string, options ListSessionsOptions) ([]SessionSummary, error) {
+func (p *Provider) ListSessions(ctx context.Context, options ListSessionsOptions) ([]SessionSummary, error) {
 	var out []SessionSummary
-	err := c.call(ctx, MethodProviderListSessions, ListSessionsParams{Provider: provider, Options: options}, &out)
+	err := p.client.call(ctx, MethodProviderListSessions, ListSessionsParams{Provider: p.key, Options: options}, &out)
 	return out, err
 }
 
 // ReadHistory reads the transcript of a stored session without starting it.
 // Offsets count back from the newest item.
-func (c *Client) ReadHistory(ctx context.Context, provider string, sessionID string, options ReadHistoryOptions) ([]Item, error) {
+func (p *Provider) ReadHistory(ctx context.Context, sessionID string, options ReadHistoryOptions) ([]Item, error) {
 	var out []Item
-	err := c.call(ctx, MethodProviderReadHistory, ReadHistoryParams{Provider: provider, SessionID: sessionID, Options: options}, &out)
+	err := p.client.call(ctx, MethodProviderReadHistory, ReadHistoryParams{Provider: p.key, SessionID: sessionID, Options: options}, &out)
 	return out, err
 }
 
 // DeleteSession deletes a stored session. It cannot be undone. An empty cwd
 // searches everywhere.
-func (c *Client) DeleteSession(ctx context.Context, provider string, sessionID string, cwd string) error {
-	return c.call(ctx, MethodProviderDeleteSession, StoredSessionParams{Provider: provider, SessionID: sessionID, Cwd: cwd}, nil)
+func (p *Provider) DeleteSession(ctx context.Context, sessionID string, cwd string) error {
+	return p.client.call(ctx, MethodProviderDeleteSession, StoredSessionParams{Provider: p.key, SessionID: sessionID, Cwd: cwd}, nil)
+}
+
+// ArchiveSession moves a stored session out of the default session list. An
+// empty cwd searches everywhere.
+func (p *Provider) ArchiveSession(ctx context.Context, sessionID string, cwd string) error {
+	return p.client.call(ctx, MethodProviderArchiveSession, StoredSessionParams{Provider: p.key, SessionID: sessionID, Cwd: cwd}, nil)
+}
+
+// UnarchiveSession brings an archived session back into the default session
+// list. An empty cwd searches everywhere.
+func (p *Provider) UnarchiveSession(ctx context.Context, sessionID string, cwd string) error {
+	return p.client.call(ctx, MethodProviderUnarchiveSession, StoredSessionParams{Provider: p.key, SessionID: sessionID, Cwd: cwd}, nil)
 }
 
 // ListSubagents lists the subagents a stored session ran. An empty cwd searches
 // everywhere.
-func (c *Client) ListSubagents(ctx context.Context, provider string, sessionID string, cwd string) ([]Task, error) {
+func (p *Provider) ListSubagents(ctx context.Context, sessionID string, cwd string) ([]Task, error) {
 	var out []Task
-	err := c.call(ctx, MethodProviderListSubagents, StoredSessionParams{Provider: provider, SessionID: sessionID, Cwd: cwd}, &out)
+	err := p.client.call(ctx, MethodProviderListSubagents, StoredSessionParams{Provider: p.key, SessionID: sessionID, Cwd: cwd}, &out)
 	return out, err
 }
 
@@ -56,12 +68,45 @@ func (c *Client) ListSubagents(ctx context.Context, provider string, sessionID s
 // method like `account/read`, and returns the harness's answer. params is any
 // JSON value; nil sends none. The result is decoded into result; nil discards
 // it.
-func (c *Client) Call(ctx context.Context, provider string, method string, params any, cwd string, result any) error {
+func (p *Provider) Call(ctx context.Context, method string, params any, cwd string, result any) error {
 	paramsJSON, err := marshalRaw(params)
 	if err != nil {
 		return err
 	}
-	return c.call(ctx, MethodProviderCall, ProviderCallParams{Provider: provider, Method: method, Params: paramsJSON, Cwd: cwd}, result)
+	return p.client.call(ctx, MethodProviderCall, ProviderCallParams{Provider: p.key, Method: method, Params: paramsJSON, Cwd: cwd}, result)
+}
+
+// RateLimits reads the account's plan usage windows with the provider's own
+// settings, without a session.
+func (p *Provider) RateLimits(ctx context.Context, cwd string) ([]RateLimit, error) {
+	var out []RateLimit
+	err := p.client.call(ctx, MethodProviderRateLimits, ProviderRateLimitsParams{Provider: p.key, Cwd: cwd}, &out)
+	return out, err
+}
+
+// Login starts a sign-in. Open the returned URL; when it needs a code, finish
+// with `finishLogin`. The result arrives as an `auth_updated` provider event.
+func (p *Provider) Login(ctx context.Context, options LoginOptions) (*LoginStart, error) {
+	var out LoginStart
+	if err := p.client.call(ctx, MethodProviderLogin, LoginParams{Provider: p.key, Options: options}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// FinishLogin finishes a sign-in with the code the user pasted.
+func (p *Provider) FinishLogin(ctx context.Context, loginID string, code string) error {
+	return p.client.call(ctx, MethodProviderFinishLogin, FinishLoginParams{Provider: p.key, LoginID: loginID, Code: code}, nil)
+}
+
+// CancelLogin abandons a sign-in.
+func (p *Provider) CancelLogin(ctx context.Context, loginID string) error {
+	return p.client.call(ctx, MethodProviderCancelLogin, CancelLoginParams{Provider: p.key, LoginID: loginID}, nil)
+}
+
+// Logout signs the harness out of its account.
+func (p *Provider) Logout(ctx context.Context) error {
+	return p.client.call(ctx, MethodProviderLogout, ProviderParams{Provider: p.key}, nil)
 }
 
 // State reads a snapshot of the session: status, running and queued turns, the
@@ -89,7 +134,7 @@ func (s *Session) SetModel(ctx context.Context, model string) error {
 
 // SetEffort changes the reasoning effort, such as `high`.
 func (s *Session) SetEffort(ctx context.Context, effort Effort) error {
-	return s.client.call(ctx, MethodSessionSetEffort, SetEffortParams{Session: s.handle, Effort: string(effort)}, nil)
+	return s.client.call(ctx, MethodSessionSetEffort, SetEffortParams{Session: s.handle, Effort: effort}, nil)
 }
 
 // SetPermissionMode changes how tool calls are approved, such as
@@ -101,6 +146,12 @@ func (s *Session) SetPermissionMode(ctx context.Context, permissionMode Permissi
 // SetTitle renames the session.
 func (s *Session) SetTitle(ctx context.Context, title string) error {
 	return s.client.call(ctx, MethodSessionSetTitle, SetTitleParams{Session: s.handle, Title: title}, nil)
+}
+
+// SetGoal sets the goal the harness works towards across turns; null clears it.
+// The change arrives as `goal_updated`.
+func (s *Session) SetGoal(ctx context.Context, goal *GoalUpdate) error {
+	return s.client.call(ctx, MethodSessionSetGoal, SetGoalParams{Session: s.handle, Goal: goal}, nil)
 }
 
 // Compact compacts the context and returns after compaction finished.
@@ -145,35 +196,4 @@ func (s *Session) Call(ctx context.Context, method string, params any, result an
 		return err
 	}
 	return s.client.call(ctx, MethodSessionCall, CallParams{Session: s.handle, Method: method, Params: paramsJSON}, result)
-}
-
-// Allow allows a permission request once.
-func (s *Session) Allow(ctx context.Context, requestID string) error {
-	return s.Respond(ctx, requestID, PermissionResponse{Decision: PermissionDecisionAllow})
-}
-
-// Deny denies a permission request; the message tells the model why.
-func (s *Session) Deny(ctx context.Context, requestID string, message string) error {
-	return s.Respond(ctx, requestID, PermissionResponse{Decision: PermissionDecisionDeny, Message: message})
-}
-
-// Answer answers a user input request: question IDs to the chosen option labels
-// or free text.
-func (s *Session) Answer(ctx context.Context, requestID string, answers map[string][]string) error {
-	return s.Respond(ctx, requestID, UserInputResponse{Answers: answers})
-}
-
-// Accept accepts an elicitation with its form content. content is any JSON
-// value; nil sends none.
-func (s *Session) Accept(ctx context.Context, requestID string, content any) error {
-	contentJSON, err := marshalRaw(content)
-	if err != nil {
-		return err
-	}
-	return s.Respond(ctx, requestID, ElicitationResponse{Action: ElicitationResponseActionAccept, Content: contentJSON})
-}
-
-// Decline declines an elicitation.
-func (s *Session) Decline(ctx context.Context, requestID string) error {
-	return s.Respond(ctx, requestID, ElicitationResponse{Action: ElicitationResponseActionDecline})
 }

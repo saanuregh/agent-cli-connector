@@ -56,7 +56,7 @@ func JSONResult(v any) (ToolResult, error) {
 	if err != nil {
 		return ToolResult{}, err
 	}
-	return ToolResult{Content: []ToolContent{{Type: ToolContentTypeText, Text: string(data)}}, Structured: data}, nil
+	return ToolResult{Content: []ToolContent{{Type: ToolContentTypeText, Text: string(data)}}, StructuredContent: data}, nil
 }
 
 // runTool runs a tool call and turns failures and panics into error results.

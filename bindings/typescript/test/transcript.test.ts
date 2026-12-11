@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Transcript, type Event, type Item } from "../src/index.ts";
 
-const meta = { time_ms: 0 };
-const item = (fields: Partial<Item> & { id: string }): Item => ({ kind: "other", status: "completed", time_ms: 0, ...fields });
+const meta = { time_ms: 0, seq: 0 };
+const item = (fields: Partial<Item> & { id: string }): Item => ({ kind: "other", status: "completed", started_at_ms: 0, completed_at_ms: 0, ...fields });
 
 test("folds text, reasoning, plan, and tool output deltas", () => {
   const t = new Transcript();
@@ -63,4 +63,33 @@ test("load replaces content and byTurn groups items by turn in order", () => {
   assert.deepEqual(groups.get("t1")?.map((i) => i.id), ["u1", "a1"]);
   t.reset();
   assert.equal(t.items().length, 0);
+});
+
+test("Transcript folds plan/compaction/error items", () => {
+  const t = new Transcript();
+  const turn_id = "t1";
+  // A plan item, updated in place as the plan changes.
+  t.apply({ type: "item_started", item: item({ id: "plan", kind: "plan", status: "in_progress", turn_id, text: "1. read" }), ...meta });
+  t.apply({ type: "plan_updated", steps: [{ text: "read", status: "completed" }], ...meta } as Event);
+  const updated = t.apply({ type: "item_updated", item: item({ id: "plan", kind: "plan", status: "in_progress", turn_id, text: "1. read\n2. write" }), ...meta });
+  assert.ok(updated && "item" in updated);
+  // Compaction: emitted when it starts, completed when it ends.
+  t.apply({ type: "item_started", item: item({ id: "c1", kind: "compaction", status: "in_progress", turn_id }), ...meta });
+  assert.equal(t.item("c1")?.status, "in_progress");
+  t.apply({ type: "item_completed", item: item({ id: "c1", kind: "compaction", turn_id, text: "summary" }), ...meta });
+  // A failed turn ends with an error item.
+  t.apply({ type: "item_completed", item: item({ id: "err-t1", kind: "error", status: "failed", turn_id, text: "the prompt asked to fail" }), ...meta });
+  assert.deepEqual(
+    t.items().map((i) => [i.id, i.kind, i.status, i.text]),
+    [
+      ["plan", "plan", "in_progress", "1. read\n2. write"],
+      ["c1", "compaction", "completed", "summary"],
+      ["err-t1", "error", "failed", "the prompt asked to fail"],
+    ],
+  );
+  assert.deepEqual(t.byTurn().get(turn_id)?.map((i) => i.id), ["plan", "c1", "err-t1"]);
+  // Reloading the same items from history gives the same transcript.
+  const reloaded = new Transcript();
+  reloaded.load(t.items());
+  assert.deepEqual(reloaded.items(), t.items());
 });

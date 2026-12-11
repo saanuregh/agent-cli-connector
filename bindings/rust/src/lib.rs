@@ -1,8 +1,11 @@
 //! One API over coding-agent CLIs (Claude Code, Codex, Pi).
 //!
 //! A [`Client`] is one connection to the agent-cli-connector library, linked
-//! statically or run as an `agentd` subprocess ([`Options::agentd`]). It
-//! starts [`Session`]s; each session streams [`Event`]s and runs turns.
+//! statically or run as an `agentd` subprocess ([`Options::agentd`]).
+//! [`Client::provider`] returns a [`Provider`], which checks the harness,
+//! lists models and stored sessions, signs in, and starts [`Session`]s
+//! ([`Client::start`] is the shortcut); each session streams [`Event`]s and
+//! runs turns.
 //!
 //! The API is async and runs on tokio: open the client inside a tokio
 //! runtime, which also runs host tools and request handlers.
@@ -23,7 +26,7 @@
 //!         print!("{}", d.delta);
 //!     }
 //! }
-//! let result = turn.wait().await?;
+//! let result = turn.wait(None).await?;
 //! println!("\n{} output tokens", result.usage.output_tokens);
 //! # Ok(())
 //! # }
@@ -33,8 +36,11 @@
 
 mod client;
 mod error;
+mod events;
+mod handlers;
 mod methods;
 pub mod protocol;
+mod provider;
 mod session;
 pub mod sys;
 mod tool;
@@ -43,10 +49,11 @@ mod transport;
 
 pub use client::{Client, Options};
 pub use error::{Error, Result};
+pub use events::{Events, SessionEvent, Subscription, TurnEvents};
+pub use handlers::SessionOptions;
 pub use protocol::*;
-pub use session::{
-    Events, RequestResponse, Session, SessionEvent, SessionOptions, Subscription, Turn, TurnEvents,
-};
+pub use provider::{Provider, ProviderEvents};
+pub use session::{Session, Turn};
 pub use tool::{CancelToken, Tool};
 pub use transcript::{Transcript, TranscriptChange};
 pub use transport::library_version;

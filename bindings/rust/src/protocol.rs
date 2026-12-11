@@ -834,12 +834,139 @@ pub struct CallParams {
     pub params: Option<serde_json::Value>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RespondParams {
+    #[serde(default)]
+    pub session: String,
+    #[serde(default)]
+    pub request_id: String,
+    pub response: Response,
+}
+
+/// One JSON object: "type" and the variant's fields.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Response {
+    Permission(PermissionResponse),
+    UserInput(UserInputResponse),
+    Elicitation(ElicitationResponse),
+    Native(NativeResponse),
+}
+
+impl From<PermissionResponse> for Response {
+    fn from(v: PermissionResponse) -> Self {
+        Self::Permission(v)
+    }
+}
+
+impl From<UserInputResponse> for Response {
+    fn from(v: UserInputResponse) -> Self {
+        Self::UserInput(v)
+    }
+}
+
+impl From<ElicitationResponse> for Response {
+    fn from(v: ElicitationResponse) -> Self {
+        Self::Elicitation(v)
+    }
+}
+
+impl From<NativeResponse> for Response {
+    fn from(v: NativeResponse) -> Self {
+        Self::Native(v)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct RespondParams {
-    pub session: String,
-    pub request_id: String,
-    pub response: serde_json::Value,
+pub struct PermissionResponse {
+    #[serde(skip_serializing_if = "is_default")]
+    pub decision: PermissionDecision,
+    #[serde(skip_serializing_if = "is_default")]
+    pub message: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub updated_input: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "is_default")]
+    pub native: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "is_default")]
+    pub automatic: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionDecision {
+    Allow,
+    AllowSession,
+    AllowAlways,
+    #[default]
+    Deny,
+    Cancel,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UserInputResponse {
+    #[serde(skip_serializing_if = "is_default")]
+    pub answers: Option<HashMap<String, Vec<String>>>,
+    #[serde(skip_serializing_if = "is_default")]
+    pub unanswered: Option<HashMap<String, UnansweredReason>>,
+    #[serde(skip_serializing_if = "is_default")]
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnansweredReason {
+    #[default]
+    Skipped,
+    RepliedInChat,
+    Dismissed,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ElicitationResponse {
+    #[serde(skip_serializing_if = "is_default")]
+    pub action: ElicitationResponseAction,
+    #[serde(skip_serializing_if = "is_default")]
+    pub content: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "is_default")]
+    pub mcp_meta: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ElicitationResponseAction {
+    Accept,
+    #[default]
+    Decline,
+    Cancel,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NativeResponse {
+    #[serde(skip_serializing_if = "is_default")]
+    pub result: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "is_default")]
+    pub error: Option<NativeResponseError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NativeResponseError {
+    pub code: i64,
+    #[serde(skip_serializing_if = "is_default")]
+    pub message: String,
+}
+
+impl Default for NativeResponseError {
+    fn default() -> Self {
+        Self {
+            code: -32603,
+            message: Default::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1528,17 +1655,6 @@ pub enum PermissionKind {
     PlanApproval,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PermissionDecision {
-    Allow,
-    AllowSession,
-    AllowAlways,
-    #[default]
-    Deny,
-    Cancel,
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UserInputRequest {
@@ -1935,87 +2051,6 @@ pub enum ToolContentType {
     #[default]
     Text,
     Image,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PermissionResponse {
-    #[serde(skip_serializing_if = "is_default")]
-    pub decision: PermissionDecision,
-    #[serde(skip_serializing_if = "is_default")]
-    pub message: String,
-    #[serde(skip_serializing_if = "is_default")]
-    pub updated_input: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "is_default")]
-    pub native: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "is_default")]
-    pub automatic: bool,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct UserInputResponse {
-    #[serde(skip_serializing_if = "is_default")]
-    pub answers: Option<HashMap<String, Vec<String>>>,
-    #[serde(skip_serializing_if = "is_default")]
-    pub unanswered: Option<HashMap<String, UnansweredReason>>,
-    #[serde(skip_serializing_if = "is_default")]
-    pub cancelled: bool,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UnansweredReason {
-    #[default]
-    Skipped,
-    RepliedInChat,
-    Dismissed,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ElicitationResponse {
-    #[serde(skip_serializing_if = "is_default")]
-    pub action: ElicitationResponseAction,
-    #[serde(skip_serializing_if = "is_default")]
-    pub content: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "is_default")]
-    pub mcp_meta: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ElicitationResponseAction {
-    Accept,
-    #[default]
-    Decline,
-    Cancel,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct NativeResponse {
-    #[serde(skip_serializing_if = "is_default")]
-    pub result: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "is_default")]
-    pub error: Option<NativeResponseError>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct NativeResponseError {
-    pub code: i64,
-    #[serde(skip_serializing_if = "is_default")]
-    pub message: String,
-}
-
-impl Default for NativeResponseError {
-    fn default() -> Self {
-        Self {
-            code: -32603,
-            message: Default::default(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

@@ -48,7 +48,7 @@ func main() {
 	appendSystem := flag.String("append-system", "", "append to the system prompt")
 	title := flag.String("title", "", "name the new session")
 	sessionID := flag.String("session-id", "", "ID for the new session (Claude needs a UUID)")
-	fork := flag.Bool("fork", false, "with -resume, continue in a new session and keep the original")
+	fork := flag.String("fork", "", "fork this stored session: continue in a new session and keep the original")
 	forkAt := flag.String("fork-at", "", "with -fork, keep the conversation only through this turn")
 	allowTools := flag.String("allow-tools", "", "comma-separated tools that run without asking")
 	denyTools := flag.String("deny-tools", "", "comma-separated tools the model may not use")
@@ -128,8 +128,11 @@ func main() {
 	// These describe only the first session; /new and /provider start
 	// plain ones.
 	start := a.cfg
-	start.ResumeID, start.Fork, start.ForkAtTurn = *resume, *fork, *forkAt
-	start.Title, start.SessionID = *title, *sessionID
+	start.ResumeID = *resume
+	if *fork != "" {
+		start.Fork = &agent.Fork{ID: *fork, AtTurn: *forkAt}
+	}
+	start.Title, start.NewSessionID = *title, *sessionID
 	if err := a.start(a.provider, start); err != nil {
 		fmt.Fprintln(os.Stderr, "start:", err)
 		os.Exit(1)
@@ -143,7 +146,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, "run:", err)
 			os.Exit(1)
 		}
-		if err != nil {
+		if res.Err() != nil {
 			os.Exit(1)
 		}
 		return
@@ -328,7 +331,7 @@ func (a *app) loop() {
 				return
 			}
 			a.printf("\n[interrupting]\n")
-			if err := a.session().Interrupt(a.ctx); err != nil {
+			if err := a.session().Interrupt(a.ctx, ""); err != nil {
 				a.printf("interrupt: %v\n", err)
 			}
 		}

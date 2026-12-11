@@ -5,8 +5,10 @@
 //!
 //! The wire rules mirror `json.write`: snake_case field names, fields at their
 //! default value left out (so decoders default every missing field), enums as
-//! tag names, `RawJson` as any JSON, and a struct whose `jsonStringify` writes
-//! one union field flattened (such as `Event`) as one object tagged "type".
+//! tag names, `RawJson` as any JSON, a struct whose `jsonStringify` writes
+//! one union field flattened (such as `Event`) as one object tagged "type",
+//! and a union (such as `Response`) as one object tagged "type" holding the
+//! variant's fields.
 const std = @import("std");
 const agent = @import("agent");
 const types = agent.types;
@@ -41,17 +43,16 @@ const option_types: []const type = blk: {
 /// The protocol types, in `rpc.zig` order. Everything they reference is
 /// exported too.
 const roots = [_]type{
-    rpc.InitializeParams,        rpc.InitializeResult,          rpc.ProviderInfo,        rpc.ProviderParams,
-    rpc.ListModelsParams,        rpc.ListSessionsParams,        rpc.ReadHistoryParams,   rpc.StoredSessionParams,
-    rpc.ProviderCallParams,      rpc.ProviderRateLimitsParams,  rpc.LoginParams,         rpc.FinishLoginParams,
-    rpc.CancelLoginParams,       rpc.StartParams,               rpc.ForkParams,          rpc.StartResult,
-    rpc.SessionParams,           rpc.SendParams,                rpc.SendResult,          rpc.WaitParams,
-    rpc.InterruptParams,         rpc.TurnParams,                rpc.SetModelParams,      rpc.SetEffortParams,
-    rpc.SetPermissionModeParams, rpc.SetTitleParams,            rpc.SetGoalParams,       rpc.CompactParams,
-    rpc.StopTaskParams,          rpc.CallParams,                rpc.RespondParams,       rpc.EventNotification,
-    rpc.ClosedNotification,      rpc.ProviderEventNotification, rpc.ToolCallParams,      types.Event,
-    types.ToolResult,            types.PermissionResponse,      types.UserInputResponse, types.ElicitationResponse,
-    types.NativeResponse,
+    rpc.InitializeParams,        rpc.InitializeResult,          rpc.ProviderInfo,      rpc.ProviderParams,
+    rpc.ListModelsParams,        rpc.ListSessionsParams,        rpc.ReadHistoryParams, rpc.StoredSessionParams,
+    rpc.ProviderCallParams,      rpc.ProviderRateLimitsParams,  rpc.LoginParams,       rpc.FinishLoginParams,
+    rpc.CancelLoginParams,       rpc.StartParams,               rpc.ForkParams,        rpc.StartResult,
+    rpc.SessionParams,           rpc.SendParams,                rpc.SendResult,        rpc.WaitParams,
+    rpc.InterruptParams,         rpc.TurnParams,                rpc.SetModelParams,    rpc.SetEffortParams,
+    rpc.SetPermissionModeParams, rpc.SetTitleParams,            rpc.SetGoalParams,     rpc.CompactParams,
+    rpc.StopTaskParams,          rpc.CallParams,                rpc.RespondParams,     rpc.EventNotification,
+    rpc.ClosedNotification,      rpc.ProviderEventNotification, rpc.ToolCallParams,    types.Event,
+    types.ToolResult,
 } ++ option_types;
 
 const Method = struct {
@@ -169,6 +170,9 @@ const Kind = enum {
     /// Another name for `T`, for a flattened union variant whose payload
     /// type is shared or named differently.
     alias,
+    /// A union written as the variant's fields and its tag as "type". Its
+    /// variants keep their payload types' own names.
+    tagged,
 };
 
 const Def = struct { name: []const u8, T: type, kind: Kind };
@@ -197,7 +201,7 @@ const input_defs: []const Def = blk: {
 };
 
 fn visit(comptime list: []const Def, comptime T: type, comptime context: []const u8) []const Def {
-    if (T == void or comptime isAnyJson(T)) return list;
+    if (T == void or T == RawJson) return list;
     switch (@typeInfo(T)) {
         .optional => |o| return visit(list, o.child, context),
         .pointer => |p| {
@@ -232,16 +236,18 @@ fn visit(comptime list: []const Def, comptime T: type, comptime context: []const
             for (info.field_names, info.field_types) |f, FT| out = visit(out, FT, name ++ pascal(f));
             return out;
         },
-        .@"union" => @compileError("bindgen: a union must be the one union field of a struct with jsonStringify: " ++ @typeName(T)),
+        .@"union" => |info| {
+            if (find(list, T) != null) return list;
+            const name = typeName(T, context);
+            var out: []const Def = list ++ [_]Def{.{ .name = name, .T = T, .kind = .tagged }};
+            for (info.field_names, info.field_types) |v, P| {
+                if (!isRecord(P) or isAnonymous(P)) @compileError("bindgen: variant " ++ v ++ " of " ++ name ++ " must be a named struct");
+                out = visit(out, P, "");
+            }
+            return out;
+        },
         else => @compileError("bindgen: unsupported type " ++ @typeName(T)),
     }
-}
-
-/// Types the bindings see as any JSON: `RawJson`, and `types.Response`,
-/// a union not inside a flattened struct, which bindgen cannot generate
-/// yet (its variant names clash with `Event` variants).
-fn isAnyJson(comptime T: type) bool {
-    return T == RawJson or T == types.Response;
 }
 
 fn find(comptime list: []const Def, comptime T: type) ?usize {
@@ -326,6 +332,13 @@ fn checkNames(comptime list: []const Def) void {
     for (list) |d| {
         names = names ++ [_][]const u8{d.name};
         if (d.kind == .flattened) names = names ++ [_][]const u8{ d.name ++ "Meta", d.name ++ "Type", d.name ++ "Payload" };
+        if (d.kind == .tagged) {
+            names = names ++ [_][]const u8{ d.name ++ "Type", d.name ++ "Payload" };
+            for (@typeInfo(d.T).@"union".field_names) |v| if (eql(pascal(v), unknown_variant)) @compileError("bindgen: variant " ++ v ++ " clashes with the fallback variant in " ++ d.name);
+            for (@typeInfo(d.T).@"union".field_types) |P| {
+                for (@typeInfo(P).@"struct".field_names) |pf| if (eql(pf, "type")) @compileError("bindgen: payload field \"type\" clashes with the tag in " ++ d.name);
+            }
+        }
         if (d.kind == .flattened) {
             const union_name = flattenedField(d.T).?;
             const meta = @typeInfo(d.T).@"struct".field_names;
@@ -512,17 +525,14 @@ fn Union(comptime d: Def) type {
 
 // ---------------------------------------------------------------- binding methods
 
-const Lang = enum { go, rust, typescript };
-
 /// A binding method whose body only builds the params and sends the request:
-/// `provider/*` methods on the client, `session/*` methods on the session.
-/// Its arguments are the params fields after `session`, in order.
+/// `provider/*` methods on the provider object, `session/*` methods on the
+/// session. Its arguments are the params fields after `provider` or
+/// `session`, in order.
 const Wrapper = struct {
     method: []const u8,
     /// Arguments named differently from their field, as field and name.
     renames: []const [2][]const u8 = &.{},
-    /// Bindings whose method of this name does more, so it is written by hand.
-    hand_written: []const Lang = &.{},
 };
 
 const wrappers = [_]Wrapper{
@@ -531,39 +541,27 @@ const wrappers = [_]Wrapper{
     .{ .method = "provider/listSessions" },
     .{ .method = "provider/readHistory" },
     .{ .method = "provider/deleteSession" },
+    .{ .method = "provider/archiveSession" },
+    .{ .method = "provider/unarchiveSession" },
     .{ .method = "provider/listSubagents" },
     .{ .method = "provider/call" },
+    .{ .method = "provider/rateLimits" },
+    .{ .method = "provider/login" },
+    .{ .method = "provider/finishLogin" },
+    .{ .method = "provider/cancelLogin" },
+    .{ .method = "provider/logout" },
     .{ .method = "session/state" },
     .{ .method = "session/interrupt" },
     .{ .method = "session/setModel" },
     .{ .method = "session/setEffort" },
     .{ .method = "session/setPermissionMode", .renames = &.{.{ "mode", "permission_mode" }} },
     .{ .method = "session/setTitle" },
+    .{ .method = "session/setGoal" },
     .{ .method = "session/compact" },
     .{ .method = "session/rewind" },
     .{ .method = "session/stopTask" },
     .{ .method = "session/rateLimits" },
     .{ .method = "session/call" },
-};
-
-/// A session method that answers a request with one kind of response: its
-/// arguments are the request ID, then the response fields of the same name.
-/// Generated for Go and Rust; TypeScript puts these helpers on the events.
-const Answer = struct {
-    name: []const u8,
-    doc: []const u8,
-    Response: type,
-    /// Response fields set to an enum tag, as field and tag.
-    tags: []const [2][]const u8 = &.{},
-    args: []const []const u8 = &.{},
-};
-
-const answers = [_]Answer{
-    .{ .name = "allow", .doc = "Allows a permission request once.", .Response = types.PermissionResponse, .tags = &.{.{ "decision", "allow" }} },
-    .{ .name = "deny", .doc = "Denies a permission request; the message tells the model why.", .Response = types.PermissionResponse, .tags = &.{.{ "decision", "deny" }}, .args = &.{"message"} },
-    .{ .name = "answer", .doc = "Answers a user input request: question IDs to the chosen option labels or free text.", .Response = types.UserInputResponse, .args = &.{"answers"} },
-    .{ .name = "accept", .doc = "Accepts an elicitation with its form content.", .Response = types.ElicitationResponse, .tags = &.{.{ "action", "accept" }}, .args = &.{"content"} },
-    .{ .name = "decline", .doc = "Declines an elicitation.", .Response = types.ElicitationResponse, .tags = &.{.{ "action", "decline" }} },
 };
 
 /// One argument of a generated method and the field it sets.
@@ -584,9 +582,11 @@ fn onSession(comptime w: Wrapper) bool {
     return std.mem.startsWith(u8, w.method, "session/");
 }
 
-fn generatedFor(comptime w: Wrapper, comptime lang: Lang) bool {
-    for (w.hand_written) |l| if (l == lang) return false;
-    return true;
+/// The params field the receiver fills: `session` or `provider`.
+fn receiverField(comptime w: Wrapper) []const u8 {
+    if (onSession(w)) return "session";
+    if (std.mem.startsWith(u8, w.method, "provider/")) return "provider";
+    @compileError("bindgen: wrapper " ++ w.method ++ " is neither a session nor a provider method");
 }
 
 /// The method name after its namespace, such as `setModel`.
@@ -604,15 +604,16 @@ fn wrapperDoc(comptime w: Wrapper) []const u8 {
 fn wrapperArgs(comptime w: Wrapper) []const Arg {
     @setEvalBranchQuota(1_000_000);
     const fields = fieldsOf(methodNamed(w.method).Params, null);
-    if (onSession(w) and (fields.len == 0 or !eql(fields[0].name, "session")))
-        @compileError("bindgen: the params of " ++ w.method ++ " do not start with session");
+    const receiver = receiverField(w);
+    if (fields.len == 0 or !eql(fields[0].name, receiver))
+        @compileError("bindgen: the params of " ++ w.method ++ " do not start with " ++ receiver);
     for (w.renames) |r| {
         for (fields) |f| {
             if (eql(f.name, r[0])) break;
         } else @compileError("bindgen: no field " ++ r[0] ++ " to rename in " ++ w.method);
     }
     var out: []const Arg = &.{};
-    for (fields[if (onSession(w)) 1 else 0..]) |f| {
+    for (fields[1..]) |f| {
         var name = f.name;
         for (w.renames) |r| if (eql(r[0], f.name)) {
             name = r[1];
@@ -622,15 +623,15 @@ fn wrapperArgs(comptime w: Wrapper) []const Arg {
     return out;
 }
 
-fn answerArgs(comptime a: Answer) []const Arg {
-    var out: []const Arg = &.{};
-    for (a.args) |n| out = out ++ [_]Arg{.{ .field = n, .name = n, .T = @FieldType(a.Response, n), .optional = false }};
-    return out;
-}
-
 /// The argument as a field, so a named string value takes its group's type.
 fn argField(comptime a: Arg) Field {
     return .{ .name = a.name, .T = a.T, .default = null };
+}
+
+/// The argument's field is typed with the argument's named-value group, so
+/// it takes the argument without a conversion.
+fn fieldTyped(comptime a: Arg) bool {
+    return stringGroup(.{ .name = a.field, .T = a.T, .default = null }) != null;
 }
 
 /// An optional raw JSON argument: any value, where null sends none.
@@ -689,7 +690,7 @@ fn goArgType(comptime a: Arg) []const u8 {
 
 fn goArgExpr(comptime a: Arg) []const u8 {
     if (isRawArg(a)) return goLocal(a.name) ++ "JSON";
-    if (stringGroup(argField(a)) != null) return "string(" ++ goLocal(a.name) ++ ")";
+    if (stringGroup(argField(a)) != null and !fieldTyped(a)) return "string(" ++ goLocal(a.name) ++ ")";
     return goLocal(a.name);
 }
 
@@ -728,9 +729,9 @@ fn goWrapper(comptime w: Wrapper) []const u8 {
     const m = methodNamed(w.method);
     const args = wrapperArgs(w);
     const name = upperFirst(baseName(w));
-    const receiver = if (onSession(w)) "s *Session" else "c *Client";
-    const call = if (onSession(w)) "s.client.call" else "c.call";
-    const params = goLiteral(nameOf(m.Params), if (onSession(w)) &.{"Session: s.handle"} else &.{}, args);
+    const receiver = if (onSession(w)) "s *Session" else "p *Provider";
+    const call = if (onSession(w)) "s.client.call" else "p.client.call";
+    const params = goLiteral(nameOf(m.Params), if (onSession(w)) &.{"Session: s.handle"} else &.{"Provider: p.key"}, args);
     const request = call ++ "(ctx, Method" ++ pascal(m.name) ++ ", " ++ params;
     const prelude = goRawPrelude(args);
     var doc: []const u8 = wrapperDoc(w) ++ goRawNotes(args);
@@ -758,27 +759,10 @@ fn goWrapper(comptime w: Wrapper) []const u8 {
         "func (" ++ receiver ++ ") " ++ name ++ "(" ++ param_list ++ ") " ++ result ++ " {\n" ++ prelude ++ body ++ "}\n";
 }
 
-fn goTags(comptime a: Answer) []const []const u8 {
-    var out: []const []const u8 = &.{};
-    for (a.tags) |t| out = out ++ [_][]const u8{goName(t[0]) ++ ": " ++ goEnumConst(@FieldType(a.Response, t[0]), t[1])};
-    return out;
-}
-
-fn goAnswer(comptime a: Answer) []const u8 {
-    @setEvalBranchQuota(1_000_000);
-    const args = answerArgs(a);
-    const name = upperFirst(a.name);
-    const response = goLiteral(nameOf(a.Response), goTags(a), args);
-    return commentLines("// ", name ++ " " ++ lowerFirst(a.doc ++ goRawNotes(args)), comment_width) ++
-        "func (s *Session) " ++ name ++ "(ctx context.Context, requestID string" ++ goParamList(args)["ctx context.Context".len..] ++ ") error {\n" ++
-        goRawPrelude(args) ++ "\treturn s.Respond(ctx, requestID, " ++ response ++ ")\n}\n";
-}
-
 fn emitGoMethods(w: *Writer) Writer.Error!void {
     @setEvalBranchQuota(1_000_000);
     try w.writeAll(comptime "// " ++ header ++ "\n\npackage agent\n\nimport \"context\"\n");
-    inline for (wrappers) |x| if (comptime generatedFor(x, .go)) try w.writeAll(comptime "\n" ++ goWrapper(x));
-    inline for (answers) |a| try w.writeAll(comptime "\n" ++ goAnswer(a));
+    inline for (wrappers) |x| try w.writeAll(comptime "\n" ++ goWrapper(x));
 }
 
 // ---------------------------------------------------------------- Rust methods
@@ -787,10 +771,7 @@ fn rustArgType(comptime a: Arg) []const u8 {
     if (isRawArg(a)) return "serde_json::Value";
     if (stringGroup(argField(a))) |G| return "impl Into<" ++ pascal(groupName(G)) ++ ">";
     if (a.T == []const u8) return "&str";
-    return switch (@typeInfo(a.T)) {
-        .optional => |o| rustRef(o.child),
-        else => rustRef(a.T),
-    };
+    return rustRef(a.T);
 }
 
 /// The field initializer setting the argument's field.
@@ -798,9 +779,8 @@ fn rustArgInit(comptime a: Arg) []const u8 {
     const n = rustField(a.name);
     const f = rustField(a.field);
     if (isRawArg(a)) return f ++ ": (!" ++ n ++ ".is_null()).then_some(" ++ n ++ ")";
-    if (stringGroup(argField(a)) != null) return f ++ ": " ++ n ++ ".into().0.into_owned()";
+    if (stringGroup(argField(a)) != null) return f ++ ": " ++ n ++ (if (fieldTyped(a)) ".into()" else ".into().0.into_owned()");
     if (a.T == []const u8) return f ++ ": " ++ n ++ ".into()";
-    if (@typeInfo(a.T) == .optional) return f ++ ": Some(" ++ n ++ ")";
     return if (eql(f, n)) n else f ++ ": " ++ n;
 }
 
@@ -848,7 +828,7 @@ fn rustWrapper(comptime w: Wrapper) []const u8 {
     const m = methodNamed(w.method);
     const args = wrapperArgs(w);
     const result = if (m.Result == void) "()" else if (m.Result == ?RawJson) "serde_json::Value" else rustRef(m.Result);
-    var inits: []const []const u8 = if (onSession(w)) &.{"session: self.session_handle()"} else &.{};
+    var inits: []const []const u8 = if (onSession(w)) &.{"session: self.session_handle()"} else &.{"provider: self.key().into()"};
     for (args) |a| inits = inits ++ [_][]const u8{rustArgInit(a)};
     return commentLines("    /// ", wrapperDoc(w) ++ rustRawNotes(args), comment_width) ++
         rustSignature(serdeSnake(baseName(w)), rustParams(args), result) ++
@@ -856,44 +836,29 @@ fn rustWrapper(comptime w: Wrapper) []const u8 {
         rustAwait("self.request(method::" ++ screamingSnake(m.name) ++ ", params)") ++ "    }\n";
 }
 
-fn rustAnswer(comptime a: Answer) []const u8 {
-    @setEvalBranchQuota(1_000_000);
-    const args = answerArgs(a);
-    var inits: []const []const u8 = &.{};
-    for (a.tags) |t| inits = inits ++ [_][]const u8{rustField(t[0]) ++ ": " ++ nameOf(@FieldType(a.Response, t[0])) ++ "::" ++ pascal(t[1])};
-    for (args) |x| inits = inits ++ [_][]const u8{rustArgInit(x)};
-    if (inits.len < fieldsOf(a.Response, null).len) inits = inits ++ [_][]const u8{"..Default::default()"};
-    return commentLines("    /// ", a.doc ++ rustRawNotes(args), comment_width) ++
-        rustSignature(a.name, @as([]const []const u8, &.{"request_id: &str"}) ++ rustParams(args), "()") ++
-        rustLet("response", nameOf(a.Response), inits) ++
-        rustAwait("self.respond(request_id, response)") ++ "    }\n";
-}
-
 fn emitRustMethods(w: *Writer) Writer.Error!void {
     @setEvalBranchQuota(1_000_000);
     const uses_map = comptime blk: {
-        for (answers) |a| for (answerArgs(a)) |x| if (std.mem.indexOf(u8, rustArgType(x), "HashMap") != null) break :blk true;
         for (wrappers) |x| for (wrapperArgs(x)) |y| if (std.mem.indexOf(u8, rustArgType(y), "HashMap") != null) break :blk true;
         break :blk false;
     };
     try w.writeAll(comptime "// " ++ header ++ "\n\n");
-    try w.writeAll("use crate::client::Client;\nuse crate::error::Result;\nuse crate::protocol::*;\nuse crate::session::Session;\n");
+    try w.writeAll("use crate::error::Result;\nuse crate::protocol::*;\nuse crate::provider::Provider;\nuse crate::session::Session;\n");
     if (uses_map) try w.writeAll("use std::collections::HashMap;\n");
-    try w.writeAll("\nimpl Client {\n");
+    try w.writeAll("\nimpl Provider {\n");
     var first = true;
-    inline for (wrappers) |x| if (comptime !onSession(x) and generatedFor(x, .rust)) {
+    inline for (wrappers) |x| if (comptime !onSession(x)) {
         if (!first) try w.writeAll("\n");
         first = false;
         try w.writeAll(comptime rustWrapper(x));
     };
     try w.writeAll("}\n\nimpl Session {\n");
     first = true;
-    inline for (wrappers) |x| if (comptime onSession(x) and generatedFor(x, .rust)) {
+    inline for (wrappers) |x| if (comptime onSession(x)) {
         if (!first) try w.writeAll("\n");
         first = false;
         try w.writeAll(comptime rustWrapper(x));
     };
-    inline for (answers) |a| try w.writeAll(comptime "\n" ++ rustAnswer(a));
     try w.writeAll("}\n");
 }
 
@@ -901,11 +866,11 @@ fn emitRustMethods(w: *Writer) Writer.Error!void {
 
 /// The protocol type names `T` refers to.
 fn tsNames(comptime T: type) []const []const u8 {
-    if (T == void or comptime isAnyJson(T)) return &.{};
+    if (T == void or T == RawJson) return &.{};
     return switch (@typeInfo(T)) {
         .optional => |o| tsNames(o.child),
         .pointer => |p| if (p.child == u8) &.{} else tsNames(p.child),
-        .@"enum" => &.{nameOf(T)},
+        .@"enum", .@"union" => &.{nameOf(T)},
         .@"struct" => if (isMap(T)) tsNames(MapValue(T)) else &.{nameOf(T)},
         else => &.{},
     };
@@ -914,12 +879,12 @@ fn tsNames(comptime T: type) []const []const u8 {
 fn tsImports() []const []const u8 {
     @setEvalBranchQuota(1_000_000);
     var all: []const []const u8 = &.{"Methods"};
-    for (wrappers) |x| if (generatedFor(x, .typescript)) {
+    for (wrappers) |x| {
         all = all ++ tsNames(methodNamed(x.method).Result);
         for (wrapperArgs(x)) |a| {
             all = all ++ if (stringGroup(argField(a))) |G| &[_][]const u8{pascal(groupName(G))} else tsNames(a.T);
         }
-    };
+    }
     var out: []const []const u8 = &.{};
     for (all) |n| {
         for (out) |o| {
@@ -949,7 +914,7 @@ fn tsWrapper(comptime w: Wrapper) []const u8 {
         fields = fields ++ [_][]const u8{if (eql(a.field, camel(a.name))) a.field else a.field ++ ": " ++ camel(a.name)};
     }
     const object = if (fields.len == 0) "{}" else "{ " ++ join(fields, ", ") ++ " }";
-    const request = (if (onSession(w)) "this.sessionRequest(" else "this.request(") ++ quote(m.name) ++ ", " ++ object ++ ")";
+    const request = (if (onSession(w)) "this.sessionRequest(" else "this.providerRequest(") ++ quote(m.name) ++ ", " ++ object ++ ")";
     const signature = baseName(w) ++ "(" ++ join(params, ", ") ++ "): Promise<";
     return tsDoc(wrapperDoc(w)) ++ if (m.Result == void)
         "  async " ++ signature ++ "void> {\n    await " ++ request ++ ";\n  }\n"
@@ -961,13 +926,16 @@ fn emitTypeScriptMethods(w: *Writer) Writer.Error!void {
     @setEvalBranchQuota(1_000_000);
     try w.writeAll(comptime "// " ++ header ++ "\n\nimport type { " ++ join(tsImports(), ", ") ++ " } from \"./protocol.ts\";\n\n");
     try w.writeAll(
-        \\/** The `provider/*` methods of `Client` that only send a request. */
-        \\export abstract class ClientMethods {
-        \\  /** Sends any protocol request. */
-        \\  abstract request<M extends keyof Methods>(method: M, params: Methods[M]["params"]): Promise<Methods[M]["result"]>;
+        \\/** The `provider/*` methods of `Provider` that only send a request. */
+        \\export abstract class ProviderMethods {
+        \\  /** Sends a request for this provider: the provider key is added to `params`. */
+        \\  protected abstract providerRequest<M extends keyof Methods>(
+        \\    method: M,
+        \\    params: Omit<Methods[M]["params"], "provider">,
+        \\  ): Promise<Methods[M]["result"]>;
         \\
     );
-    inline for (wrappers) |x| if (comptime !onSession(x) and generatedFor(x, .typescript)) try w.writeAll(comptime "\n" ++ tsWrapper(x));
+    inline for (wrappers) |x| if (comptime !onSession(x)) try w.writeAll(comptime "\n" ++ tsWrapper(x));
     try w.writeAll(
         \\}
         \\
@@ -980,7 +948,7 @@ fn emitTypeScriptMethods(w: *Writer) Writer.Error!void {
         \\  ): Promise<Methods[M]["result"]>;
         \\
     );
-    inline for (wrappers) |x| if (comptime onSession(x) and generatedFor(x, .typescript)) try w.writeAll(comptime "\n" ++ tsWrapper(x));
+    inline for (wrappers) |x| if (comptime onSession(x)) try w.writeAll(comptime "\n" ++ tsWrapper(x));
     try w.writeAll("}\n");
 }
 
@@ -1059,20 +1027,7 @@ fn emitSchema(w: *Writer) Writer.Error!void {
                     try jw.beginObject();
                     try jw.objectField("allOf");
                     try jw.beginArray();
-                    try jw.beginObject();
-                    try jw.objectField("type");
-                    try jw.write("object");
-                    try jw.objectField("properties");
-                    try jw.beginObject();
-                    try jw.objectField("type");
-                    try jw.beginObject();
-                    try jw.objectField("const");
-                    try jw.write(v);
-                    try jw.endObject();
-                    try jw.endObject();
-                    try jw.objectField("required");
-                    try jw.write(&[_][]const u8{"type"});
-                    try jw.endObject();
+                    try schemaTag(&jw, v);
                     try writeRef(&jw, pascal(v));
                     try writeRef(&jw, d.name ++ "Meta");
                     try jw.endArray();
@@ -1084,6 +1039,25 @@ fn emitSchema(w: *Writer) Writer.Error!void {
                 try schemaObject(&jw, defFields(d));
                 try jw.objectField(d.name ++ "Type");
                 try schemaEnum(&jw, @typeInfo(Union(d)).@"union".field_names);
+            },
+            .tagged => {
+                const info = @typeInfo(d.T).@"union";
+                try jw.beginObject();
+                try jw.objectField("oneOf");
+                try jw.beginArray();
+                inline for (info.field_names, info.field_types) |v, P| {
+                    try jw.beginObject();
+                    try jw.objectField("allOf");
+                    try jw.beginArray();
+                    try schemaTag(&jw, v);
+                    try writeRef(&jw, comptime nameOf(P));
+                    try jw.endArray();
+                    try jw.endObject();
+                }
+                try jw.endArray();
+                try jw.endObject();
+                try jw.objectField(d.name ++ "Type");
+                try schemaEnum(&jw, info.field_names);
             },
         }
     }
@@ -1112,6 +1086,24 @@ fn schemaMethod(jw: *std.json.Stringify, comptime m: Method) !void {
     try schemaRef(jw, m.Params);
     try jw.objectField("result");
     try schemaRef(jw, m.Result);
+    try jw.endObject();
+}
+
+/// An object whose "type" is `tag`.
+fn schemaTag(jw: *std.json.Stringify, comptime tag: []const u8) !void {
+    try jw.beginObject();
+    try jw.objectField("type");
+    try jw.write("object");
+    try jw.objectField("properties");
+    try jw.beginObject();
+    try jw.objectField("type");
+    try jw.beginObject();
+    try jw.objectField("const");
+    try jw.write(tag);
+    try jw.endObject();
+    try jw.endObject();
+    try jw.objectField("required");
+    try jw.write(&[_][]const u8{"type"});
     try jw.endObject();
 }
 
@@ -1183,7 +1175,7 @@ fn schemaFieldRef(jw: *std.json.Stringify, comptime f: Field) !void {
 }
 
 fn schemaRef(jw: *std.json.Stringify, comptime T: type) !void {
-    if (comptime isAnyJson(T)) {
+    if (T == RawJson) {
         try jw.beginObject();
         return jw.endObject();
     }
@@ -1220,7 +1212,7 @@ fn schemaRef(jw: *std.json.Stringify, comptime T: type) !void {
             }
             try jw.endObject();
         },
-        .@"enum" => try writeRef(jw, nameOf(T)),
+        .@"enum", .@"union" => try writeRef(jw, nameOf(T)),
         .@"struct" => if (comptime isMap(T)) {
             try jw.beginObject();
             try jw.objectField("type");
@@ -1244,7 +1236,7 @@ fn schemaType(jw: *std.json.Stringify, comptime name: []const u8) !void {
 
 fn tsRef(comptime T: type) []const u8 {
     if (T == void) return "null";
-    if (comptime isAnyJson(T)) return "unknown";
+    if (T == RawJson) return "unknown";
     return switch (@typeInfo(T)) {
         .optional => |o| if (o.child == RawJson) "unknown" else tsRef(o.child) ++ " | null",
         .pointer => |p| if (p.child == u8) "string" else blk: {
@@ -1253,7 +1245,7 @@ fn tsRef(comptime T: type) []const u8 {
         },
         .bool => "boolean",
         .int, .float => "number",
-        .@"enum" => nameOf(T),
+        .@"enum", .@"union" => nameOf(T),
         .@"struct" => if (isMap(T)) "Record<string, " ++ tsRef(MapValue(T)) ++ ">" else nameOf(T),
         else => unreachable,
     };
@@ -1324,6 +1316,19 @@ fn emitTypeScript(w: *Writer) Writer.Error!void {
                 try w.writeAll(comptime "export type " ++ d.name ++ "Of<T extends " ++ d.name ++ "Type> = Extract<" ++ d.name ++ ", { type: T }>;\n\n");
                 try tsInterface(w, d.name ++ "Meta", defFields(d), true);
             },
+            .tagged => {
+                const info = @typeInfo(d.T).@"union";
+                const variants = comptime blk: {
+                    var out: []const []const u8 = &.{};
+                    for (info.field_names, info.field_types) |v, P| out = out ++ [_][]const u8{"({ type: " ++ quote(v) ++ " } & " ++ nameOf(P) ++ ")"};
+                    break :blk out;
+                };
+                try w.writeAll(comptime "/** Discriminated by `type`; the variant's fields share its object. */\n");
+                try w.writeAll(comptime "export type " ++ d.name ++ " =" ++ tsUnion(variants));
+                try w.writeAll(comptime "\nexport type " ++ d.name ++ "Type =" ++ tsUnion(quotedTags(info.field_names)));
+                try w.writeAll(comptime "\n/** The " ++ d.name ++ " variant with type `T`. */\n");
+                try w.writeAll(comptime "export type " ++ d.name ++ "Of<T extends " ++ d.name ++ "Type> = Extract<" ++ d.name ++ ", { type: T }>;\n");
+            },
         }
     }
 }
@@ -1353,7 +1358,7 @@ fn tsInterface(w: *Writer, comptime name: []const u8, comptime fields: []const F
 // ---------------------------------------------------------------- Go
 
 fn goRef(comptime T: type) []const u8 {
-    if (comptime isAnyJson(T)) return "json.RawMessage";
+    if (T == RawJson) return "json.RawMessage";
     return switch (@typeInfo(T)) {
         .optional => |o| if (isRecord(o.child) or switch (@typeInfo(o.child)) {
             .bool, .int, .float => true,
@@ -1363,7 +1368,7 @@ fn goRef(comptime T: type) []const u8 {
         .bool => "bool",
         .int => "int64",
         .float => "float64",
-        .@"enum" => nameOf(T),
+        .@"enum", .@"union" => nameOf(T),
         .@"struct" => if (isMap(T)) "map[string]" ++ goRef(MapValue(T)) else nameOf(T),
         else => unreachable,
     };
@@ -1524,6 +1529,7 @@ fn emitGo(w: *Writer) Writer.Error!void {
                 try goDefaults(w, d.name, fieldsOf(d.T, null));
             },
             .flattened => try goFlattened(w, d),
+            .tagged => try goTagged(w, d),
         }
     }
 }
@@ -1632,17 +1638,91 @@ fn goFlattened(w: *Writer, comptime d: Def) !void {
     try w.writeAll(comptime "\tdefault:\n\t\treturn nil, nil\n\t}\n}\n");
 }
 
+fn goTagged(w: *Writer, comptime d: Def) !void {
+    @setEvalBranchQuota(1_000_000);
+    const n = d.name;
+    const info = @typeInfo(d.T).@"union";
+    try w.writeAll(comptime "// " ++ n ++ " is one JSON object: \"type\" and the fields of the variant\n");
+    try w.writeAll(comptime "// struct that matches it.\n");
+    try w.writeAll(comptime "type " ++ n ++ " struct {\n");
+    try writeAligned(w, "\t", &.{
+        &.{ "Type", n ++ "Type", "`json:\"type\"`" },
+        &.{ "Payload", n ++ "Payload", "`json:\"-\"`" },
+    });
+    try w.writeAll("}\n\n");
+    try goEnum(w, n ++ "Type", info.field_names);
+    try w.writeAll(comptime "\n// " ++ n ++ "Payload is the variant struct of one " ++ n ++ " type.\n");
+    try w.writeAll(comptime "type " ++ n ++ "Payload interface {\n\t" ++ n ++ "Type() " ++ n ++ "Type\n}\n\n");
+    const rows = comptime blk: {
+        var out: []const Row = &.{};
+        for (info.field_names, info.field_types) |v, P| out = out ++ [_]Row{&.{ "func (" ++ nameOf(P) ++ ") " ++ n ++ "Type() " ++ n ++ "Type", "{ return " ++ n ++ "Type" ++ goName(v) ++ " }" }};
+        break :blk out;
+    };
+    try writeAligned(w, "", rows);
+    try w.writeAll(comptime goTemplate(n,
+        \\
+        \\// MarshalJSON writes the type and the variant's fields as one object.
+        \\func (r $) MarshalJSON() ([]byte, error) {
+        \\    t := r.Type
+        \\    if r.Payload != nil {
+        \\        t = r.Payload.$Type()
+        \\    }
+        \\    out, err := json.Marshal(t)
+        \\    if err != nil {
+        \\        return nil, err
+        \\    }
+        \\    out = append([]byte(`{"type":`), out...)
+        \\    if r.Payload != nil {
+        \\        b, err := json.Marshal(r.Payload)
+        \\        if err != nil {
+        \\            return nil, err
+        \\        }
+        \\        if len(b) > 2 {
+        \\            out = append(out, ',')
+        \\            out = append(out, b[1:len(b)-1]...)
+        \\        }
+        \\    }
+        \\    return append(out, '}'), nil
+        \\}
+        \\
+        \\// UnmarshalJSON decodes the variant struct that matches "type". Payload
+        \\// stays nil for a type this file does not know.
+        \\func (r *$) UnmarshalJSON(data []byte) error {
+        \\    var head struct {
+        \\        Type $Type `json:"type"`
+        \\    }
+        \\    if err := json.Unmarshal(data, &head); err != nil {
+        \\        return err
+        \\    }
+        \\    payload, err := decode$Payload(head.Type, data)
+        \\    if err != nil {
+        \\        return err
+        \\    }
+        \\    *r = ${Type: head.Type, Payload: payload}
+        \\    return nil
+        \\}
+        \\
+        \\
+    ));
+    try w.writeAll(comptime "func decode" ++ n ++ "Payload(t " ++ n ++ "Type, data []byte) (" ++ n ++ "Payload, error) {\n\tswitch t {\n");
+    inline for (info.field_names, info.field_types) |v, P| {
+        try w.writeAll(comptime "\tcase " ++ n ++ "Type" ++ goName(v) ++ ":\n");
+        try w.writeAll(comptime "\t\tvar p " ++ nameOf(P) ++ "\n\t\terr := json.Unmarshal(data, &p)\n\t\treturn p, err\n");
+    }
+    try w.writeAll("\tdefault:\n\t\treturn nil, nil\n\t}\n}\n");
+}
+
 // ---------------------------------------------------------------- Rust
 
 fn rustRef(comptime T: type) []const u8 {
-    if (comptime isAnyJson(T)) return "serde_json::Value";
+    if (T == RawJson) return "serde_json::Value";
     return switch (@typeInfo(T)) {
         .optional => |o| "Option<" ++ rustRef(o.child) ++ ">",
         .pointer => |p| if (p.child == u8) "String" else "Vec<" ++ rustRef(p.child) ++ ">",
         .bool => "bool",
         .int => "i64",
         .float => "f64",
-        .@"enum" => nameOf(T),
+        .@"enum", .@"union" => nameOf(T),
         .@"struct" => if (isMap(T)) "HashMap<String, " ++ rustRef(MapValue(T)) ++ ">" else nameOf(T),
         else => unreachable,
     };
@@ -1669,13 +1749,15 @@ fn rustDefaultExpr(comptime f: Field) []const u8 {
 
 const rust_derive = "#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]\n";
 
-/// Rust's `Default` exists for the type: false for a flattened struct, which
-/// has no default variant, and for structs that hold one.
+/// Rust's `Default` exists for the type: false for a flattened struct or a
+/// tagged union, which have no default variant, and for structs that hold
+/// one.
 fn rustHasDefault(comptime T: type) bool {
     return switch (@typeInfo(T)) {
         .@"struct" => if (!isRecord(T)) true else if (flattenedField(T) != null) false else for (fieldsOf(T, null)) |f| {
             if (!rustHasDefault(f.T)) break false;
         } else true,
+        .@"union" => false,
         else => true,
     };
 }
@@ -1737,6 +1819,22 @@ fn rustEnum(w: *Writer, comptime name: []const u8, comptime E: type) !void {
     try w.writeAll(comptime "}\n");
 }
 
+fn rustTagged(w: *Writer, comptime d: Def) !void {
+    @setEvalBranchQuota(1_000_000);
+    const n = d.name;
+    const info = @typeInfo(d.T).@"union";
+    try w.writeAll(comptime "/// One JSON object: \"type\" and the variant's fields.\n");
+    try w.writeAll(comptime rust_derive ++ "#[serde(tag = \"type\", rename_all = \"snake_case\")]\npub enum " ++ n ++ " {\n");
+    inline for (info.field_names, info.field_types) |v, P| {
+        if (comptime !eql(serdeSnake(pascal(v)), v)) try w.writeAll(comptime "    #[serde(rename = " ++ quote(v) ++ ")]\n");
+        try w.writeAll(comptime "    " ++ pascal(v) ++ "(" ++ nameOf(P) ++ "),\n");
+    }
+    try w.writeAll("}\n");
+    inline for (info.field_names, info.field_types) |v, P| {
+        try w.writeAll(comptime "\nimpl From<" ++ nameOf(P) ++ "> for " ++ n ++ " {\n    fn from(v: " ++ nameOf(P) ++ ") -> Self {\n        Self::" ++ pascal(v) ++ "(v)\n    }\n}\n");
+    }
+}
+
 fn emitRust(w: *Writer) Writer.Error!void {
     @setEvalBranchQuota(1_000_000);
     try w.writeAll(comptime "// " ++ header ++ "\n\n");
@@ -1791,6 +1889,7 @@ fn emitRust(w: *Writer) Writer.Error!void {
                 try w.writeAll(comptime "    #[serde(untagged)]\n    " ++ unknown_variant ++ "(serde_json::Value),\n");
                 try w.writeAll(comptime "}\n");
             },
+            .tagged => try rustTagged(w, d),
         }
     }
 }

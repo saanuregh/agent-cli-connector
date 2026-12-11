@@ -1,16 +1,17 @@
 //! Folding events into transcript items.
 use agent_cli_connector::{
     ConversationReset, Delta, Event, EventPayload, Item, ItemCompleted, ItemKind, ItemStarted,
-    ItemStatus, ItemUpdated, ItemsRemoved, ReasoningDelta, ToolCall, Transcript, TranscriptChange,
+    ItemStatus, ItemUpdated, ItemsRemoved, PlanStep, PlanStepStatus, PlanUpdated, ReasoningDelta,
+    ToolCall, Transcript, TranscriptChange,
 };
 
 fn ev(payload: EventPayload) -> Event {
     Event {
         payload,
-        provider: String::new(),
         session_id: String::new(),
         turn_id: String::new(),
         time_ms: 0,
+        seq: 0,
         raw: None,
     }
 }
@@ -196,4 +197,74 @@ fn load_keeps_one_item_per_id() {
     assert_eq!(ids, ["a", "b"]);
     assert_eq!(t.item("a").unwrap().text, "new");
     assert_eq!(t.item("b").unwrap().id, "b");
+}
+
+#[test]
+fn folds_plan_compaction_and_error_items() {
+    let mut t = Transcript::default();
+    let it = |id: &str, kind: ItemKind, status: ItemStatus, text: &str| Item {
+        kind,
+        status,
+        text: text.into(),
+        ..item(id, "t1")
+    };
+    // A plan item, updated in place as the plan changes.
+    t.apply(&ev(EventPayload::ItemStarted(ItemStarted {
+        item: it("plan", ItemKind::Plan, ItemStatus::InProgress, "1. read"),
+    })));
+    t.apply(&ev(EventPayload::PlanUpdated(PlanUpdated {
+        steps: vec![PlanStep {
+            text: "read".into(),
+            status: PlanStepStatus::Completed,
+            ..Default::default()
+        }],
+        ..Default::default()
+    })));
+    let updated = t.apply(&ev(EventPayload::ItemUpdated(ItemUpdated {
+        item: it(
+            "plan",
+            ItemKind::Plan,
+            ItemStatus::InProgress,
+            "1. read\n2. write",
+        ),
+    })));
+    assert!(updated.is_some());
+    // Compaction: emitted when it starts, completed when it ends.
+    t.apply(&ev(EventPayload::ItemStarted(ItemStarted {
+        item: it("c1", ItemKind::Compaction, ItemStatus::InProgress, ""),
+    })));
+    assert_eq!(t.item("c1").unwrap().status, ItemStatus::InProgress);
+    t.apply(&ev(EventPayload::ItemCompleted(ItemCompleted {
+        item: it("c1", ItemKind::Compaction, ItemStatus::Completed, "summary"),
+    })));
+    // A failed turn ends with an error item.
+    t.apply(&ev(EventPayload::ItemCompleted(ItemCompleted {
+        item: it(
+            "err-t1",
+            ItemKind::Error,
+            ItemStatus::Failed,
+            "the prompt asked to fail",
+        ),
+    })));
+
+    let want = [
+        it(
+            "plan",
+            ItemKind::Plan,
+            ItemStatus::InProgress,
+            "1. read\n2. write",
+        ),
+        it("c1", ItemKind::Compaction, ItemStatus::Completed, "summary"),
+        it(
+            "err-t1",
+            ItemKind::Error,
+            ItemStatus::Failed,
+            "the prompt asked to fail",
+        ),
+    ];
+    assert_eq!(t.items(), want);
+    // Reloading the same items from history gives the same transcript.
+    let mut reloaded = Transcript::default();
+    reloaded.load(t.items().to_vec());
+    assert_eq!(reloaded.items(), t.items());
 }

@@ -62,7 +62,7 @@ func (a *app) show(event agent.Event, state *renderState, reasoning bool) {
 		if ev.Resumed {
 			resumed = ", resumed"
 		}
-		a.printf("\n[%s session %s, %s%s]\n", i.Provider, i.ID, settingsOf(i), resumed)
+		a.printf("\n[%s session %s, %s%s]\n", i.Harness, i.ID, settingsOf(i), resumed)
 	case agent.SessionUpdated:
 		// The harness can report a setting later, such as Claude's effort
 		// when the first turn starts.
@@ -162,11 +162,7 @@ func (a *app) show(event agent.Event, state *renderState, reasoning bool) {
 	case agent.ItemsRemoved:
 		a.printf("\n[the harness withdrew %d items]\n", len(ev.Ids))
 	case agent.ConversationReset:
-		note := ""
-		if ev.NewSessionID != "" {
-			note = ", new session " + ev.NewSessionID
-		}
-		a.printf("\n[conversation reset (%s)%s]\n", cmp.Or(ev.Trigger, "unknown reason"), note)
+		a.printf("\n[conversation reset (%s)]\n", cmp.Or(ev.Trigger, "unknown reason"))
 	case agent.RateLimitUpdated:
 		for _, l := range ev.Limits {
 			if l.Status != agent.RateLimitStatusOk && l.Status != "" {
@@ -175,8 +171,8 @@ func (a *app) show(event agent.Event, state *renderState, reasoning bool) {
 		}
 	case agent.HookRun:
 		// Hooks that passed quietly are left to /events.
-		if ev.Done && (ev.Output != "" || ev.Outcome != agent.HookOutcomeSucceeded) {
-			a.printf("\n[hook %s %s %s] %s\n", ev.Event, ev.Name, ev.Status, oneLine(ev.Output, 120))
+		if ev.Done && (len(ev.Entries) > 0 || ev.Outcome != agent.HookOutcomeSucceeded) {
+			a.printf("\n[hook %s %s %s] %s\n", ev.Event, ev.Name, ev.Status, oneLine(hookText(ev.Entries), 120))
 		}
 	case agent.EventsDropped:
 		a.printf("\n[%d events dropped]\n", ev.Count)
@@ -306,3 +302,12 @@ var modeMeanings = map[agent.PermissionMode]string{
 
 // unset names a setting the harness chose without reporting it.
 const unset = "harness default"
+
+// hookText joins the text of a hook's output entries.
+func hookText(entries []agent.HookEntry) string {
+	texts := make([]string, len(entries))
+	for i, e := range entries {
+		texts[i] = e.Text
+	}
+	return strings.Join(texts, " ")
+}

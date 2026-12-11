@@ -202,7 +202,7 @@ func (d *daemon) providers(w http.ResponseWriter, r *http.Request) {
 		wg.Go(func() {
 			ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 			defer cancel()
-			st, err := d.client.Check(ctx, p.Name)
+			st, err := d.client.Provider(p.Name).Check(ctx)
 			if err != nil {
 				out[i].Error = err.Error()
 			}
@@ -331,7 +331,7 @@ func (d *daemon) send(w http.ResponseWriter, r *http.Request, h *hosted) {
 }
 
 func (d *daemon) interrupt(w http.ResponseWriter, r *http.Request, h *hosted) {
-	if err := h.sess.Interrupt(r.Context()); err != nil {
+	if err := h.sess.Interrupt(r.Context(), ""); err != nil {
 		reply(w, http.StatusBadRequest, errorBody(err))
 		return
 	}
@@ -341,13 +341,13 @@ func (d *daemon) interrupt(w http.ResponseWriter, r *http.Request, h *hosted) {
 // requests lists the requests waiting for an answer, so a client that
 // connects late sees what the agent is blocked on.
 func (d *daemon) requests(w http.ResponseWriter, r *http.Request, h *hosted) {
-	pending, err := h.sess.PendingRequests(r.Context())
+	state, err := h.sess.State(r.Context())
 	if err != nil {
 		reply(w, http.StatusBadRequest, errorBody(err))
 		return
 	}
 	out := []json.RawMessage{}
-	for _, req := range pending {
+	for _, req := range state.PendingRequests {
 		out = append(out, encodeEvent(req))
 	}
 	reply(w, http.StatusOK, out)
@@ -369,14 +369,14 @@ func (d *daemon) answer(w http.ResponseWriter, r *http.Request, h *hosted) {
 	if !decode(w, r, &body) {
 		return
 	}
-	pending, err := h.sess.PendingRequests(r.Context())
+	state, err := h.sess.State(r.Context())
 	if err != nil {
 		reply(w, http.StatusBadRequest, errorBody(err))
 		return
 	}
 	rid := r.PathValue("rid")
-	var resp agent.Response
-	for _, ev := range pending {
+	var resp agent.ResponsePayload
+	for _, ev := range state.PendingRequests {
 		switch req := ev.Payload.(type) {
 		case agent.PermissionRequest:
 			if req.ID == rid {

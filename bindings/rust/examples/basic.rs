@@ -72,11 +72,11 @@ async fn run(options: Options, provider: &str, prompt: &str) -> agent_cli_connec
             _ => {}
         }
     }
-    let result = turn.wait().await?;
-    let info = session.info().await?;
+    let result = turn.wait(None).await?;
+    let info = session.info();
     eprintln!(
         "\n[{} {}: {} in, {} out tokens, {} ms]",
-        info.provider,
+        info.harness,
         info.model,
         result.usage.input_tokens,
         result.usage.output_tokens,

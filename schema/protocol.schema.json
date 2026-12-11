@@ -1534,13 +1534,231 @@
         "request_id": {
           "type": "string"
         },
-        "response": {}
+        "response": {
+          "$ref": "#/$defs/Response"
+        }
       },
       "required": [
         "session",
         "request_id",
         "response"
       ]
+    },
+    "Response": {
+      "oneOf": [
+        {
+          "allOf": [
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "const": "permission"
+                }
+              },
+              "required": [
+                "type"
+              ]
+            },
+            {
+              "$ref": "#/$defs/PermissionResponse"
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "const": "user_input"
+                }
+              },
+              "required": [
+                "type"
+              ]
+            },
+            {
+              "$ref": "#/$defs/UserInputResponse"
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "const": "elicitation"
+                }
+              },
+              "required": [
+                "type"
+              ]
+            },
+            {
+              "$ref": "#/$defs/ElicitationResponse"
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "const": "native"
+                }
+              },
+              "required": [
+                "type"
+              ]
+            },
+            {
+              "$ref": "#/$defs/NativeResponse"
+            }
+          ]
+        }
+      ]
+    },
+    "ResponseType": {
+      "type": "string",
+      "enum": [
+        "permission",
+        "user_input",
+        "elicitation",
+        "native"
+      ]
+    },
+    "PermissionResponse": {
+      "type": "object",
+      "properties": {
+        "decision": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/PermissionDecision"
+            }
+          ],
+          "default": "deny"
+        },
+        "message": {
+          "type": "string"
+        },
+        "updated_input": {},
+        "native": {},
+        "automatic": {
+          "type": "boolean"
+        }
+      }
+    },
+    "PermissionDecision": {
+      "type": "string",
+      "enum": [
+        "allow",
+        "allow_session",
+        "allow_always",
+        "deny",
+        "cancel"
+      ]
+    },
+    "UserInputResponse": {
+      "type": "object",
+      "properties": {
+        "answers": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "unanswered": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/UnansweredReason"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cancelled": {
+          "type": "boolean"
+        }
+      }
+    },
+    "UnansweredReason": {
+      "type": "string",
+      "enum": [
+        "skipped",
+        "replied_in_chat",
+        "dismissed"
+      ]
+    },
+    "ElicitationResponse": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/ElicitationResponseAction"
+            }
+          ],
+          "default": "decline"
+        },
+        "content": {},
+        "mcp_meta": {}
+      }
+    },
+    "ElicitationResponseAction": {
+      "type": "string",
+      "enum": [
+        "accept",
+        "decline",
+        "cancel"
+      ]
+    },
+    "NativeResponse": {
+      "type": "object",
+      "properties": {
+        "result": {},
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NativeResponseError"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "NativeResponseError": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "allOf": [
+            {
+              "type": "integer"
+            }
+          ],
+          "default": -32603
+        },
+        "message": {
+          "type": "string"
+        }
+      }
     },
     "EventNotification": {
       "type": "object",
@@ -3267,16 +3485,6 @@
         "plan_approval"
       ]
     },
-    "PermissionDecision": {
-      "type": "string",
-      "enum": [
-        "allow",
-        "allow_session",
-        "allow_always",
-        "deny",
-        "cancel"
-      ]
-    },
     "UserInputRequest": {
       "type": "object",
       "properties": {
@@ -3854,127 +4062,6 @@
         "text",
         "image"
       ]
-    },
-    "PermissionResponse": {
-      "type": "object",
-      "properties": {
-        "decision": {
-          "allOf": [
-            {
-              "$ref": "#/$defs/PermissionDecision"
-            }
-          ],
-          "default": "deny"
-        },
-        "message": {
-          "type": "string"
-        },
-        "updated_input": {},
-        "native": {},
-        "automatic": {
-          "type": "boolean"
-        }
-      }
-    },
-    "UserInputResponse": {
-      "type": "object",
-      "properties": {
-        "answers": {
-          "anyOf": [
-            {
-              "type": "object",
-              "additionalProperties": {
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              }
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "unanswered": {
-          "anyOf": [
-            {
-              "type": "object",
-              "additionalProperties": {
-                "$ref": "#/$defs/UnansweredReason"
-              }
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "cancelled": {
-          "type": "boolean"
-        }
-      }
-    },
-    "UnansweredReason": {
-      "type": "string",
-      "enum": [
-        "skipped",
-        "replied_in_chat",
-        "dismissed"
-      ]
-    },
-    "ElicitationResponse": {
-      "type": "object",
-      "properties": {
-        "action": {
-          "allOf": [
-            {
-              "$ref": "#/$defs/ElicitationResponseAction"
-            }
-          ],
-          "default": "decline"
-        },
-        "content": {},
-        "mcp_meta": {}
-      }
-    },
-    "ElicitationResponseAction": {
-      "type": "string",
-      "enum": [
-        "accept",
-        "decline",
-        "cancel"
-      ]
-    },
-    "NativeResponse": {
-      "type": "object",
-      "properties": {
-        "result": {},
-        "error": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/NativeResponseError"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      }
-    },
-    "NativeResponseError": {
-      "type": "object",
-      "properties": {
-        "code": {
-          "allOf": [
-            {
-              "type": "integer"
-            }
-          ],
-          "default": -32603
-        },
-        "message": {
-          "type": "string"
-        }
-      }
     },
     "ClaudeOptions": {
       "type": "object",

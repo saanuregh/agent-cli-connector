@@ -541,9 +541,188 @@ type CallParams struct {
 }
 
 type RespondParams struct {
-	Session   string          `json:"session"`
-	RequestID string          `json:"request_id"`
-	Response  json.RawMessage `json:"response"`
+	Session   string   `json:"session"`
+	RequestID string   `json:"request_id"`
+	Response  Response `json:"response"`
+}
+
+// Response is one JSON object: "type" and the fields of the variant
+// struct that matches it.
+type Response struct {
+	Type    ResponseType    `json:"type"`
+	Payload ResponsePayload `json:"-"`
+}
+
+type ResponseType string
+
+const (
+	ResponseTypePermission  ResponseType = "permission"
+	ResponseTypeUserInput   ResponseType = "user_input"
+	ResponseTypeElicitation ResponseType = "elicitation"
+	ResponseTypeNative      ResponseType = "native"
+)
+
+// ResponsePayload is the variant struct of one Response type.
+type ResponsePayload interface {
+	ResponseType() ResponseType
+}
+
+func (PermissionResponse) ResponseType() ResponseType  { return ResponseTypePermission }
+func (UserInputResponse) ResponseType() ResponseType   { return ResponseTypeUserInput }
+func (ElicitationResponse) ResponseType() ResponseType { return ResponseTypeElicitation }
+func (NativeResponse) ResponseType() ResponseType      { return ResponseTypeNative }
+
+// MarshalJSON writes the type and the variant's fields as one object.
+func (r Response) MarshalJSON() ([]byte, error) {
+	t := r.Type
+	if r.Payload != nil {
+		t = r.Payload.ResponseType()
+	}
+	out, err := json.Marshal(t)
+	if err != nil {
+		return nil, err
+	}
+	out = append([]byte(`{"type":`), out...)
+	if r.Payload != nil {
+		b, err := json.Marshal(r.Payload)
+		if err != nil {
+			return nil, err
+		}
+		if len(b) > 2 {
+			out = append(out, ',')
+			out = append(out, b[1:len(b)-1]...)
+		}
+	}
+	return append(out, '}'), nil
+}
+
+// UnmarshalJSON decodes the variant struct that matches "type". Payload
+// stays nil for a type this file does not know.
+func (r *Response) UnmarshalJSON(data []byte) error {
+	var head struct {
+		Type ResponseType `json:"type"`
+	}
+	if err := json.Unmarshal(data, &head); err != nil {
+		return err
+	}
+	payload, err := decodeResponsePayload(head.Type, data)
+	if err != nil {
+		return err
+	}
+	*r = Response{Type: head.Type, Payload: payload}
+	return nil
+}
+
+func decodeResponsePayload(t ResponseType, data []byte) (ResponsePayload, error) {
+	switch t {
+	case ResponseTypePermission:
+		var p PermissionResponse
+		err := json.Unmarshal(data, &p)
+		return p, err
+	case ResponseTypeUserInput:
+		var p UserInputResponse
+		err := json.Unmarshal(data, &p)
+		return p, err
+	case ResponseTypeElicitation:
+		var p ElicitationResponse
+		err := json.Unmarshal(data, &p)
+		return p, err
+	case ResponseTypeNative:
+		var p NativeResponse
+		err := json.Unmarshal(data, &p)
+		return p, err
+	default:
+		return nil, nil
+	}
+}
+
+type PermissionResponse struct {
+	Decision     PermissionDecision `json:"decision,omitempty"`
+	Message      string             `json:"message,omitempty"`
+	UpdatedInput json.RawMessage    `json:"updated_input,omitempty"`
+	Native       json.RawMessage    `json:"native,omitempty"`
+	Automatic    bool               `json:"automatic,omitempty"`
+}
+
+// UnmarshalJSON applies the protocol defaults to missing fields.
+func (x *PermissionResponse) UnmarshalJSON(data []byte) error {
+	type plain PermissionResponse
+	p := plain{Decision: PermissionDecisionDeny}
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	*x = PermissionResponse(p)
+	return nil
+}
+
+type PermissionDecision string
+
+const (
+	PermissionDecisionAllow        PermissionDecision = "allow"
+	PermissionDecisionAllowSession PermissionDecision = "allow_session"
+	PermissionDecisionAllowAlways  PermissionDecision = "allow_always"
+	PermissionDecisionDeny         PermissionDecision = "deny"
+	PermissionDecisionCancel       PermissionDecision = "cancel"
+)
+
+type UserInputResponse struct {
+	Answers    map[string][]string         `json:"answers,omitempty"`
+	Unanswered map[string]UnansweredReason `json:"unanswered,omitempty"`
+	Cancelled  bool                        `json:"cancelled,omitempty"`
+}
+
+type UnansweredReason string
+
+const (
+	UnansweredReasonSkipped       UnansweredReason = "skipped"
+	UnansweredReasonRepliedInChat UnansweredReason = "replied_in_chat"
+	UnansweredReasonDismissed     UnansweredReason = "dismissed"
+)
+
+type ElicitationResponse struct {
+	Action  ElicitationResponseAction `json:"action,omitempty"`
+	Content json.RawMessage           `json:"content,omitempty"`
+	McpMeta json.RawMessage           `json:"mcp_meta,omitempty"`
+}
+
+// UnmarshalJSON applies the protocol defaults to missing fields.
+func (x *ElicitationResponse) UnmarshalJSON(data []byte) error {
+	type plain ElicitationResponse
+	p := plain{Action: ElicitationResponseActionDecline}
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	*x = ElicitationResponse(p)
+	return nil
+}
+
+type ElicitationResponseAction string
+
+const (
+	ElicitationResponseActionAccept  ElicitationResponseAction = "accept"
+	ElicitationResponseActionDecline ElicitationResponseAction = "decline"
+	ElicitationResponseActionCancel  ElicitationResponseAction = "cancel"
+)
+
+type NativeResponse struct {
+	Result json.RawMessage      `json:"result,omitempty"`
+	Error  *NativeResponseError `json:"error,omitempty"`
+}
+
+type NativeResponseError struct {
+	Code    int64  `json:"code,omitempty"`
+	Message string `json:"message,omitempty"`
+}
+
+// UnmarshalJSON applies the protocol defaults to missing fields.
+func (x *NativeResponseError) UnmarshalJSON(data []byte) error {
+	type plain NativeResponseError
+	p := plain{Code: -32603}
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	*x = NativeResponseError(p)
+	return nil
 }
 
 type EventNotification struct {
@@ -1384,16 +1563,6 @@ const (
 	PermissionKindPlanApproval PermissionKind = "plan_approval"
 )
 
-type PermissionDecision string
-
-const (
-	PermissionDecisionAllow        PermissionDecision = "allow"
-	PermissionDecisionAllowSession PermissionDecision = "allow_session"
-	PermissionDecisionAllowAlways  PermissionDecision = "allow_always"
-	PermissionDecisionDeny         PermissionDecision = "deny"
-	PermissionDecisionCancel       PermissionDecision = "cancel"
-)
-
 type UserInputRequest struct {
 	ID          string     `json:"id,omitempty"`
 	Title       string     `json:"title,omitempty"`
@@ -1709,85 +1878,6 @@ const (
 	ToolContentTypeText  ToolContentType = "text"
 	ToolContentTypeImage ToolContentType = "image"
 )
-
-type PermissionResponse struct {
-	Decision     PermissionDecision `json:"decision,omitempty"`
-	Message      string             `json:"message,omitempty"`
-	UpdatedInput json.RawMessage    `json:"updated_input,omitempty"`
-	Native       json.RawMessage    `json:"native,omitempty"`
-	Automatic    bool               `json:"automatic,omitempty"`
-}
-
-// UnmarshalJSON applies the protocol defaults to missing fields.
-func (x *PermissionResponse) UnmarshalJSON(data []byte) error {
-	type plain PermissionResponse
-	p := plain{Decision: PermissionDecisionDeny}
-	if err := json.Unmarshal(data, &p); err != nil {
-		return err
-	}
-	*x = PermissionResponse(p)
-	return nil
-}
-
-type UserInputResponse struct {
-	Answers    map[string][]string         `json:"answers,omitempty"`
-	Unanswered map[string]UnansweredReason `json:"unanswered,omitempty"`
-	Cancelled  bool                        `json:"cancelled,omitempty"`
-}
-
-type UnansweredReason string
-
-const (
-	UnansweredReasonSkipped       UnansweredReason = "skipped"
-	UnansweredReasonRepliedInChat UnansweredReason = "replied_in_chat"
-	UnansweredReasonDismissed     UnansweredReason = "dismissed"
-)
-
-type ElicitationResponse struct {
-	Action  ElicitationResponseAction `json:"action,omitempty"`
-	Content json.RawMessage           `json:"content,omitempty"`
-	McpMeta json.RawMessage           `json:"mcp_meta,omitempty"`
-}
-
-// UnmarshalJSON applies the protocol defaults to missing fields.
-func (x *ElicitationResponse) UnmarshalJSON(data []byte) error {
-	type plain ElicitationResponse
-	p := plain{Action: ElicitationResponseActionDecline}
-	if err := json.Unmarshal(data, &p); err != nil {
-		return err
-	}
-	*x = ElicitationResponse(p)
-	return nil
-}
-
-type ElicitationResponseAction string
-
-const (
-	ElicitationResponseActionAccept  ElicitationResponseAction = "accept"
-	ElicitationResponseActionDecline ElicitationResponseAction = "decline"
-	ElicitationResponseActionCancel  ElicitationResponseAction = "cancel"
-)
-
-type NativeResponse struct {
-	Result json.RawMessage      `json:"result,omitempty"`
-	Error  *NativeResponseError `json:"error,omitempty"`
-}
-
-type NativeResponseError struct {
-	Code    int64  `json:"code,omitempty"`
-	Message string `json:"message,omitempty"`
-}
-
-// UnmarshalJSON applies the protocol defaults to missing fields.
-func (x *NativeResponseError) UnmarshalJSON(data []byte) error {
-	type plain NativeResponseError
-	p := plain{Code: -32603}
-	if err := json.Unmarshal(data, &p); err != nil {
-		return err
-	}
-	*x = NativeResponseError(p)
-	return nil
-}
 
 type ClaudeOptions struct {
 	Path             string            `json:"path,omitempty"`

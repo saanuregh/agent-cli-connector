@@ -12,15 +12,21 @@ import (
 	agent "github.com/saanuregh/agent-cli-connector/bindings/go"
 )
 
-func start(t *testing.T, opts ...agent.SessionOption) (context.Context, *agent.Session) {
+func open(t *testing.T, fakeOptions map[string]any) (context.Context, *agent.Client) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
-	client, err := agent.Open(ctx, agent.WithProviders(map[string]any{"fake": map[string]any{}}))
+	client, err := agent.Open(ctx, agent.WithProviders(map[string]any{"fake": fakeOptions}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { client.Close() })
+	return ctx, client
+}
+
+func start(t *testing.T, opts ...agent.SessionOption) (context.Context, *agent.Session) {
+	t.Helper()
+	ctx, client := open(t, map[string]any{})
 	sess, err := client.Start(ctx, "fake", agent.Config{}, opts...)
 	if err != nil {
 		t.Fatal(err)
@@ -80,7 +86,7 @@ func TestPermissionRequest(t *testing.T) {
 	}
 	for ev := range turn.Events() {
 		if req, ok := ev.Payload.(agent.PermissionRequest); ok {
-			if err := sess.Allow(ctx, req.ID); err != nil {
+			if err := req.Allow(ctx, sess); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -112,29 +118,22 @@ func TestPermissionRequest(t *testing.T) {
 	}
 }
 
-func TestDialogAndNativeHelpers(t *testing.T) {
+func TestNativeHelpers(t *testing.T) {
 	ctx, sess := start(t)
 	cases := []struct {
 		prompt string
-		answer func(agent.Event) error
+		answer func(agent.NativeRequest) error
 		want   string
 	}{
-		{"dialog", func(ev agent.Event) error {
-			req := ev.Payload.(agent.DialogRequest)
-			return req.Complete(ctx, sess, "ok")
-		}, `dialog completed "ok"`},
-		{"dialog", func(ev agent.Event) error {
-			req := ev.Payload.(agent.DialogRequest)
-			return req.Cancel(ctx, sess)
-		}, "dialog cancelled"},
-		{"native", func(ev agent.Event) error {
-			req := ev.Payload.(agent.NativeRequest)
-			return req.Reply(ctx, sess, "pong")
-		}, `native result "pong"`},
-		{"native", func(ev agent.Event) error {
-			req := ev.Payload.(agent.NativeRequest)
-			return req.Fail(ctx, sess, 7, "nope")
-		}, "native error 7 nope"},
+		// Claude dialogs are native requests too.
+		{"dialog", func(req agent.NativeRequest) error {
+			if req.Method != "request_user_dialog" {
+				t.Errorf("dialog method %q", req.Method)
+			}
+			return req.Reply(ctx, sess, "ok")
+		}, `native result "ok"`},
+		{"native", func(req agent.NativeRequest) error { return req.Reply(ctx, sess, "pong") }, `native result "pong"`},
+		{"native", func(req agent.NativeRequest) error { return req.Fail(ctx, sess, 7, "nope") }, "native error 7 nope"},
 	}
 	for _, c := range cases {
 		turn, err := sess.Send(ctx, agent.Text(c.prompt))
@@ -142,11 +141,11 @@ func TestDialogAndNativeHelpers(t *testing.T) {
 			t.Fatal(err)
 		}
 		for ev := range turn.Events() {
-			if ev.Type == agent.EventTypeDialogRequest || ev.Type == agent.EventTypeNativeRequest {
+			if req, ok := ev.Payload.(agent.NativeRequest); ok {
 				if sess.Handled(ev) {
 					t.Fatal("unhandled request marked handled")
 				}
-				if err := c.answer(ev); err != nil {
+				if err := c.answer(req); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -157,23 +156,205 @@ func TestDialogAndNativeHelpers(t *testing.T) {
 	}
 }
 
+func TestCancelOnEveryRequestKind(t *testing.T) {
+	ctx, sess := start(t)
+	turn, err := sess.Send(ctx, agent.Text("permission"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for ev := range turn.Events() {
+		req, ok := ev.Payload.(agent.PermissionRequest)
+		if !ok {
+			continue
+		}
+		// The library reads each tagged answer and finds a permission
+		// request under the ID.
+		for kind, cancel := range map[string]func() error{
+			"user input":  func() error { return (&agent.UserInputRequest{ID: req.ID}).Cancel(ctx, sess) },
+			"elicitation": func() error { return (&agent.ElicitationRequest{ID: req.ID}).Cancel(ctx, sess) },
+			"native":      func() error { return (&agent.NativeRequest{ID: req.ID}).Cancel(ctx, sess) },
+		} {
+			if err := cancel(); !errors.Is(err, agent.ErrInvalidAnswer) || !strings.Contains(err.Error(), "is a permission request") {
+				t.Fatalf("%s cancel: %v", kind, err)
+			}
+		}
+		if err := req.Cancel(ctx, sess); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if res, err := turn.Wait(ctx); err != nil || res.Text != "permission denied" {
+		t.Fatalf("result %+v, error %v", res, err)
+	}
+	for _, prompt := range []string{"native", "dialog"} {
+		turn, err := sess.Send(ctx, agent.Text(prompt))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for ev := range turn.Events() {
+			if req, ok := ev.Payload.(agent.NativeRequest); ok {
+				if err := req.Cancel(ctx, sess); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if res, err := turn.Wait(ctx); err != nil || res.Text != "native error -32603 cancelled" {
+			t.Fatalf("%s: result %+v, error %v", prompt, res, err)
+		}
+	}
+}
+
 func TestHandlerPanicFailsClosed(t *testing.T) {
 	ctx, sess := start(t, agent.WithHandlers(agent.Handlers{
-		Dialog: func(context.Context, *agent.DialogRequest) agent.DialogResponse { panic("boom") },
 		Native: func(context.Context, *agent.NativeRequest) agent.NativeResponse { panic("boom") },
 	}))
-	for prompt, want := range map[string]string{"dialog": "dialog cancelled", "native": "native error -32603 boom"} {
-		if res, err := sess.Run(ctx, agent.Text(prompt)); err != nil || res.Text != want {
-			t.Fatalf("result %+v, error %v, want %q", res, err, want)
+	for _, prompt := range []string{"dialog", "native"} {
+		if res, err := sess.Run(ctx, agent.Text(prompt)); err != nil || res.Text != "native error -32603 boom" {
+			t.Fatalf("result %+v, error %v", res, err)
 		}
 	}
 	ctx, sess = start(t, agent.WithHandlers(agent.Handlers{
-		Dialog: func(context.Context, *agent.DialogRequest) agent.DialogResponse {
-			return agent.DialogResponse{Behavior: agent.DialogResponseBehaviorCompleted}
+		Native: func(_ context.Context, req *agent.NativeRequest) agent.NativeResponse {
+			return agent.NativeResponse{Result: json.RawMessage(`"` + req.Method + `"`)}
 		},
 	}))
-	if res, err := sess.Run(ctx, agent.Text("dialog")); err != nil || res.Text != "dialog completed" {
+	if res, err := sess.Run(ctx, agent.Text("dialog")); err != nil || res.Text != `native result "request_user_dialog"` {
 		t.Fatalf("result %+v, error %v", res, err)
+	}
+}
+
+func TestWaitDoesNotInterruptRunDoes(t *testing.T) {
+	ctx, client := open(t, map[string]any{"delay_ms": 40})
+	sess, err := client.Start(ctx, "fake", agent.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const words = "one two three four five six seven eight"
+	turn, err := sess.Send(ctx, agent.Text(words))
+	if err != nil {
+		t.Fatal(err)
+	}
+	short, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+	defer cancel()
+	if _, err := turn.Wait(short); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("wait with a deadline: %v", err)
+	}
+	if res, err := turn.Wait(ctx); err != nil || res.Status != agent.TurnStatusCompleted || res.Text != words {
+		t.Fatalf("result %+v, error %v", res, err)
+	}
+
+	started := make(chan string, 1)
+	unsubscribe := sess.Subscribe(func(ev agent.Event) {
+		if ev.Type == agent.EventTypeTurnStarted {
+			started <- ev.TurnID
+		}
+	})
+	defer unsubscribe()
+	short, cancel = context.WithTimeout(ctx, 30*time.Millisecond)
+	defer cancel()
+	if _, err := sess.Run(short, agent.Text(words)); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("run with a deadline: %v", err)
+	}
+	res, err := sess.Wait(ctx, <-started)
+	if err != nil || res.Status != agent.TurnStatusInterrupted || !errors.Is(res.Err(), agent.ErrInterrupted) {
+		t.Fatalf("result %+v, error %v", res, err)
+	}
+}
+
+func TestFailedTurnReturnsResultWithoutError(t *testing.T) {
+	ctx, sess := start(t)
+	in := agent.Text("please fail")
+	in.TurnID = "my-turn"
+	turn, err := sess.Send(ctx, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if turn.ID() != "my-turn" {
+		t.Fatalf("turn ID %q", turn.ID())
+	}
+	var tr agent.Transcript
+	for ev := range turn.Events() {
+		tr.Apply(ev)
+	}
+	res, err := turn.Wait(ctx)
+	if err != nil || res.Status != agent.TurnStatusFailed {
+		t.Fatalf("result %+v, error %v", res, err)
+	}
+	var e *agent.Error
+	if !errors.As(res.Err(), &e) || e.Code != "fake_failure" || !errors.Is(res.Err(), agent.ErrTurnFailed) {
+		t.Fatalf("Err() = %v", res.Err())
+	}
+	if res, err := sess.Run(ctx, agent.Text("please fail")); err != nil || res.Status != agent.TurnStatusFailed {
+		t.Fatalf("run: result %+v, error %v", res, err)
+	}
+	var errorItems []agent.Item
+	for _, it := range tr.Items() {
+		if it.Kind == agent.ItemKindError {
+			errorItems = append(errorItems, it)
+		}
+	}
+	if len(errorItems) != 1 || errorItems[0].TurnID != "my-turn" {
+		t.Fatalf("error items %+v", errorItems)
+	}
+	if (&agent.TurnResult{Status: agent.TurnStatusCompleted}).Err() != nil {
+		t.Fatal("a completed turn has an error")
+	}
+}
+
+func TestProviderCall(t *testing.T) {
+	ctx, client := open(t, map[string]any{})
+	if got := client.Providers(); len(got) != 1 || got[0].Name != "fake" || got[0].Harness != "fake" {
+		t.Fatalf("providers %+v", got)
+	}
+	fake := client.Provider("fake")
+	if client.Provider("fake") != fake {
+		t.Fatal("Provider returned another value for the same key")
+	}
+	if info, ok := fake.Info(); !ok || info.Harness != "fake" {
+		t.Fatalf("info %+v %v", info, ok)
+	}
+	var echoed map[string]int
+	if err := fake.Call(ctx, "echo", map[string]int{"a": 1}, "", &echoed); err != nil || echoed["a"] != 1 {
+		t.Fatalf("echo %v, error %v", echoed, err)
+	}
+	var cwd string
+	if err := fake.Call(ctx, "cwd", nil, "/tmp", &cwd); err != nil || cwd != "/tmp" {
+		t.Fatalf("cwd %q, error %v", cwd, err)
+	}
+	if limits, err := fake.RateLimits(ctx, ""); err != nil || len(limits) != 1 {
+		t.Fatalf("rate limits %+v, error %v", limits, err)
+	}
+
+	events := fake.Events()
+	login, err := fake.Login(ctx, agent.LoginOptions{})
+	if err != nil || !login.NeedsCode {
+		t.Fatalf("login %+v, error %v", login, err)
+	}
+	if err := fake.FinishLogin(ctx, login.LoginID, "ok"); err != nil {
+		t.Fatal(err)
+	}
+	ev := <-events
+	if a, ok := ev.Payload.(agent.AuthUpdated); !ok || !a.Ok || a.LoginID != login.LoginID {
+		t.Fatalf("provider event %+v", ev)
+	}
+
+	sess, err := fake.Start(ctx, agent.Config{Title: "stored"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.Provider() != "fake" || sess.Info().Harness != "fake" {
+		t.Fatalf("provider %q, harness %q", sess.Provider(), sess.Info().Harness)
+	}
+	if err := fake.ArchiveSession(ctx, sess.ID(), ""); err != nil {
+		t.Fatal(err)
+	}
+	if stored, err := fake.ListSessions(ctx, agent.ListSessionsOptions{Archived: true}); err != nil || len(stored) != 1 || stored[0].ID != sess.ID() {
+		t.Fatalf("archived %+v, error %v", stored, err)
+	}
+	if err := fake.DeleteSession(ctx, sess.ID(), ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Provider("missing").Check(ctx); !errors.Is(err, agent.ErrNotFound) {
+		t.Fatalf("missing provider: %v", err)
 	}
 }
 
@@ -290,12 +471,12 @@ func TestInterruptCancelsToolCall(t *testing.T) {
 		t.Fatal(err)
 	}
 	<-started
-	if err := sess.Interrupt(ctx); err != nil {
+	if err := sess.Interrupt(ctx, ""); err != nil {
 		t.Fatal(err)
 	}
 	<-cancelled
-	// An interrupted turn returns its result and an error naming it.
-	if res, err := turn.Wait(ctx); res == nil || res.Status != agent.TurnStatusInterrupted || !errors.Is(err, agent.ErrInterrupted) {
+	// An interrupted turn returns its result, and Err names it.
+	if res, err := turn.Wait(ctx); err != nil || res.Status != agent.TurnStatusInterrupted || !errors.Is(res.Err(), agent.ErrInterrupted) {
 		t.Fatalf("result %+v, error %v", res, err)
 	}
 }

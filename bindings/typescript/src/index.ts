@@ -1,13 +1,7 @@
+export { Client, PROTOCOL_VERSION, type ClientOptions } from "./client.ts";
+export { AgentError } from "./errors.ts";
+export { Provider } from "./provider.ts";
 export {
-  AgentError,
-  Client,
-  PROTOCOL_VERSION,
-  Session,
-  Turn,
-  tool,
-  type ClientOptions,
-  type DialogRequestEvent,
-  type DialogRequestHelpers,
   type ElicitationRequestEvent,
   type ElicitationRequestHelpers,
   type NativeRequestEvent,
@@ -15,14 +9,13 @@ export {
   type PermissionRequestEvent,
   type PermissionRequestHelpers,
   type RequestHandledMarker,
+  type RequestHandlers,
   type SessionEvent,
-  type SessionOptions,
-  type Tool,
-  type ToolOptions,
   type UserInputRequestEvent,
   type UserInputRequestHelpers,
-  type WaitOptions,
-} from "./client.ts";
+} from "./requests.ts";
+export { Session, Turn, type SessionOptions, type WaitOptions } from "./session.ts";
+export { tool, type Tool, type ToolOptions } from "./tool.ts";
 export { Transcript, type TranscriptChange } from "./transcript.ts";
 export { Effort, LIBRARY_VERSION, PermissionMode } from "./protocol.ts";
 export {

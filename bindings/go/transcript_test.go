@@ -92,6 +92,48 @@ func TestTranscriptRemovalAndReset(t *testing.T) {
 	}
 }
 
+func TestTranscriptFoldsPlanCompactionAndErrorItems(t *testing.T) {
+	var tr agent.Transcript
+	item := func(id string, kind agent.ItemKind, status agent.ItemStatus, text string) agent.Item {
+		return agent.Item{ID: id, Kind: kind, Status: status, TurnID: "t1", Text: text}
+	}
+	// A plan item, updated in place as the plan changes.
+	tr.Apply(event("t1", agent.ItemStarted{Item: item("plan", agent.ItemKindPlan, agent.ItemStatusInProgress, "1. read")}))
+	tr.Apply(event("t1", agent.PlanUpdated{Steps: []agent.PlanStep{{Text: "read", Status: agent.PlanStepStatusCompleted}}}))
+	if _, ok := tr.Apply(event("t1", agent.ItemUpdated{Item: item("plan", agent.ItemKindPlan, agent.ItemStatusInProgress, "1. read\n2. write")})); !ok {
+		t.Fatal("plan update reported no change")
+	}
+	// Compaction: emitted when it starts, completed when it ends.
+	tr.Apply(event("t1", agent.ItemStarted{Item: item("c1", agent.ItemKindCompaction, agent.ItemStatusInProgress, "")}))
+	if it, _ := tr.Item("c1"); it.Status != agent.ItemStatusInProgress {
+		t.Fatalf("compaction %+v", it)
+	}
+	tr.Apply(event("t1", agent.ItemCompleted{Item: item("c1", agent.ItemKindCompaction, agent.ItemStatusCompleted, "summary")}))
+	// A failed turn ends with an error item.
+	tr.Apply(event("t1", agent.ItemCompleted{Item: item("err-t1", agent.ItemKindError, agent.ItemStatusFailed, "the prompt asked to fail")}))
+
+	want := []agent.Item{
+		item("plan", agent.ItemKindPlan, agent.ItemStatusInProgress, "1. read\n2. write"),
+		item("c1", agent.ItemKindCompaction, agent.ItemStatusCompleted, "summary"),
+		item("err-t1", agent.ItemKindError, agent.ItemStatusFailed, "the prompt asked to fail"),
+	}
+	got := tr.Items()
+	if len(got) != len(want) {
+		t.Fatalf("items %+v", got)
+	}
+	for i := range want {
+		if got[i].ID != want[i].ID || got[i].Kind != want[i].Kind || got[i].Status != want[i].Status || got[i].Text != want[i].Text {
+			t.Fatalf("item %d: got %+v, want %+v", i, got[i], want[i])
+		}
+	}
+	// Reloading the same items from history gives the same transcript.
+	var reloaded agent.Transcript
+	reloaded.Load(got)
+	if !slices.Equal(itemIDs(reloaded.Items()), itemIDs(got)) {
+		t.Fatalf("reloaded %v", itemIDs(reloaded.Items()))
+	}
+}
+
 func TestTranscriptLoadAndByTurn(t *testing.T) {
 	var tr agent.Transcript
 	tr.Apply(event("old", agent.ItemCompleted{Item: agent.Item{ID: "gone"}}))

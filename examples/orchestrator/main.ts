@@ -15,7 +15,7 @@
 // Every session is ephemeral, so nothing is left in the harnesses' session
 // lists.
 import { parseArgs } from "node:util";
-import { Client, PermissionMode, type Session, type SessionOptions, type TurnResult, type Usage } from "agent-cli-connector";
+import { AgentError, Client, PermissionMode, type Session, type SessionOptions, type TurnResult, type Usage } from "agent-cli-connector";
 
 interface Subtask {
   title: string;
@@ -157,8 +157,11 @@ async function work(n: number, provider: string, task: string, s: Subtask): Prom
     `You are one of several agents working on: ${task}\n\nYour part: ${s.prompt}\n\n` +
       "Do not change any file. Report concrete findings with file paths, briefly.",
   );
-  // A timeout interrupts the turn, which ends its events.
-  const done = turn.wait({ timeoutMs });
+  // Waiting never stops the turn, so a timeout interrupts it, which ends its events.
+  const done = turn.wait({ timeoutMs }).catch(async (err: unknown) => {
+    if (err instanceof AgentError && err.kind === "timeout") await turn.interrupt().catch(() => {});
+    throw err;
+  });
   done.catch(() => {});
   for await (const ev of turn.events()) {
     const tool = ev.type === "item_started" && !ev.item.parent_id ? ev.item.tool : undefined;
@@ -201,7 +204,7 @@ async function synthesize(provider: string, task: string, reports: Report[]): Pr
  * every tool call the harness asks about.
  */
 function start(provider: string, extra: SessionOptions = {}): Promise<Session> {
-  const modes = client.providers.find((p) => p.name === provider)?.capabilities.permission_modes ?? [];
+  const modes = client.provider(provider).info?.capabilities.permission_modes ?? [];
   return client.start(provider, {
     cwd: flags.cwd || undefined,
     model: flags.model || undefined,

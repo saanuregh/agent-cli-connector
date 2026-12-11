@@ -152,17 +152,14 @@ func (a *app) command(name, args string) {
 		in.Delivery = map[string]agent.Delivery{"steer": agent.DeliverySteer, "now": agent.DeliveryInterrupt}[name]
 		a.send(in, args)
 	case "interrupt":
-		if args == "" {
-			a.report(sess.Interrupt(ctx))
-			return
-		}
-		a.report(sess.InterruptTurn(ctx, args))
+		a.report(sess.Interrupt(ctx, args))
 	case "pending":
-		pending, err := sess.PendingRequests(ctx)
+		state, err := sess.State(ctx)
 		if err != nil {
 			a.report(err)
 			return
 		}
+		pending := state.PendingRequests
 		if len(pending) == 0 {
 			a.printf("no pending requests\n")
 		}
@@ -182,7 +179,7 @@ func (a *app) command(name, args string) {
 			a.printf("usage: /allow [n] [once|session|always]\n")
 			return
 		}
-		a.report(sess.Respond(ctx, req.ID, agent.PermissionResponse{Decision: decision}))
+		a.report(req.Respond(ctx, sess, agent.PermissionResponse{Decision: decision}))
 	case "deny":
 		n, reason := leadingNumber(args)
 		req, err := requestOf[agent.PermissionRequest](a, n)
@@ -190,7 +187,7 @@ func (a *app) command(name, args string) {
 			a.report(err)
 			return
 		}
-		a.report(sess.Deny(ctx, req.ID, cmp.Or(reason, "The user refused.")))
+		a.report(req.Deny(ctx, sess, cmp.Or(reason, "The user refused.")))
 	case "answer":
 		req, err := requestOf[agent.UserInputRequest](a, 0)
 		if err != nil {
@@ -205,7 +202,7 @@ func (a *app) command(name, args string) {
 			return
 		}
 		if name == "decline" {
-			a.report(sess.Decline(ctx, e.ID))
+			a.report(e.Decline(ctx, sess))
 			return
 		}
 		var content any
@@ -216,7 +213,7 @@ func (a *app) command(name, args string) {
 			}
 			content = json.RawMessage(args)
 		}
-		a.report(sess.Accept(ctx, e.ID, content))
+		a.report(e.Accept(ctx, sess, content))
 	case "cancel":
 		n, _ := leadingNumber(args)
 		req, err := requestOf[agent.EventPayload](a, n)
@@ -226,16 +223,18 @@ func (a *app) command(name, args string) {
 		}
 		switch req := req.(type) {
 		case agent.PermissionRequest:
-			a.report(sess.Respond(ctx, req.ID, agent.PermissionResponse{Decision: agent.PermissionDecisionCancel}))
+			a.report(req.Cancel(ctx, sess))
 		case agent.UserInputRequest:
-			a.report(sess.Respond(ctx, req.ID, agent.UserInputResponse{Cancelled: true}))
+			a.report(req.Cancel(ctx, sess))
 		case agent.ElicitationRequest:
-			a.report(sess.Respond(ctx, req.ID, agent.ElicitationResponse{Action: agent.ElicitationResponseActionCancel}))
+			a.report(req.Cancel(ctx, sess))
+		case agent.NativeRequest:
+			a.report(req.Cancel(ctx, sess))
 		}
 	case "info":
-		info, err := sess.FetchInfo(ctx)
-		if err != nil {
-			info = sess.Info()
+		info := sess.Info()
+		if state, err := sess.State(ctx); err == nil {
+			info = state.Info
 		}
 		a.showInfo(info)
 	case "caps":
@@ -511,7 +510,7 @@ func (a *app) turnChoices(sess *agent.Session) []turnChoice {
 	a.mu.Lock()
 	sent := slices.Clone(a.turns)
 	a.mu.Unlock()
-	items, err := a.client.ReadHistory(a.ctx, provider, sess.ID(), agent.ReadHistoryOptions{Cwd: sess.Info().Cwd})
+	items, err := a.client.Provider(provider).ReadHistory(a.ctx, sess.ID(), agent.ReadHistoryOptions{Cwd: sess.Info().Cwd})
 	if err == nil {
 		for _, it := range items {
 			if it.Kind == agent.ItemKindUserMessage && it.TurnID != "" && !seen[it.TurnID] && !it.Synthetic {
@@ -544,7 +543,7 @@ func (a *app) forkCommand(sess *agent.Session, args string) {
 	if turn == "all" {
 		turn = ""
 	}
-	forked, err := sess.Fork(a.ctx, agent.Config{ForkAtTurn: turn})
+	forked, err := sess.Fork(a.ctx, agent.Config{}, turn)
 	if err != nil {
 		a.report(err)
 		return
@@ -640,7 +639,7 @@ func (a *app) taskList(running bool) []agent.Task {
 // storedSessions lists up to limit stored sessions in sess's folder.
 func (a *app) storedSessions(sess *agent.Session, limit int) ([]agent.SessionSummary, bool) {
 	provider, _ := a.active()
-	list, err := a.client.ListSessions(a.ctx, provider, agent.ListSessionsOptions{Cwd: sess.Info().Cwd, Limit: int64(limit)})
+	list, err := a.client.Provider(provider).ListSessions(a.ctx, agent.ListSessionsOptions{Cwd: sess.Info().Cwd, Limit: int64(limit)})
 	if err != nil {
 		a.report(err)
 		return nil, false
@@ -668,7 +667,7 @@ func (a *app) showProviders(names []string) {
 		wg.Go(func() {
 			ctx, cancel := context.WithTimeout(a.ctx, 30*time.Second)
 			defer cancel()
-			st, err := a.client.Check(ctx, name)
+			st, err := a.client.Provider(name).Check(ctx)
 			switch {
 			case err != nil:
 				statuses[i] = err.Error()
@@ -691,7 +690,7 @@ func (a *app) showProviders(names []string) {
 
 func (a *app) checkCommand() {
 	provider, _ := a.active()
-	st, err := a.client.Check(a.ctx, provider)
+	st, err := a.client.Provider(provider).Check(a.ctx)
 	if err != nil {
 		a.report(err)
 		return
@@ -723,7 +722,7 @@ func (a *app) historyCommand(args string) {
 			n = v
 		}
 	}
-	items, err := a.client.ReadHistory(a.ctx, provider, id, agent.ReadHistoryOptions{Cwd: sess.Info().Cwd, Limit: int64(n)})
+	items, err := a.client.Provider(provider).ReadHistory(a.ctx, id, agent.ReadHistoryOptions{Cwd: sess.Info().Cwd, Limit: int64(n)})
 	if err != nil {
 		a.report(err)
 		return
@@ -733,7 +732,7 @@ func (a *app) historyCommand(args string) {
 
 func (a *app) subagentsCommand(args string) {
 	provider, sess := a.active()
-	tasks, err := a.client.ListSubagents(a.ctx, provider, cmp.Or(args, sess.ID()), sess.Info().Cwd)
+	tasks, err := a.client.Provider(provider).ListSubagents(a.ctx, cmp.Or(args, sess.ID()), sess.Info().Cwd)
 	if err != nil {
 		a.report(err)
 		return
@@ -761,12 +760,12 @@ func (a *app) deleteCommand(args string) {
 		a.printf("refusing to delete the active session\n")
 		return
 	}
-	a.report(a.client.DeleteSession(a.ctx, provider, target, sess.Info().Cwd))
+	a.report(a.client.Provider(provider).DeleteSession(a.ctx, target, sess.Info().Cwd))
 }
 
 func (a *app) showInfo(i agent.SessionInfo) {
-	a.printf("id %s, provider %s, version %s\ncwd %s\n%s, title %q\n",
-		i.ID, i.Provider, cmp.Or(i.Version, "unknown"), i.Cwd, settingsOf(i), i.Title)
+	a.printf("id %s, harness %s, version %s\ncwd %s\n%s, title %q\n",
+		i.ID, i.Harness, cmp.Or(i.Version, "unknown"), i.Cwd, settingsOf(i), i.Title)
 	if len(i.Tools) > 0 {
 		a.printf("tools (%d): %s\n", len(i.Tools), oneLine(strings.Join(i.Tools, ", "), 300))
 	}
@@ -819,7 +818,7 @@ func (a *app) models() ([]agent.Model, error) {
 	if ok {
 		return cached, nil
 	}
-	models, err := a.client.ListModels(a.ctx, name)
+	models, err := a.client.Provider(name).ListModels(a.ctx, agent.ListModelsOptions{})
 	if err != nil {
 		return nil, err
 	}
@@ -867,10 +866,11 @@ func describeModel(m agent.Model) string {
 // /pending order) or, for n 0, the oldest one of type T.
 func requestOf[T agent.EventPayload](a *app, n int) (T, error) {
 	var zero T
-	pending, err := a.session().PendingRequests(a.ctx)
+	state, err := a.session().State(a.ctx)
 	if err != nil {
 		return zero, err
 	}
+	pending := state.PendingRequests
 	if n > 0 {
 		r, ok := zero, false
 		if n <= len(pending) {
@@ -910,7 +910,7 @@ func answerQuestions(ctx context.Context, sess *agent.Session, req agent.UserInp
 		}
 		answers[q.ID] = picked
 	}
-	return sess.Answer(ctx, req.ID, answers)
+	return req.Answer(ctx, sess, answers)
 }
 
 func describeRequest(ev agent.Event) string {
@@ -925,6 +925,8 @@ func describeRequest(ev agent.Event) string {
 		return fmt.Sprintf("question: %s%s", oneLine(strings.Join(texts, " | "), 120), subagentNote(r.SubagentID))
 	case agent.ElicitationRequest:
 		return fmt.Sprintf("elicitation from %s: %s", r.Server, oneLine(r.Message, 100))
+	case agent.NativeRequest:
+		return fmt.Sprintf("native request %s%s", r.Method, subagentNote(r.SubagentID))
 	}
 	return string(ev.Type)
 }

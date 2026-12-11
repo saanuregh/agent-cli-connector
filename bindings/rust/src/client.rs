@@ -12,8 +12,10 @@ use tokio::runtime::Handle;
 use tokio::sync::{oneshot, watch};
 
 use crate::error::{Error, Result};
+use crate::handlers::{Hooks, SessionOptions};
 use crate::protocol::*;
-use crate::session::{Hooks, Session, SessionOptions, SessionState};
+use crate::provider::{Provider, ProviderState};
+use crate::session::{Session, SessionState};
 use crate::transport::Transport;
 
 /// How to connect: which providers to offer and over which transport.
@@ -24,8 +26,9 @@ pub struct Options {
 }
 
 impl Options {
-    /// Offers the provider `name` with its options (`json!({})` for the
-    /// defaults). Without any, the library offers every real harness.
+    /// Offers a provider under `key` (a harness such as `claude`, or a named
+    /// instance such as `claude:work`) with its options (`json!({})` for
+    /// the defaults). Without any, the library offers every real harness.
     pub fn provider(mut self, name: impl Into<String>, options: Value) -> Self {
         self.providers.insert(name.into(), Some(options));
         self
@@ -55,6 +58,12 @@ pub(crate) struct ClientInner {
     init: InitializeResult,
 }
 
+impl ClientInner {
+    pub(crate) fn providers(&self) -> &[ProviderInfo] {
+        &self.init.providers
+    }
+}
+
 impl Client {
     /// Connects and initializes the library with the providers of `options`.
     /// Must run inside a tokio runtime.
@@ -76,6 +85,7 @@ impl Client {
             last_id: AtomicU64::new(0),
             pending: Mutex::new(Pending::default()),
             sessions: Mutex::new(HashMap::new()),
+            providers: Mutex::new(HashMap::new()),
             finished: watch::channel(false).0,
         });
         if let Err(e) = reader.start(shared.clone()) {
@@ -98,9 +108,18 @@ impl Client {
         })
     }
 
-    /// The providers the library offers, with their capabilities.
+    /// The providers the library offers: key (`name`), harness, and
+    /// capabilities.
     pub fn providers(&self) -> &[ProviderInfo] {
-        &self.inner.init.providers
+        self.inner.providers()
+    }
+
+    /// The provider offered under `key`, such as `claude` or `codex:work`.
+    /// Every value for one key shares its event stream. A key the library
+    /// does not offer fails on first use with [`ErrorKind::NotFound`].
+    pub fn provider(&self, key: &str) -> Provider {
+        let state = self.inner.shared.provider_state(key);
+        Provider::new(self.inner.clone(), state, key)
     }
 
     /// The library version reported by `initialize`.
@@ -108,21 +127,10 @@ impl Client {
         &self.inner.init.library_version
     }
 
-    /// Starts a session. `options` is a [`Config`] or a [`SessionOptions`]
-    /// with host tools and request handlers.
-    pub async fn start(
-        &self,
-        provider: &str,
-        options: impl Into<SessionOptions>,
-    ) -> Result<Session> {
-        let (options, hooks) = options.into().split();
-        let handle = self.inner.shared.new_id("s");
-        let params = StartParams {
-            provider: provider.into(),
-            config: options,
-            handle: handle.clone(),
-        };
-        Session::start(&self.inner, method::SESSION_START, handle, params, hooks).await
+    /// Starts a session on provider `key`:
+    /// `client.provider(key).start(options)`.
+    pub async fn start(&self, key: &str, options: impl Into<SessionOptions>) -> Result<Session> {
+        self.provider(key).start(options).await
     }
 
     /// Sends any protocol request and decodes its result.
@@ -173,6 +181,8 @@ pub(crate) struct Shared {
     last_id: AtomicU64,
     pending: Mutex<Pending>,
     sessions: Mutex<HashMap<String, Arc<SessionState>>>,
+    /// The providers a [`Provider`] value was made for, by key.
+    providers: Mutex<HashMap<String, Arc<ProviderState>>>,
     /// True once the reader delivered the last message.
     finished: watch::Sender<bool>,
 }
@@ -304,6 +314,18 @@ impl Shared {
         state
     }
 
+    /// The state of provider `key`, made on first use. After the reader
+    /// finished, a new state starts closed.
+    pub(crate) fn provider_state(&self, key: &str) -> Arc<ProviderState> {
+        let mut providers = self.providers.lock().unwrap();
+        let state = providers.entry(key.into()).or_default().clone();
+        // `finish` sets `closed` before it closes the providers under this lock.
+        if self.pending.lock().unwrap().closed {
+            state.mark_closed();
+        }
+        state
+    }
+
     /// Drops the state of a session that did not start.
     pub(crate) fn remove_session(&self, handle: &str) {
         self.sessions.lock().unwrap().remove(handle);
@@ -321,6 +343,9 @@ impl Shared {
         let sessions = std::mem::take(&mut *self.sessions.lock().unwrap());
         for state in sessions.values() {
             state.mark_closed(Some(*Error::closed("the connection closed").info));
+        }
+        for state in self.providers.lock().unwrap().values() {
+            state.mark_closed();
         }
         self.transport.close();
         self.finished.send_replace(true);
@@ -350,6 +375,14 @@ impl Shared {
                     && let Some(state) = self.find_session(&n.session)
                 {
                     state.deliver(self, &n.session, n.event);
+                }
+            }
+            method::PROVIDER_EVENT => {
+                if let Ok(n) = decode::<ProviderEventNotification>(&msg.params) {
+                    let state = self.providers.lock().unwrap().get(&n.provider).cloned();
+                    if let Some(state) = state {
+                        state.deliver(n.event);
+                    }
                 }
             }
             method::SESSION_CLOSED => {

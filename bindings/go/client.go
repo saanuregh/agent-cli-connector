@@ -5,13 +5,15 @@
 //	sess, err := client.Start(ctx, "claude", agent.Config{Cwd: dir})
 //	res, err := sess.Run(ctx, agent.Text("Add a test for parseConfig"))
 //
-// A [Client] is one connection to the native library. It offers providers
-// ([Client.Check], [Client.ListModels], ...) and starts [Session] values. A
-// session streams [Event] values on [Session.Events] and runs turns
-// ([Session.Send] returns a [Turn]).
-// Permission, question, and elicitation requests arrive as events and are
-// answered with [Session.Respond] and its helpers, or by [Handlers]. Host
-// tools ([NewTool]) are Go functions the model can call.
+// A [Client] is one connection to the native library. [Client.Provider]
+// returns a [Provider], which checks the harness, lists models and stored
+// sessions, signs in, and starts [Session] values ([Client.Start] is the
+// shortcut). A session streams [Event] values on [Session.Events] and runs
+// turns ([Session.Send] returns a [Turn]).
+// Permission, question, elicitation, and native requests arrive as events
+// and are answered with [Session.Respond] or the request's own helpers
+// ([PermissionRequest.Allow], ...), or by [Handlers]. Host tools
+// ([NewTool]) are Go functions the model can call.
 //
 // # Native library
 //
@@ -50,7 +52,7 @@ import (
 	"sync/atomic"
 )
 
-const protocolVersion = 1
+const protocolVersion = 2
 
 // Client is one connection to the library: its providers and sessions.
 // All methods are safe for concurrent use.
@@ -64,11 +66,12 @@ type Client struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu       sync.Mutex
-	closed   bool
-	nextID   int64
-	pending  map[int64]*pendingCall
-	sessions map[string]*Session
+	mu        sync.Mutex
+	closed    bool
+	nextID    int64
+	pending   map[int64]*pendingCall
+	sessions  map[string]*Session
+	providers map[string]*Provider
 	// toolCancels stops running tool calls, by session handle and call ID.
 	toolCancels map[[2]string]context.CancelFunc
 
@@ -99,10 +102,11 @@ type openOptions struct {
 	providers map[string]any
 }
 
-// WithProviders selects the providers to offer, by name, with their
-// options (any JSON value; nil uses the defaults). Without it every real
-// provider is offered with default options. The "fake" provider is a
-// scripted harness for tests.
+// WithProviders selects the providers to offer, by key (a harness such as
+// "claude", or a named instance such as "claude:work"), with their options
+// (any JSON value; nil uses the defaults). Without it every real provider
+// is offered with default options. The "fake" provider is a scripted
+// harness for tests.
 func WithProviders(providers map[string]any) Option {
 	return func(o *openOptions) { o.providers = providers }
 }
@@ -137,6 +141,7 @@ func Open(ctx context.Context, opts ...Option) (*Client, error) {
 		conn:        conn,
 		pending:     map[int64]*pendingCall{},
 		sessions:    map[string]*Session{},
+		providers:   map[string]*Provider{},
 		toolCancels: map[[2]string]context.CancelFunc{},
 		readerDone:  make(chan struct{}),
 		idPrefix:    hex.EncodeToString(prefix[:]),
@@ -150,8 +155,26 @@ func Open(ctx context.Context, opts ...Option) (*Client, error) {
 	return c, nil
 }
 
-// Providers lists the offered providers with their capabilities.
+// Providers lists the offered providers: key (Name), harness, and
+// capabilities.
 func (c *Client) Providers() []ProviderInfo { return c.init.Providers }
+
+// Provider returns the provider offered under key, such as "claude" or
+// "codex:work". The same key returns the same value. A key the library
+// does not offer fails on first use with ErrNotFound.
+func (c *Client) Provider(key string) *Provider {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	p := c.providers[key]
+	if p == nil {
+		p = newProvider(c, key)
+		if c.closed {
+			p.finish()
+		}
+		c.providers[key] = p
+	}
+	return p
+}
 
 // Version returns the library version reported by initialize.
 func (c *Client) Version() string { return c.init.LibraryVersion }
@@ -179,45 +202,46 @@ func (c *Client) Close() error {
 type SessionOption func(*sessionOptions)
 
 type sessionOptions struct {
-	tools       []Tool
-	toolsSet    bool
-	handlers    Handlers
-	handlersSet bool
+	tools    []Tool
+	handlers Handlers
+}
+
+func collectOptions(opts []SessionOption) sessionOptions {
+	var o sessionOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
+	return o
 }
 
 // WithTools registers host tools for the session. Their definitions are
 // added to Config.Tools.
 func WithTools(tools ...Tool) SessionOption {
-	return func(o *sessionOptions) { o.tools, o.toolsSet = append(o.tools, tools...), true }
+	return func(o *sessionOptions) { o.tools = append(o.tools, tools...) }
 }
 
 // WithHandlers answers requests with callbacks. The requests are still
 // delivered as events; Session.Handled reports which ones a handler
 // answers.
 func WithHandlers(h Handlers) SessionOption {
-	return func(o *sessionOptions) { o.handlers, o.handlersSet = h, true }
+	return func(o *sessionOptions) { o.handlers = h }
 }
 
-// Start starts a new or resumed session on provider. It returns once the
-// harness is ready for input.
-func (c *Client) Start(ctx context.Context, provider string, cfg Config, opts ...SessionOption) (*Session, error) {
-	var o sessionOptions
-	for _, opt := range opts {
-		opt(&o)
-	}
-	return c.startSession(ctx, MethodSessionStart, func(cfg Config, handle string) any {
-		return StartParams{Provider: provider, Config: cfg, Handle: handle}
-	}, cfg, o)
+// Start starts a new or resumed session on provider key:
+// c.Provider(key).Start(ctx, cfg, opts...).
+func (c *Client) Start(ctx context.Context, key string, cfg Config, opts ...SessionOption) (*Session, error) {
+	return c.Provider(key).Start(ctx, cfg, opts...)
 }
 
 // startSession registers the session under a handle it chooses before
 // asking the library for it, so every notification finds the session.
-func (c *Client) startSession(ctx context.Context, method string, params func(cfg Config, handle string) any, cfg Config, o sessionOptions) (*Session, error) {
+// provider is the key of the session's provider.
+func (c *Client) startSession(ctx context.Context, method, provider string, params func(cfg Config, handle string) any, cfg Config, o sessionOptions) (*Session, error) {
 	cfg.Tools = append([]ToolDef(nil), cfg.Tools...)
 	for _, t := range o.tools {
 		cfg.Tools = append(cfg.Tools, t.ToolDef)
 	}
-	sess := newSession(c, c.newID("s"), o)
+	sess := newSession(c, c.newID("s"), provider, o)
 	c.mu.Lock()
 	c.sessions[sess.handle] = sess
 	c.mu.Unlock()
@@ -345,7 +369,14 @@ func (c *Client) read() {
 	for _, s := range c.sessions {
 		sessions = append(sessions, s)
 	}
+	providers := make([]*Provider, 0, len(c.providers))
+	for _, p := range c.providers {
+		providers = append(providers, p)
+	}
 	c.mu.Unlock()
+	for _, p := range providers {
+		p.finish()
+	}
 	for _, p := range pending {
 		p.reply <- callReply{err: closedError(p.method)}
 	}
@@ -384,6 +415,17 @@ func (c *Client) dispatch(raw json.RawMessage) {
 		}
 		if s := c.session(n.Session); s != nil {
 			s.deliver(n.Event)
+		}
+	case NotificationProviderEvent:
+		var n ProviderEventNotification
+		if json.Unmarshal(msg.Params, &n) != nil {
+			return
+		}
+		c.mu.Lock()
+		p := c.providers[n.Provider]
+		c.mu.Unlock()
+		if p != nil {
+			p.deliver(n.Event)
 		}
 	case NotificationSessionClosed:
 		var n ClosedNotification

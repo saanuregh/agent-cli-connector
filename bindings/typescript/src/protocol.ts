@@ -464,7 +464,58 @@ export interface CallParams {
 export interface RespondParams {
   session: string;
   request_id: string;
-  response: unknown;
+  response: Response;
+}
+
+/** Discriminated by `type`; the variant's fields share its object. */
+export type Response =
+  | ({ type: "permission" } & PermissionResponse)
+  | ({ type: "user_input" } & UserInputResponse)
+  | ({ type: "elicitation" } & ElicitationResponse)
+  | ({ type: "native" } & NativeResponse);
+
+export type ResponseType = "permission" | "user_input" | "elicitation" | "native";
+
+/** The Response variant with type `T`. */
+export type ResponseOf<T extends ResponseType> = Extract<Response, { type: T }>;
+
+export interface PermissionResponse {
+  /** Default: "deny". */
+  decision?: PermissionDecision;
+  message?: string;
+  updated_input?: unknown;
+  native?: unknown;
+  automatic?: boolean;
+}
+
+export type PermissionDecision = "allow" | "allow_session" | "allow_always" | "deny" | "cancel";
+
+export interface UserInputResponse {
+  answers?: Record<string, string[]>;
+  unanswered?: Record<string, UnansweredReason>;
+  cancelled?: boolean;
+}
+
+export type UnansweredReason = "skipped" | "replied_in_chat" | "dismissed";
+
+export interface ElicitationResponse {
+  /** Default: "decline". */
+  action?: ElicitationResponseAction;
+  content?: unknown;
+  mcp_meta?: unknown;
+}
+
+export type ElicitationResponseAction = "accept" | "decline" | "cancel";
+
+export interface NativeResponse {
+  result?: unknown;
+  error?: NativeResponseError;
+}
+
+export interface NativeResponseError {
+  /** Default: -32603. */
+  code?: number;
+  message?: string;
 }
 
 export interface EventNotification {
@@ -888,8 +939,6 @@ export interface PermissionRequest {
 
 export type PermissionKind = "tool" | "command" | "file_change" | "grant" | "plan_approval";
 
-export type PermissionDecision = "allow" | "allow_session" | "allow_always" | "deny" | "cancel";
-
 export interface UserInputRequest {
   id?: string;
   title?: string;
@@ -1089,43 +1138,6 @@ export interface ToolContent {
 }
 
 export type ToolContentType = "text" | "image";
-
-export interface PermissionResponse {
-  /** Default: "deny". */
-  decision: PermissionDecision;
-  message?: string;
-  updated_input?: unknown;
-  native?: unknown;
-  automatic?: boolean;
-}
-
-export interface UserInputResponse {
-  answers?: Record<string, string[]>;
-  unanswered?: Record<string, UnansweredReason>;
-  cancelled?: boolean;
-}
-
-export type UnansweredReason = "skipped" | "replied_in_chat" | "dismissed";
-
-export interface ElicitationResponse {
-  /** Default: "decline". */
-  action: ElicitationResponseAction;
-  content?: unknown;
-  mcp_meta?: unknown;
-}
-
-export type ElicitationResponseAction = "accept" | "decline" | "cancel";
-
-export interface NativeResponse {
-  result?: unknown;
-  error?: NativeResponseError;
-}
-
-export interface NativeResponseError {
-  /** Default: -32603. */
-  code: number;
-  message?: string;
-}
 
 export interface ClaudeOptions {
   path?: string;

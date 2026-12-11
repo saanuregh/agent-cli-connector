@@ -112,7 +112,7 @@ export class Transcript {
     const id = event.item_id ?? "";
     const i = this.#index.get(id);
     if (i !== undefined) return [this.#items[i], i];
-    const it: Item = { id, kind, status: "in_progress", time_ms: event.time_ms };
+    const it: Item = { id, kind, status: "in_progress", started_at_ms: event.time_ms, completed_at_ms: 0 };
     if (event.parent_id) it.parent_id = event.parent_id;
     if (event.subagent_id) it.subagent_id = event.subagent_id;
     if (event.turn_id) it.turn_id = event.turn_id;
