@@ -79,7 +79,21 @@ pub const RequestUsage = struct {
     cache_creation_input_tokens: ?i64 = null,
     output_tokens: ?i64 = null,
 
-    pub fn of(usage: JsonView) RequestUsage {
+    /// The counters of a usage object. After an advisor call the totals
+    /// count the context twice, so the last "message" entry of
+    /// `iterations` is read when there is one.
+    pub fn of(usage_in: JsonView) RequestUsage {
+        var usage = usage_in;
+        const iterations = usage_in.get("iterations").items();
+        var i = iterations.len;
+        while (i > 0) {
+            i -= 1;
+            const iteration = JsonView.of(iterations[i]);
+            if (eql(iteration.str("type"), "message")) {
+                usage = iteration;
+                break;
+            }
+        }
         return .{
             .input_tokens = optInt(usage.get("input_tokens")),
             .cache_read_input_tokens = optInt(usage.get("cache_read_input_tokens")),
@@ -127,6 +141,15 @@ pub fn usageOf(usage: JsonView) types.Usage {
     };
 }
 
+/// How long the prompt cache a request wrote lives, from its
+/// `cache_creation` counters; zero when it wrote none or does not say.
+pub fn promptCacheTtlMs(usage: JsonView) i64 {
+    const creation = usage.get("cache_creation");
+    if (creation.int("ephemeral_1h_input_tokens") > 0) return 60 * std.time.ms_per_min;
+    if (creation.int("ephemeral_5m_input_tokens") > 0) return 5 * std.time.ms_per_min;
+    return 0;
+}
+
 /// The text of text blocks, joined with newlines.
 pub fn textOfBlocks(a: Allocator, blocks: JsonView) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -142,11 +165,14 @@ pub fn textOfBlocks(a: Allocator, blocks: JsonView) Allocator.Error![]const u8 {
 }
 
 /// The text and images of tool_result content: a string or content blocks.
+/// An advisor result is an object: `advisor_result` carries its text, and
+/// the encrypted `advisor_redacted_result` has none to show.
 pub fn toolResultContent(a: Allocator, content: JsonView) Allocator.Error!struct { []const u8, []const types.Image } {
     const v = content.v orelse return .{ "", &.{} };
     switch (v) {
         .string => |s| return .{ s, &.{} },
         .array => {},
+        .object => return .{ if (eql(content.str("type"), "advisor_result")) content.str("text") else "", &.{} },
         else => return .{ "", &.{} },
     }
     var images: std.ArrayList(types.Image) = .empty;
@@ -336,6 +362,21 @@ pub fn todoSteps(a: Allocator, input: JsonView) Allocator.Error!?[]const types.P
         o.* = .{ .text = todo.str("content"), .status = planStatus(todo.str("status")) };
     }
     return out;
+}
+
+/// Steps as a Markdown checklist; "[-]" marks the step in progress.
+pub fn planText(a: Allocator, steps: []const types.PlanStep) Allocator.Error![]const u8 {
+    var b: std.ArrayList(u8) = .empty;
+    for (steps, 0..) |st, i| {
+        const mark: u8 = switch (st.status) {
+            .completed => 'x',
+            .in_progress => '-',
+            .pending => ' ',
+        };
+        if (i > 0) try b.append(a, '\n');
+        try b.print(a, "- [{c}] {s}", .{ mark, st.text });
+    }
+    return b.items;
 }
 
 pub fn planStatus(s: []const u8) @FieldType(types.PlanStep, "status") {

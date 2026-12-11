@@ -179,7 +179,7 @@ pub const SessionOptions = struct {
     debug_file: []const u8 = "",
     extra_args: []const []const u8 = &.{},
     /// Fields added to the initialize request (an object).
-    initialize_extra: ?RawJson = null,
+    extra_initialize: ?RawJson = null,
 };
 
 pub const TurnOptions = struct {
@@ -193,5 +193,5 @@ pub const TurnOptions = struct {
     /// The message provenance, such as {"kind": "human"}.
     origin: ?RawJson = null,
     /// Fields added to the user message (an object).
-    extra: ?RawJson = null,
+    extra_message: ?RawJson = null,
 };

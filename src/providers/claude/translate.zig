@@ -19,7 +19,8 @@ const launch_mod = @import("launch.zig");
 const subagents = @import("subagents.zig");
 const tool_output = @import("tool_output.zig");
 const control = @import("control.zig");
-const permissions = @import("permissions.zig");
+const translate_result = @import("translate_result.zig");
+const translate_system = @import("translate_system.zig");
 const ClaudeSession = @import("session.zig").ClaudeSession;
 const Owned = kit.Owned;
 const OwnedMap = kit.OwnedMap;
@@ -29,7 +30,7 @@ const log = std.log.scoped(.agent);
 /// runtime's current turn) and the native message.
 pub const Meta = struct { turn_id: []const u8 = "", raw: ?RawJson = null };
 
-const BlockRef = struct { item_id: []const u8, kind: types.ItemKind, parent: []const u8, subagent: []const u8 };
+const BlockRef = struct { item_id: []const u8, kind: types.ItemKind, parent: []const u8, subagent: []const u8, started_at_ms: i64 = 0 };
 /// The assistant frames of one message seen so far (frame n carries content
 /// block n) and the parent tool call of its thread.
 const Frames = struct { n: u32 = 0, parent: []const u8 = "" };
@@ -74,10 +75,18 @@ pub const Translator = struct {
     turn_usage: types.Usage = .{},
     context_tokens: i64 = 0,
     request: decode.RequestUsage = .{},
+    /// When the latest main request started and how long the prompt cache
+    /// it wrote lives; zero when unknown.
+    request_started_ms: i64 = 0,
+    cache_ttl_ms: i64 = 0,
     main_model: []u8 = &.{},
     /// SubagentHandback calls, which become assistant messages.
     hidden: kit.StringSet = .{},
     compacting: bool = false,
+    /// The compaction item announced when compaction started.
+    compaction_item: []u8 = &.{},
+    /// Set by the first init, which seeds `last_cost` on a resume.
+    cost_seeded: bool = false,
     session_missing: std.atomic.Value(bool) = .init(false),
     drops_turn_rejected: std.atomic.Value(bool) = .init(false),
     plugin_errors: []u8 = &.{},
@@ -122,6 +131,7 @@ pub const Translator = struct {
         gpa.free(translator.turn_error_text);
         gpa.free(translator.main_model);
         translator.hidden.deinit(gpa);
+        gpa.free(translator.compaction_item);
         gpa.free(translator.plugin_errors);
         translator.tasks.deinit(gpa);
         translator.workflow_members.deinit(gpa);
@@ -138,16 +148,16 @@ pub const Translator = struct {
     }
 
     /// A held `lookup_mutex` or `task_mutex`; `unlock` releases it.
-    const Lock = struct {
+    pub const Lock = struct {
         mutex: *Io.Mutex,
         io: Io,
 
-        fn unlock(lock: Lock) void {
+        pub fn unlock(lock: Lock) void {
             lock.mutex.unlock(lock.io);
         }
     };
 
-    fn lockLookups(translator: *Translator) Lock {
+    pub fn lockLookups(translator: *Translator) Lock {
         translator.lookup_mutex.lockUncancelable(translator.io());
         return .{ .mutex = &translator.lookup_mutex, .io = translator.io() };
     }
@@ -157,7 +167,19 @@ pub const Translator = struct {
         return .{ .mutex = &translator.task_mutex, .io = translator.io() };
     }
 
-    fn emit(translator: *Translator, meta: Meta, payload: types.Event.Payload) void {
+    /// Emits `payload`, stamping when items start and complete.
+    pub fn emit(translator: *Translator, meta: Meta, payload_in: types.Event.Payload) void {
+        var payload = payload_in;
+        switch (payload) {
+            .item_started => |*p| if (p.item.started_at_ms == 0) {
+                p.item.started_at_ms = translator.claude.env().nowMs();
+            },
+            .item_completed => |*p| {
+                if (p.item.completed_at_ms == 0) p.item.completed_at_ms = translator.claude.env().nowMs();
+                if (p.item.started_at_ms == 0) p.item.started_at_ms = p.item.completed_at_ms;
+            },
+            else => {},
+        }
         translator.claude.emit(.{ .turn_id = meta.turn_id, .raw = meta.raw, .payload = payload });
     }
 
@@ -166,7 +188,7 @@ pub const Translator = struct {
         return a.dupe(u8, map.get(key) orelse return "");
     }
 
-    fn currentTurn(translator: *Translator, a: Allocator) Allocator.Error![]const u8 {
+    pub fn currentTurn(translator: *Translator, a: Allocator) Allocator.Error![]const u8 {
         const id = translator.claude.rt().currentTurn();
         return a.dupe(u8, id.slice());
     }
@@ -194,6 +216,7 @@ pub const Translator = struct {
         }
         for (old.item_message.keys(), old.item_message.map.values()) |k, v| try translator.item_message.putCopy(translator.gpa, k, v);
         for (old.cursors.keys(), old.cursors.map.values()) |k, v| try translator.cursors.putCopy(translator.gpa, k, v);
+        translator.last_cost = old.last_cost;
     }
 
     /// Drops the lookups of rewound turns and items.
@@ -209,7 +232,7 @@ pub const Translator = struct {
 
     /// Records that wire message `uuid` produced item `id`. A lost record
     /// keeps rewind and retraction from finding the item, so it is logged.
-    fn remember(translator: *Translator, uuid: []const u8, id: []const u8) void {
+    pub fn remember(translator: *Translator, uuid: []const u8, id: []const u8) void {
         if (uuid.len == 0 or id.len == 0) return;
         const lock = translator.lockLookups();
         defer lock.unlock();
@@ -251,7 +274,7 @@ pub const Translator = struct {
     }
 
     /// Emits items_removed for the items the given messages produced.
-    fn retract(translator: *Translator, a: Allocator, uuids: []const std.json.Value, meta: Meta) Allocator.Error!void {
+    pub fn retract(translator: *Translator, a: Allocator, uuids: []const std.json.Value, meta: Meta) Allocator.Error!void {
         var ids: std.ArrayList([]const u8) = .empty;
         {
             const lock = translator.lockLookups();
@@ -287,13 +310,13 @@ pub const Translator = struct {
 
     /// Reports a message the translator does not map as a native event
     /// named "type" or "type/subtype".
-    fn raw(translator: *Translator, a: Allocator, message: JsonView, line: []const u8) Allocator.Error!void {
+    pub fn raw(translator: *Translator, a: Allocator, message: JsonView, line: []const u8) Allocator.Error!void {
         const message_type = message.str("type");
         const event_name = if (message.str("subtype").len > 0) try std.fmt.allocPrint(a, "{s}/{s}", .{ message_type, message.str("subtype") }) else message_type;
         translator.emit(.{ .raw = RawJson.of(line) }, .{ .native = .{ .name = event_name, .data = RawJson.of(line) } });
     }
 
-    fn native(translator: *Translator, a: Allocator, meta: Meta, comptime event_name: []const u8, data: anytype) Allocator.Error!void {
+    pub fn native(translator: *Translator, a: Allocator, meta: Meta, comptime event_name: []const u8, data: anytype) Allocator.Error!void {
         translator.emit(meta, .{ .native = .{ .name = "claude/" ++ event_name, .data = try RawJson.encode(a, data) } });
     }
 
@@ -342,8 +365,8 @@ pub const Translator = struct {
             .stream_event => return translator.stream(a, message, meta),
             .assistant => return translator.assistant(a, message, meta),
             .user => return translator.user(a, message, meta),
-            .result => return translator.result(a, message, line),
-            .system => return translator.system(a, message, line),
+            .result => return translate_result.handle(translator, a, message, line),
+            .system => return translate_system.handle(translator, a, message, line),
             .command_lifecycle => return translator.commandLifecycle(a, message, meta),
             .rate_limit_event => return translator.rateLimit(a, message, meta),
             .conversation_reset => return translator.conversationReset(a, message, meta),
@@ -357,13 +380,24 @@ pub const Translator = struct {
                 translator.emit(meta, .{ .goal_updated = .{ .goal = goal } });
             },
             .prompt_suggestion => return translator.native(a, meta, "prompt_suggestion", .{ .suggestion = message.str("suggestion") }),
-            .tool_progress => return translator.native(a, meta, "tool_progress", .{
-                .tool_use_id = message.str("tool_use_id"),
-                .tool_name = message.str("tool_name"),
-                .parent_tool_use_id = message.str("parent_tool_use_id"),
-                .elapsed_ms = @as(i64, @intFromFloat(message.float("elapsed_time_seconds") * 1000)),
-                .task_id = message.str("task_id"),
-            }),
+            .tool_progress => {
+                const elapsed_ms: i64 = @intFromFloat(message.float("elapsed_time_seconds") * 1000);
+                // A heartbeat of a running hook names the hook event as its
+                // tool, and its ID matches no tool call.
+                if (std.mem.startsWith(u8, message.str("tool_use_id"), "hook-")) return translator.native(a, meta, "hook_progress", .{
+                    .id = message.str("tool_use_id"),
+                    .hook_event = message.str("tool_name"),
+                    .elapsed_ms = elapsed_ms,
+                });
+                return translator.native(a, meta, "tool_progress", .{
+                    .tool_use_id = message.str("tool_use_id"),
+                    .tool_name = message.str("tool_name"),
+                    .parent_tool_use_id = message.str("parent_tool_use_id"),
+                    .elapsed_ms = elapsed_ms,
+                    .task_id = message.str("task_id"),
+                    .description = message.str("description"),
+                });
+            },
             .tool_use_summary => return translator.native(a, meta, "tool_use_summary", .{
                 .summary = message.str("summary"),
                 .tool_use_ids = try message.get("preceding_tool_use_ids").strings(a),
@@ -414,7 +448,7 @@ pub const Translator = struct {
     /// Marks a submitted message's turn as started. Messages the host did
     /// not send (such as automatic follow-ups) are tracked too; a wakeup
     /// source names what started one.
-    fn turnStarted(translator: *Translator, id: []const u8, wakeup_source: []const u8, meta_in: Meta) Allocator.Error!void {
+    pub fn turnStarted(translator: *Translator, id: []const u8, wakeup_source: []const u8, meta_in: Meta) Allocator.Error!void {
         if (id.len == 0 or translator.started_turns.contains(id)) return;
         try translator.started_turns.put(translator.gpa, id, {});
         if (!translator.claude.rt().hasTurn(id)) translator.claude.rt().trackTurn(id);
@@ -450,6 +484,8 @@ pub const Translator = struct {
                 };
                 try translator.stream_message.putCopy(translator.gpa, parent, message_id);
                 if (parent.len == 0) {
+                    translator.request_started_ms = translator.claude.env().nowMs();
+                    translator.cache_ttl_ms = decode.promptCacheTtlMs(event.get("message").get("usage"));
                     translator.request = decode.RequestUsage.of(event.get("message").get("usage"));
                     if (translator.request.input_tokens != null) {
                         translator.context_tokens = translator.request.total();
@@ -479,6 +515,8 @@ pub const Translator = struct {
                     // Delta counters are whole-request totals that replace the
                     // message_start ones; some gateways only know them here.
                     translator.request.merge(decode.RequestUsage.of(usage));
+                    const ttl = decode.promptCacheTtlMs(usage);
+                    if (ttl > 0) translator.cache_ttl_ms = ttl;
                     translator.context_tokens = translator.request.total();
                     translator.emitUsage(meta);
                 }
@@ -494,8 +532,9 @@ pub const Translator = struct {
         switch (block_type) {
             .text, .thinking, .redacted_thinking => {
                 const kind: types.ItemKind = if (block_type == .text) .assistant_message else .reasoning;
-                try translator.blocks.putCopy(translator.gpa, key, BlockRef{ .item_id = key, .kind = kind, .parent = parent, .subagent = subagent_id });
-                translator.emit(meta, .{ .item_started = .{ .item = .{ .id = key, .kind = kind, .status = .in_progress, .parent_id = parent, .subagent_id = subagent_id } } });
+                const now = translator.claude.env().nowMs();
+                try translator.blocks.putCopy(translator.gpa, key, BlockRef{ .item_id = key, .kind = kind, .parent = parent, .subagent = subagent_id, .started_at_ms = now });
+                translator.emit(meta, .{ .item_started = .{ .item = .{ .id = key, .kind = kind, .status = .in_progress, .parent_id = parent, .subagent_id = subagent_id, .started_at_ms = now } } });
                 if (kind == .reasoning and block.str("thinking").len > 0) {
                     translator.emit(meta, .{ .reasoning_delta = .{ .item_id = key, .parent_id = parent, .subagent_id = subagent_id, .delta = block.str("thinking") } });
                 }
@@ -515,7 +554,15 @@ pub const Translator = struct {
     fn emitUsage(translator: *Translator, meta: Meta) void {
         var snapshot = translator.turn_usage;
         snapshot.context_tokens = translator.context_tokens;
+        snapshot.cache_expires_at_ms = translator.cacheExpiresAtMs();
         translator.emit(meta, .{ .usage_updated = .{ .usage = snapshot } });
+    }
+
+    /// When the prompt cache of the latest main request expires; its
+    /// lifetime starts with the request. Zero when unknown.
+    pub fn cacheExpiresAtMs(translator: *const Translator) i64 {
+        if (translator.request_started_ms == 0 or translator.cache_ttl_ms == 0) return 0;
+        return translator.request_started_ms + translator.cache_ttl_ms;
     }
 
     /// Records a new tool call and announces it.
@@ -527,18 +574,19 @@ pub const Translator = struct {
             .parent_id = parent,
             .subagent_id = subagent_id,
             .tool = try decode.toolCallOf(a, block, translator.claude.toolServerName()),
+            .started_at_ms = translator.claude.env().nowMs(),
         };
         try translator.setTool(item.id, .{ .item = item, .turn = try translator.currentTurn(a) });
         translator.emit(meta, .{ .item_started = .{ .item = item } });
         return item;
     }
 
-    fn setTool(translator: *Translator, id: []const u8, entry: ToolEntry) Allocator.Error!void {
+    pub fn setTool(translator: *Translator, id: []const u8, entry: ToolEntry) Allocator.Error!void {
         try translator.tools.putCopy(translator.gpa, id, entry);
     }
 
     /// A copy in `a` of a pending tool call.
-    fn toolEntry(translator: *Translator, a: Allocator, id: []const u8) Allocator.Error!?ToolEntry {
+    pub fn toolEntry(translator: *Translator, a: Allocator, id: []const u8) Allocator.Error!?ToolEntry {
         const entry = translator.tools.get(id) orelse return null;
         return try clone(ToolEntry, a, entry.value);
     }
@@ -580,8 +628,10 @@ pub const Translator = struct {
             try translator.frames.putCopy(translator.gpa, message_id, Frames{ .n = n + 1, .parent = parent });
             const key = try std.fmt.allocPrint(a, "{s}/{d}", .{ message_id, n });
             var streamed_id: ?[]const u8 = null;
+            var started_at_ms: i64 = 0;
             if (translator.blocks.take(translator.gpa, key)) |ref| {
                 streamed_id = try a.dupe(u8, ref.value.item_id);
+                started_at_ms = ref.value.started_at_ms;
                 ref.destroy(translator.gpa);
             }
             const block_type_name = block.str("type");
@@ -609,6 +659,8 @@ pub const Translator = struct {
                         .parent_id = parent,
                         .subagent_id = subagent_id,
                         .text = if (is_text) block.str("text") else block.str("thinking"),
+                        .started_at_ms = started_at_ms,
+                        .usage = if (is_text and api_message.get("usage").object() != null) decode.usageOf(api_message.get("usage")) else null,
                         .raw = try block.raw(a),
                     }, meta);
                 },
@@ -649,7 +701,7 @@ pub const Translator = struct {
         translator.emit(meta, .{ .item_updated = .{ .item = item } });
         // A subagent's to-do list is its own, not the session plan.
         if (eql(block.str("name"), "TodoWrite") and thread.parent.len == 0) {
-            if (try decode.todoSteps(a, block.get("input"))) |steps| translator.emit(meta, .{ .plan_updated = .{ .steps = steps, .item_id = id } });
+            if (try decode.todoSteps(a, block.get("input"))) |steps| try translator.emitPlan(a, id, steps, meta);
         }
     }
 
@@ -796,7 +848,7 @@ pub const Translator = struct {
             if (keep_background and (translator.inBackground(ref.parent) or translator.backgroundTask(ref.subagent))) continue;
             translator.blocks.remove(translator.gpa, key);
             if (ref.kind == .tool_call) continue;
-            try translator.completeItem(a, .{ .id = ref.item_id, .kind = ref.kind, .status = block_status, .parent_id = ref.parent, .subagent_id = ref.subagent }, .{});
+            try translator.completeItem(a, .{ .id = ref.item_id, .kind = ref.kind, .status = block_status, .parent_id = ref.parent, .subagent_id = ref.subagent, .started_at_ms = ref.started_at_ms }, .{});
         }
         for (try translator.tools.sortedKeys(a)) |id| {
             const entry = (try translator.toolEntry(a, id)) orelse continue;
@@ -947,395 +999,19 @@ pub const Translator = struct {
         const owned = try Owned([]const types.PlanStep).create(translator.gpa, next);
         if (translator.plan) |plan| plan.destroy(translator.gpa);
         translator.plan = owned;
-        translator.emit(meta, .{ .plan_updated = .{ .steps = next, .item_id = item.id } });
+        try translator.emitPlan(a, item.id, next, meta);
     }
 
-    // ------------------------------------------------------------ result
-
-    /// Error texts of an exhausted usage allowance and of a service the
-    /// organization disabled, from the Agent SDK.
-    const usage_limit_prefixes = [_][]const u8{
-        "You've hit your",                              "You've reached your",                  "You're out of usage credits",
-        "Your org is out of usage · add funds to continue",
-        "Your org is out of usage · contact your admin",
-        "Your seat type doesn't include usage credits", "Your seat type doesn't include usage", "Your usage allocation has been disabled by your admin",
-        "Your group's usage limit is set to $0",        "Fable 5 requires usage credits",       "You're out of extra usage",
-        "Your seat type doesn't include extra usage",
-    };
-    const org_policy_prefixes = [_][]const u8{"This service is disabled for your org"};
-
-    fn hasAnyPrefix(texts: []const []const u8, prefixes: []const []const u8) bool {
-        for (texts) |text_in| {
-            const text = std.mem.trim(u8, text_in, " \t\r\n");
-            for (prefixes) |prefix| if (std.mem.startsWith(u8, text, prefix)) return true;
-        }
-        return false;
-    }
-
-    fn result(translator: *Translator, a: Allocator, message: JsonView, line: []const u8) !void {
-        const meta: Meta = .{ .raw = RawJson.of(line) };
-        const subtype = message.str("subtype");
-        const result_text = message.str("result");
-        if (!eql(subtype, "success")) {
-            var rejected = std.mem.indexOf(u8, result_text, launch_mod.drops_turn_rejected_text) != null;
-            for (message.get("errors").items()) |e| if (e == .string and std.mem.indexOf(u8, e.string, launch_mod.drops_turn_rejected_text) != null) {
-                rejected = true;
-            };
-            if (rejected) {
-                // A startup refusal of the resume a rewind asked for; the
-                // rewind recovers, and no turn ran.
-                translator.drops_turn_rejected.store(true, .release);
-                return;
-            }
-        }
-        const total_cost = message.float("total_cost_usd");
-        const cost = blk: {
-            const lock = translator.lockLookups();
-            defer lock.unlock();
-            var cost_delta = total_cost - translator.last_cost;
-            if (cost_delta < 0) cost_delta = total_cost;
-            translator.last_cost = total_cost;
-            break :blk cost_delta;
-        };
-        var usage = decode.usageOf(message.get("usage"));
-        usage.cost_usd = cost;
-        // modelUsage accumulates every model the session used, subagents
-        // included; the active model's entry describes the context.
-        const model_usage = message.get("modelUsage");
-        const info = try translator.claude.rt().sessionInfo(a);
-        const active = firstOf(&.{ translator.main_model, info.model });
-        const active_window = model_usage.get(active).int("contextWindow");
-        var window = active_window;
-        if (window <= 0) if (model_usage.object()) |models| {
-            for (models.values()) |v| window = @max(window, JsonView.of(v).int("contextWindow"));
-        };
-        if (window > 0) translator.claude.rt().setContextWindow(window);
-        usage.context_window = if (window > 0) window else translator.claude.rt().contextWindow();
-        usage.context_tokens = translator.context_tokens;
-        translator.turn_usage = .{};
-
-        var turn_result: types.TurnResult = .{
-            .status = .completed,
-            .text = result_text,
-            .usage = usage,
-            .duration_ms = message.int("duration_ms"),
-            .steps = message.uint32("num_turns"),
-            .stop_reason = firstOf(&.{ message.str("stop_reason"), message.str("terminal_reason") }),
-            .origin = message.get("origin").str("kind"),
-            .raw = RawJson.of(line),
-            .structured_output = try message.get("structured_output").raw(a),
-        };
-        const deferred = message.get("deferred_tool_use");
-        if (!deferred.isNull()) {
-            try translator.native(a, meta, "deferred_tool_use", .{
-                .tool_use_id = deferred.str("id"),
-                .tool_name = deferred.str("name"),
-                .input = try deferred.get("input").raw(a),
-            });
-        }
-        var ids: std.ArrayList([]const u8) = .empty;
-        for (message.get("user_message_uuids").items()) |v| if (v == .string) try ids.append(a, v.string);
-        if (ids.items.len == 0 and message.str("user_message_uuid").len > 0) try ids.append(a, message.str("user_message_uuid"));
-        var finish: std.ArrayList([]const u8) = .empty;
-        for (ids.items) |id| if (translator.claude.rt().hasTurn(id)) try finish.append(a, id);
-        if (finish.items.len == 0) {
-            if (ids.items.len > 0) {
-                // A turn the host did not start, such as an automatic
-                // follow-up.
-                try finish.append(a, ids.items[ids.items.len - 1]);
-            } else {
-                try finish.append(a, try translator.currentTurn(a));
-            }
-        }
-
-        const http_status: i64 = message.int("api_error_status");
-        const terminal = message.str("terminal_reason");
-        const is_error = message.flag("is_error");
-        // The terminal reason is authoritative; an interrupt asked for one
-        // of the finished turns covers CLIs that predate it, and only for a
-        // turn that did not succeed.
-        const interrupting, _ = translator.claude.rt().interrupting();
-        const requested = !interrupting.isEmpty() and for (finish.items) |id| {
-            if (interrupting.eql(id)) break true;
-        } else false;
-        const interrupted = std.mem.startsWith(u8, terminal, "aborted") or
-            (requested and terminal.len == 0 and (is_error or !eql(subtype, "success")));
-        if (interrupted) {
-            turn_result.status = .interrupted;
-            turn_result.@"error" = .{ .kind = .interrupted, .code = firstOf(&.{ terminal, "interrupted" }), .message = "turn interrupted" };
-        } else if (is_error or !eql(subtype, "success") or http_status == 429 or http_status == 529) {
-            turn_result.status = .failed;
-            var errs: std.ArrayList([]const u8) = .empty;
-            for (message.get("errors").items()) |e| if (e == .string and !std.mem.startsWith(u8, e.string, "[ede_diagnostic]")) try errs.append(a, e.string);
-            var error_message = result_text;
-            if (!eql(subtype, "success") or error_message.len == 0) error_message = try std.mem.join(a, "; ", errs.items);
-            var code = subtype;
-            if (eql(subtype, "success")) code = firstOf(&.{ message.str("startup_failure_reason"), terminal, translator.turn_error, "error" });
-            var usage_limit = http_status == 429 or eql(terminal, "blocking_limit") or eql(translator.turn_error, "rate_limit");
-            const lower = try std.ascii.allocLowerString(a, try std.fmt.allocPrint(a, "{s} {s}", .{ error_message, translator.turn_error }));
-            var retryable = usage_limit or http_status == 529 or http_status == 503 or
-                std.mem.indexOf(u8, lower, "overloaded") != null or std.mem.indexOf(u8, lower, "rate limit") != null or
-                std.mem.indexOf(u8, lower, "rate_limit") != null;
-            const texts = [_][]const u8{ error_message, translator.turn_error_text };
-            if (hasAnyPrefix(&texts, &org_policy_prefixes)) {
-                // The organization turned the service off; waiting does not
-                // help.
-                code = "org_policy_limit";
-                retryable = false;
-                usage_limit = false;
-            } else if (hasAnyPrefix(&texts, &usage_limit_prefixes)) {
-                code = "usage_limit";
-                retryable = true;
-                usage_limit = true;
-            }
-            var err: types.ErrorInfo = .{
-                .kind = .turn_failed,
-                .code = try a.dupe(u8, code),
-                .message = error_message,
-                .http_status = message.uint32("api_error_status"),
-                .retryable = retryable,
-                .resets_at_ms = if (usage_limit) translator.limit_resets_at_ms else 0,
-            };
-            if (std.mem.indexOf(u8, error_message, launch_mod.no_conversation_text) != null) {
-                translator.session_missing.store(true, .release);
-                err.kind = .session_not_found;
-            }
-            turn_result.@"error" = err;
-        }
-        try setString(translator.gpa, &translator.turn_error, "");
-        try setString(translator.gpa, &translator.turn_error_text, "");
-
-        try translator.endOpenItems(a, if (turn_result.status == .completed) .completed else .cancelled, true, deferred.str("id"));
-
-        for (finish.items) |id| {
-            var finished = turn_result;
-            finished.turn_id = id;
-            translator.started_turns.remove(translator.gpa, id);
-            translator.claude.rt().finishTurn(id, finished);
-        }
-        if (!translator.claude.rt().busy()) translator.emit(meta, .{ .status_changed = .{ .status = .idle } });
-    }
-
-    // ------------------------------------------------------------ system
-
-    /// The system message subtypes the translator maps; others become
-    /// native events.
-    const SystemSubtype = enum {
-        init,
-        status,
-        compact_boundary,
-        api_retry,
-        model_refusal_fallback,
-        model_refusal_no_fallback,
-        informational,
-        elicitation_complete,
-        plugin_install,
-        session_state_changed,
-        notification,
-        permission_denied,
-        task_started,
-        task_progress,
-        task_updated,
-        task_notification,
-        commands_changed,
-        hook_started,
-        hook_progress,
-        hook_response,
-        local_command_output,
-        background_tasks_changed,
-    };
-
-    fn system(translator: *Translator, a: Allocator, message: JsonView, line: []const u8) !void {
-        const meta: Meta = .{ .raw = RawJson.of(line) };
-        const subtype = std.meta.stringToEnum(SystemSubtype, message.str("subtype")) orelse return translator.raw(a, message, line);
-        switch (subtype) {
-            .init => try translator.systemInit(a, message, meta),
-            .status => try translator.systemStatus(a, message, meta),
-            .compact_boundary => {
-                const compact = message.get("compact_metadata");
-                translator.compacting = false;
-                if (compact.int("post_tokens") > 0) translator.context_tokens = compact.int("post_tokens");
-                translator.emit(meta, .{ .compaction = .{ .done = true, .trigger = compact.str("trigger"), .tokens_before = compact.int("pre_tokens"), .tokens_after = compact.int("post_tokens") } });
-                translator.emit(meta, .{ .item_completed = .{ .item = .{ .id = message.str("uuid"), .kind = .compaction, .status = .completed, .text = compact.str("trigger"), .raw = RawJson.of(line) } } });
-            },
-            .api_retry => {
-                var notice_text: []const u8 = message.str("error");
-                var http: u32 = 0;
-                if (!message.get("error_status").isNull()) {
-                    http = message.uint32("error_status");
-                    notice_text = try std.fmt.allocPrint(a, "{s} (HTTP {d})", .{ message.str("error"), http });
-                }
-                translator.emit(meta, .{ .retry = .{
-                    .attempt = message.uint32("attempt"),
-                    .max_attempts = message.uint32("max_retries"),
-                    .delay_ms = message.int("retry_delay_ms"),
-                    .code = message.str("error"),
-                    .http_status = http,
-                    .message = notice_text,
-                } });
-            },
-            .model_refusal_fallback => {
-                try translator.retract(a, message.get("retracted_message_uuids").items(), meta);
-                translator.emit(meta, .{ .notice = .{ .level = .warning, .code = "model_refusal_fallback", .message = message.str("content") } });
-                const scope = message.str("scope");
-                const fallback = message.str("fallback_model");
-                if ((scope.len == 0 or eql(scope, "session")) and fallback.len > 0) translator.claude.setInfoField("model", fallback);
-            },
-            .model_refusal_no_fallback => translator.emit(meta, .{ .notice = .{ .level = .@"error", .code = "model_refusal", .message = message.str("content") } }),
-            .informational => {
-                const level = message.str("level");
-                const notice_level: types.NoticeLevel = if (eql(level, "warning") or eql(level, "suggestion")) .warning else .info;
-                translator.emit(meta, .{ .notice = .{ .level = notice_level, .code = message.str("tag"), .message = message.str("content") } });
-            },
-            .elicitation_complete => try translator.elicitationComplete(a, message.str("mcp_server_name"), message.str("elicitation_id"), meta),
-            .plugin_install => {
-                if (eql(message.str("status"), "failed")) {
-                    const notice_text = try std.fmt.allocPrint(a, "{s}: {s}", .{ message.str("name"), message.str("error") });
-                    translator.emit(meta, .{ .notice = .{ .level = .@"error", .code = "plugin_install_failed", .message = if (message.str("name").len == 0) message.str("error") else notice_text } });
-                }
-                try translator.raw(a, message, line);
-            },
-            .session_state_changed => {
-                const state = message.str("state");
-                const session_status: ?types.SessionStatus = if (eql(state, "idle")) .idle else if (eql(state, "running")) .running else if (eql(state, "requires_action")) .waiting else null;
-                if (session_status) |new_status| translator.emit(meta, .{ .status_changed = .{ .status = new_status } });
-            },
-            .notification => {
-                const priority = message.str("priority");
-                const notice_level: types.NoticeLevel = if (eql(priority, "high") or eql(priority, "immediate")) .warning else .info;
-                translator.emit(meta, .{ .notice = .{ .level = notice_level, .code = message.str("key"), .message = message.str("text") } });
-            },
-            .permission_denied => {
-                const id = message.str("tool_use_id");
-                if (try translator.toolEntry(a, id)) |entry| {
-                    var declined = entry;
-                    declined.item.status = .declined;
-                    try translator.setTool(id, declined);
-                }
-                const fallback = try std.fmt.allocPrint(a, "{s} was denied", .{message.str("tool_name")});
-                translator.emit(meta, .{ .notice = .{ .level = .warning, .code = "permission_denied", .message = firstOf(&.{ message.str("message"), message.str("decision_reason"), fallback }) } });
-            },
-            .task_started => try translator.handleTask(a, .started, message, meta),
-            .task_progress => try translator.handleTask(a, .progress, message, meta),
-            .task_updated => try translator.handleTask(a, .updated, message, meta),
-            .task_notification => try translator.handleTask(a, .notification, message, meta),
-            .commands_changed => translator.claude.setInfoField("commands", try control.slashCommands(a, message.get("commands"))),
-            .hook_started, .hook_progress, .hook_response => {
-                const output = firstOf(&.{ message.str("output"), message.str("stdout"), message.str("stderr") });
-                translator.emit(meta, .{ .hook_run = .{
-                    .id = message.str("hook_id"),
-                    .event = message.str("hook_event"),
-                    .name = message.str("hook_name"),
-                    .done = subtype == .hook_response,
-                    .status = message.str("outcome"),
-                    .outcome = decode.hookOutcome(message.str("outcome"), message.get("exit_code")),
-                    .entries = if (output.len > 0) try a.dupe(types.HookEntry, &.{.{ .text = output }}) else &.{},
-                } });
-            },
-            .local_command_output => translator.emit(meta, .{ .item_completed = .{ .item = .{ .id = message.str("uuid"), .kind = .assistant_message, .status = .completed, .text = message.str("content") } } }),
-            .background_tasks_changed => translator.emit(meta, .{ .native = .{ .name = "claude/background_tasks_changed", .data = (try message.get("tasks").raw(a)) orelse RawJson.of("[]") } }),
-        }
-    }
-
-    fn systemInit(translator: *Translator, a: Allocator, message: JsonView, meta: Meta) !void {
-        for (message.get("user_message_uuids").items()) |id| if (id == .string) try translator.turnStarted(id.string, "", meta);
-        try translator.applyInit(a, message);
-        // The CLI repeats plugin errors in every init message.
-        const key = if (try message.get("plugin_errors").raw(a)) |errors_raw| errors_raw.bytes else "null";
-        if (eql(key, translator.plugin_errors)) return;
-        try setString(translator.gpa, &translator.plugin_errors, key);
-        for (message.get("plugin_errors").items()) |value| {
-            const plugin_error = JsonView.of(value);
-            const notice_text = try std.fmt.allocPrint(a, "{s}: {s}", .{ plugin_error.str("plugin"), firstOf(&.{ plugin_error.str("message"), plugin_error.str("type") }) });
-            translator.emit(meta, .{ .notice = .{ .level = .warning, .code = "plugin_error", .message = notice_text } });
-        }
-    }
-
-    fn systemStatus(translator: *Translator, a: Allocator, message: JsonView, meta: Meta) !void {
-        const mode = message.str("permissionMode");
-        if (mode.len > 0) {
-            const info = try translator.claude.rt().sessionInfo(a);
-            const uniform = permissions.sessionMode(info.permission_mode, mode);
-            if (!eql(uniform, info.permission_mode)) translator.claude.setInfoField("permission_mode", uniform);
-        }
-        if (eql(message.get("status").string(), "compacting")) {
-            // The CLI repeats the status while compaction runs.
-            if (!translator.compacting) {
-                translator.compacting = true;
-                translator.emit(meta, .{ .compaction = .{} });
-            }
-            translator.emit(meta, .{ .status_changed = .{ .status = .compacting } });
-        } else if (eql(message.str("compact_result"), "failed")) {
-            translator.compacting = false;
-            translator.emit(meta, .{ .compaction = .{ .done = true, .@"error" = firstOf(&.{ message.str("compact_error"), "compaction failed" }) } });
-        } else {
-            translator.compacting = false;
-        }
-    }
-
-    /// Settles the url-mode elicitation an MCP server reported complete: a
-    /// pending request is accepted on the user's behalf, since the user
-    /// finished it in the browser. Without one it is reported as a notice.
-    fn elicitationComplete(translator: *Translator, a: Allocator, server: []const u8, id: []const u8, meta: Meta) !void {
-        const pending = try translator.claude.rt().pendingRequests(a);
-        for (pending) |event| switch (event.payload) {
-            .elicitation_request => |request| if (id.len > 0 and eql(request.elicitation_id, id) and (server.len == 0 or eql(request.server, server))) {
-                // Answering writes to the CLI and never waits for its reply,
-                // so it is safe on the reader task. A failed answer leaves
-                // the completion to be reported as a notice.
-                translator.claude.session.respond(request.id, .{ .elicitation = .{ .action = .accept } }, null) catch continue;
-                return;
-            },
-            else => {},
-        };
-        const notice_text = if (server.len > 0) try std.fmt.allocPrint(a, "{s}: elicitation {s} completed", .{ server, id }) else try std.fmt.allocPrint(a, "elicitation {s} completed", .{id});
-        translator.emit(meta, .{ .notice = .{ .level = .info, .code = "elicitation_complete", .message = notice_text } });
-    }
-
-    /// The session info an init message reports. Its encoding detects a
-    /// repeated init.
-    const InitInfo = struct {
-        model: []const u8,
-        mode: []const u8,
-        cwd: []const u8,
-        tools: []const []const u8,
-        servers: []const types.McpServerStatus,
-        version: []const u8,
-        effort: ?[]const u8,
-        capabilities: ?[]const []const u8,
-
-        fn apply(message_init: InitInfo, info: *types.SessionInfo, a: Allocator) Allocator.Error!void {
-            const init = try clone(InitInfo, a, message_init);
-            if (init.model.len > 0) info.model = init.model;
-            if (init.mode.len > 0) info.permission_mode = permissions.sessionMode(info.permission_mode, init.mode);
-            if (init.cwd.len > 0) info.cwd = init.cwd;
-            if (init.version.len > 0) info.version = init.version;
-            if (init.effort) |effort| info.effort = effort;
-            if (init.capabilities) |capabilities| info.native_capabilities = capabilities;
-            info.tools = init.tools;
-            info.mcp_servers = init.servers;
-        }
-    };
-
-    fn applyInit(translator: *Translator, a: Allocator, message: JsonView) !void {
-        const list = message.get("mcp_servers").items();
-        const servers = try a.alloc(types.McpServerStatus, list.len);
-        for (list, servers) |value, *server| server.* = .{ .name = JsonView.of(value).str("name"), .status = JsonView.of(value).str("status") };
-        const init: InitInfo = .{
-            .model = message.str("model"),
-            .mode = message.str("permissionMode"),
-            .cwd = message.str("cwd"),
-            .tools = try message.get("tools").strings(a),
-            .servers = servers,
-            .version = message.str("claude_code_version"),
-            .effort = if (message.get("effort").isNull()) null else message.str("effort"),
-            .capabilities = if (message.get("capabilities").isNull()) null else try message.get("capabilities").strings(a),
-        };
-        const key = try RawJson.encode(a, init);
-        if (eql(key.bytes, translator.last_init)) return;
-        try setString(translator.gpa, &translator.last_init, key.bytes);
-        translator.claude.rt().updateInfo(init, true, InitInfo.apply) catch
-            log.err("claude: out of memory: session info update lost", .{});
+    /// Reports the plan a tool call set, and its plan item under the ID
+    /// history gives it.
+    fn emitPlan(translator: *Translator, a: Allocator, call_id: []const u8, steps: []const types.PlanStep, meta: Meta) Allocator.Error!void {
+        translator.emit(meta, .{ .plan_updated = .{ .steps = steps, .item_id = call_id } });
+        translator.emit(meta, .{ .item_completed = .{ .item = .{
+            .id = try std.fmt.allocPrint(a, "{s}/plan", .{call_id}),
+            .kind = .plan,
+            .text = try decode.planText(a, steps),
+            .raw = try RawJson.encode(a, steps),
+        } } });
     }
 
     /// The subagent producing a frame: the frame's own agent_id, or the
@@ -1363,7 +1039,7 @@ pub const Translator = struct {
     }
 
     /// The task_* system messages.
-    const TaskMessage = enum { started, progress, updated, notification };
+    pub const TaskMessage = enum { started, progress, updated, notification };
 
     const NativeTaskStatus = enum { completed, failed, stopped, killed, running, pending, paused };
 
@@ -1376,7 +1052,7 @@ pub const Translator = struct {
         };
     }
 
-    fn handleTask(translator: *Translator, a: Allocator, kind: TaskMessage, message: JsonView, meta: Meta) !void {
+    pub fn handleTask(translator: *Translator, a: Allocator, kind: TaskMessage, message: JsonView, meta: Meta) !void {
         const task_id = message.str("task_id");
         if (task_id.len == 0) return;
         const lock = translator.lockTasks();
@@ -1429,13 +1105,21 @@ pub const Translator = struct {
             if (new_agent or (kind == .started and task.tool_call_id.len > 0)) try translator.bindSubagent(a, &task, meta);
         }
         const progress = message.get("workflow_progress");
-        if (progress.len() > 0) task.workflow = .{ .phases = try mergePhases(a, if (task.workflow) |known| known.phases else &.{}, progress) };
+        if (progress.len() > 0) {
+            // Read before assigning: the assignment's result location is
+            // `task.workflow` itself.
+            const known_phases: []const types.WorkflowPhase = if (task.workflow) |known| known.phases else &.{};
+            task.workflow = .{ .phases = try mergePhases(a, known_phases, progress) };
+        }
         if (message.str("workflow_name").len > 0 and task.description.len == 0) task.description = message.str("workflow_name");
         const usage = message.get("usage");
         if (usage.object() != null) {
             task.usage = .{ .total_tokens = usage.int("total_tokens") };
             task.tool_uses = usage.uint32("tool_uses");
             task.duration_ms = usage.int("duration_ms");
+        } else if (message.int("duration_ms") > 0) {
+            // Shell task notifications carry their duration without usage.
+            task.duration_ms = message.int("duration_ms");
         }
         if (message.str("last_tool_name").len > 0) task.last_tool = message.str("last_tool_name");
         var native_status = message.str("status");
@@ -1617,7 +1301,7 @@ pub const Translator = struct {
 
 /// Replaces an owned string with a copy of `value`. An empty value needs no
 /// allocation, so clearing cannot fail.
-fn setString(gpa: Allocator, field: *[]u8, value: []const u8) Allocator.Error!void {
+pub fn setString(gpa: Allocator, field: *[]u8, value: []const u8) Allocator.Error!void {
     const copy: []u8 = if (value.len == 0) &.{} else try gpa.dupe(u8, value);
     gpa.free(field.*);
     field.* = copy;

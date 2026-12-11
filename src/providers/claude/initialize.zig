@@ -208,7 +208,7 @@ pub fn request(claude: *ClaudeSession, a: Allocator, cfg: types.Config, session_
     if (values.disallowed_tools) try out.put("disallowedTools", try agent.json.stringArray(a, cfg.disallowed_tools));
     if (values.additional_directories) try out.put("additionalDirectories", try agent.json.stringArray(a, cfg.additional_directories));
     if (values.mcp_servers) |servers| try out.put("mcpServers", servers);
-    return agent.json.mergeObject(a, try agent.json.encodeValue(a, out.value()), session_options.initialize_extra);
+    return agent.json.mergeObject(a, try agent.json.encodeValue(a, out.value()), session_options.extra_initialize);
 }
 
 /// Appends a hook matcher to the matchers of `event`.

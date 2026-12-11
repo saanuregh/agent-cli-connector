@@ -22,6 +22,7 @@ const launch_mod = @import("launch.zig");
 const permissions = @import("permissions.zig");
 const rewind_mod = @import("rewind.zig");
 const history = @import("history.zig");
+const history_fork = @import("history_fork.zig");
 const Translator = @import("translate.zig").Translator;
 const Provider = @import("provider.zig").Provider;
 
@@ -605,9 +606,22 @@ fn send(s: *Session, in: types.Input, turn_id: []const u8, diag: ?*Diagnostics) 
         // turn rather than wait for this input.
         return errors.unsupported(diag, name, "Input.model or Input.effort on input queued behind a running turn");
     }
+    const priority: []const u8 = if (turn_options.priority.len > 0) turn_options.priority else if (!busy) "" else switch (in.delivery) {
+        .steer => "next",
+        .interrupt => "now",
+        .queue => "later",
+    };
+    const parts = try in.allParts(a);
+    // The CLI expands a skill only when it starts a turn; folded into the
+    // running one it would arrive as plain text.
+    if (busy and eql(priority, "next") and try invokesSkill(s, a, parts)) return errors.failWith(diag, .{
+        .kind = .steer_rejected,
+        .code = types.error_code.needs_own_turn,
+        .message = "claude: a skill runs only as its own turn; queue it or send it after the running turn",
+    });
     if (in.model.len > 0) try setModel(s, in.model, diag);
     if (in.effort.len > 0) try setEffort(s, in.effort, diag);
-    const content = try encodeContent(claude, a, try in.allParts(a), diag);
+    const content = try encodeContent(claude, a, parts, diag);
     try s.rt.newTurn(turn_id, diag);
 
     var message: ObjectBuilder = .init(a);
@@ -619,17 +633,12 @@ fn send(s: *Session, in: types.Input, turn_id: []const u8, diag: ?*Diagnostics) 
     try envelope.put("parent_tool_use_id", .null);
     try envelope.str("session_id", "");
     try envelope.str("uuid", turn_id);
-    const priority: []const u8 = if (turn_options.priority.len > 0) turn_options.priority else if (!busy) "" else switch (in.delivery) {
-        .steer => "next",
-        .interrupt => "now",
-        .queue => "later",
-    };
     try envelope.strIf("priority", priority);
     if (turn_options.no_query) try envelope.put("shouldQuery", .{ .bool = false });
     if (turn_options.verbatim or claude.opts.verbatim_prompts) try envelope.put("client_composed", .{ .bool = true });
     if (turn_options.pasted_content.len > 0) try envelope.put("pasted_content", try agent.json.stringArray(a, turn_options.pasted_content));
     if (turn_options.origin) |origin| try envelope.put("origin", agent.json.valueOf(a, origin) orelse .null);
-    const bytes = try agent.json.mergeObject(a, try agent.json.encodeValue(a, envelope.value()), turn_options.extra);
+    const bytes = try agent.json.mergeObject(a, try agent.json.encodeValue(a, envelope.value()), turn_options.extra_message);
 
     // The item goes out before the write: the CLI can finish the turn
     // before send returns, and the turn's items must include the message.
@@ -722,6 +731,24 @@ fn commandLast(blocks: *std.json.Array) void {
     if (!attachments) return;
     const command = blocks.orderedRemove(i);
     blocks.appendAssumeCapacity(command);
+}
+
+/// Whether input parts invoke a skill: a skill part, or text starting with
+/// "/name" of a skill command the CLI reported.
+fn invokesSkill(s: *Session, a: Allocator, parts: []const types.Part) Allocator.Error!bool {
+    var command: []const u8 = "";
+    for (parts) |part| switch (part.type) {
+        .skill => return true,
+        .text => if (command.len == 0 and isSlashCommand(part.text)) {
+            const trimmed = std.mem.trimStart(u8, part.text, " \t\n")[1..];
+            command = trimmed[0 .. std.mem.indexOfAny(u8, trimmed, " \t\r\n") orelse trimmed.len];
+        },
+        else => {},
+    };
+    if (command.len == 0) return false;
+    const info = try s.rt.sessionInfo(a);
+    for (info.commands) |known| if (known.kind == .skill and eql(known.name, command)) return true;
+    return false;
 }
 
 /// Text of the form "/name ...".
@@ -886,7 +913,7 @@ fn fork(s: *Session, start_options: agent.StartOptions, at_turn: []const u8, dia
         const graph = parent_graph orelse try history.loadTranscript(claude.provider, a, claude.cfg, parent_id, diag);
         break :blk try graph.forkPoint(a, fork_at, diag);
     } else "";
-    const fork_id = try history.forkTranscript(claude.provider, a, claude.cfg, parent_id, .{
+    const fork_id = try history_fork.forkTranscript(claude.provider, a, claude.cfg, parent_id, .{
         .up_to_message_id = up_to,
         .title = cfg.title,
         .session_id = cfg.new_session_id,

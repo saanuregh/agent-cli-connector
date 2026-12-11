@@ -64,8 +64,11 @@ test {
     _ = @import("host_tools.zig");
     _ = @import("permissions.zig");
     _ = @import("history.zig");
+    _ = @import("history_fork.zig");
     _ = @import("subagents.zig");
     _ = @import("translate_test.zig");
+    _ = @import("translate_events_test.zig");
+    _ = @import("history_test.zig");
     _ = @import("launch_test.zig");
     _ = @import("live_test.zig");
 }

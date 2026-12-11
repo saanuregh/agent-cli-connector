@@ -140,6 +140,9 @@ fn subagentTask(io: Io, a: Allocator, file: []const u8, id: []const u8, links: L
         }
     };
     try readSubagentRun(io, a, file, &task, &subagent);
+    // The CLI marks the sidecar once the child's run has ended, which also
+    // covers a child whose parent never recorded its notification.
+    if (task.status == .running and meta.flag("finished")) task.status = .completed;
     task.subagent = subagent;
     return task;
 }
@@ -147,16 +150,25 @@ fn subagentTask(io: Io, a: Allocator, file: []const u8, id: []const u8, links: L
 /// Fills in what a subagent's own transcript tells: its prompt, model,
 /// effort, final answer, and the context size of its last request. The
 /// final answer is its last SubagentHandback report, else its last text.
+/// A run that ends on its handback (auto mode) or on end_turn is complete.
 fn readSubagentRun(io: Io, a: Allocator, file: []const u8, task: *types.Task, subagent: *types.Subagent) Allocator.Error!void {
     const entries = history.readEntries(io, a, file, history.notApiRequestLine) catch return;
     var last: []const u8 = "";
     var handback: []const u8 = "";
     var last_stop: []const u8 = "";
+    // The handback call the run last made, while nothing but its accepted
+    // result followed it.
+    var handed_back: []const u8 = "";
     for (entries) |entry| {
         const message = entry.message;
         if (eql(entry.type, "user")) {
             if (subagent.prompt.len == 0 and !entry.is_meta) subagent.prompt, _ = try decode.toolResultContent(a, message.get("content"));
+            if (handed_back.len > 0) for (message.get("content").items()) |value| {
+                const block = JsonView.of(value);
+                if (eql(block.str("tool_use_id"), handed_back) and block.flag("is_error")) handed_back = "";
+            };
         } else if (eql(entry.type, "assistant")) {
+            handed_back = "";
             const model = message.str("model");
             if (model.len > 0 and !eql(model, "<synthetic>")) subagent.model = model;
             if (entry.effort.len > 0) subagent.effort = entry.effort;
@@ -167,6 +179,7 @@ fn readSubagentRun(io: Io, a: Allocator, file: []const u8, task: *types.Task, su
                 if (eql(block.str("type"), "tool_use") and eql(block.str("name"), decode.handback_tool)) {
                     const report = block.get("input").str("message");
                     if (std.mem.trim(u8, report, " \t\r\n").len > 0) handback = report;
+                    handed_back = block.str("id");
                 }
             }
             const text, _ = try decode.toolResultContent(a, message.get("content"));
@@ -175,7 +188,7 @@ fn readSubagentRun(io: Io, a: Allocator, file: []const u8, task: *types.Task, su
         }
     }
     task.output = firstOf(&.{ handback, last });
-    if (task.status == .running and eql(last_stop, "end_turn")) task.status = .completed;
+    if (task.status == .running and (eql(last_stop, "end_turn") or handed_back.len > 0)) task.status = .completed;
 }
 
 fn workflowTask(io: Io, a: Allocator, file: []const u8, links: Links) ?types.Task {
@@ -237,22 +250,36 @@ pub fn formatWorkflowResult(a: Allocator, raw: JsonView) Allocator.Error![]const
 /// A workflow member agent, kept with its attempt so an older attempt does
 /// not replace a newer one.
 pub const WorkflowMember = struct { attempt: u32 = 0, task: types.Task = .{} };
+/// Members by "<workflow>:<index>".
 pub const WorkflowMembers = kit.OwnedMap(*kit.Owned(WorkflowMember));
 
 const NativeMemberState = enum { completed, done, failed, @"error", cancelled, canceled, killed, stopped, skipped };
 
 /// Takes the workflow_agent entries of a workflow_progress snapshot into
 /// `members` as child tasks of workflow `workflow_id`, and returns the ones
-/// that changed. When the workflow has finished, members still running end
-/// with its status and every member of it is dropped from `members`.
+/// that changed. A member's task ID is its agent ID, the ID its transcript
+/// is stored under, so it is reported once the CLI names that agent. A
+/// newer attempt that replaces a running one ends the older as failed.
+/// When the workflow has finished, members still running end with its
+/// status and every member of it is dropped from `members`.
 pub fn mergeWorkflowMembers(a: Allocator, gpa: Allocator, members: *WorkflowMembers, workflow: types.Task, entries: JsonView) Allocator.Error![]const types.Task {
     var changed: std.ArrayList(types.Task) = .empty;
     for (entries.items()) |value| {
         const entry = JsonView.of(value);
         if (entry.get("index").isNull() or !eql(entry.str("type"), "workflow_agent")) continue;
-        const id = try std.fmt.allocPrint(a, "{s}:{d}", .{ workflow.id, entry.uint32("index") });
+        const key = try std.fmt.allocPrint(a, "{s}:{d}", .{ workflow.id, entry.uint32("index") });
         const attempt = entry.uint32("attempt");
-        if (members.get(id)) |known| if (attempt < known.value.attempt) continue;
+        var agent_id = entry.str("agentId");
+        if (members.get(key)) |known_entry| {
+            const known = try kit.clone(WorkflowMember, a, known_entry.value);
+            if (attempt < known.attempt) continue;
+            if (attempt == known.attempt and agent_id.len == 0) agent_id = known.task.id;
+            if (known.task.id.len > 0 and !eql(known.task.id, agent_id) and known.task.status == .running) {
+                var replaced = known.task;
+                replaced.status = .failed;
+                try changed.append(a, replaced);
+            }
+        }
         // Other states, such as "pending", are unfinished.
         const status: types.TaskStatus = if (std.meta.stringToEnum(NativeMemberState, entry.str("state"))) |state| switch (state) {
             .completed, .done => .completed,
@@ -260,8 +287,9 @@ pub fn mergeWorkflowMembers(a: Allocator, gpa: Allocator, members: *WorkflowMemb
             .cancelled, .canceled, .killed, .stopped, .skipped => .stopped,
         } else .running;
         const task: types.Task = .{
-            .id = id,
+            .id = agent_id,
             .kind = .subagent,
+            .native_kind = types.task_native_kind.local_agent,
             .status = status,
             .description = entry.str("label"),
             .output = entry.str("resultPreview"),
@@ -271,25 +299,25 @@ pub fn mergeWorkflowMembers(a: Allocator, gpa: Allocator, members: *WorkflowMemb
             .duration_ms = entry.int("durationMs"),
             .usage = if (entry.int("tokens") > 0) .{ .total_tokens = entry.int("tokens") } else null,
         };
-        try members.putCopy(gpa, id, WorkflowMember{ .attempt = attempt, .task = task });
-        try changed.append(a, task);
+        try members.putCopy(gpa, key, WorkflowMember{ .attempt = attempt, .task = task });
+        if (agent_id.len > 0) try changed.append(a, task);
     }
     if (workflow.status != .running) {
-        for (try members.sortedKeys(a)) |id| {
-            const member = members.get(id).?.value;
+        for (try members.sortedKeys(a)) |key| {
+            const member = try kit.clone(WorkflowMember, a, members.get(key).?.value);
             if (!eql(member.task.parent_task_id, workflow.id)) continue;
-            if (member.task.status == .running) {
-                var task = try kit.clone(types.Task, a, member.task);
+            if (member.task.status == .running and member.task.id.len > 0) {
+                var task = member.task;
                 task.status = workflow.status;
                 try changed.append(a, task);
             }
-            members.remove(gpa, id);
+            members.remove(gpa, key);
         }
     }
     return changed.items;
 }
 
-test "workflow progress members become child tasks; an older attempt is skipped" {
+test "workflow progress members become child tasks named by agent ID; an older attempt is skipped" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -299,27 +327,36 @@ test "workflow progress members become child tasks; an older attempt is skipped"
     const workflow: types.Task = .{ .id = "wf", .kind = .workflow };
     const first = try mergeWorkflowMembers(a, gpa, &members, workflow, JsonView.parseBytes(a,
         \\[{"type":"workflow_phase","index":0,"title":"one"},
-        \\{"type":"workflow_agent","index":0,"attempt":1,"label":"x","state":"running","model":"m","tokens":5,"toolCalls":2}]
+        \\{"type":"workflow_agent","index":0,"attempt":1,"agentId":"a0","label":"x","state":"running","model":"m","tokens":5,"toolCalls":2},
+        \\{"type":"workflow_agent","index":1,"attempt":1,"label":"y","state":"queued"}]
     ));
     try std.testing.expectEqual(@as(usize, 1), first.len);
-    try std.testing.expectEqualStrings("wf:0", first[0].id);
+    try std.testing.expectEqualStrings("a0", first[0].id);
     try std.testing.expectEqualStrings("wf", first[0].parent_task_id);
     try std.testing.expectEqual(types.TaskKind.subagent, first[0].kind);
     try std.testing.expectEqualStrings("m", first[0].subagent.?.model);
     try std.testing.expectEqual(@as(i64, 5), first[0].usage.?.total_tokens);
     const later = try mergeWorkflowMembers(a, gpa, &members, workflow, JsonView.parseBytes(a,
-        \\[{"type":"workflow_agent","index":0,"attempt":0,"label":"older"},{"type":"workflow_agent","index":1,"attempt":1,"label":"y","state":"completed"}]
+        \\[{"type":"workflow_agent","index":0,"attempt":0,"label":"older"},{"type":"workflow_agent","index":1,"attempt":1,"agentId":"a1","label":"y","state":"completed"}]
     ));
     try std.testing.expectEqual(@as(usize, 1), later.len);
-    try std.testing.expectEqualStrings("y", later[0].description);
+    try std.testing.expectEqualStrings("a1", later[0].id);
     try std.testing.expectEqual(types.TaskStatus.completed, later[0].status);
     try std.testing.expectEqualStrings("x", members.get("wf:0").?.value.task.description);
+
+    const retried = try mergeWorkflowMembers(a, gpa, &members, workflow, JsonView.parseBytes(a,
+        \\[{"type":"workflow_agent","index":0,"attempt":2,"agentId":"a0b","label":"x","state":"running"}]
+    ));
+    try std.testing.expectEqual(@as(usize, 2), retried.len);
+    try std.testing.expectEqualStrings("a0", retried[0].id);
+    try std.testing.expectEqual(types.TaskStatus.failed, retried[0].status);
+    try std.testing.expectEqualStrings("a0b", retried[1].id);
 
     var done = workflow;
     done.status = .completed;
     const ended = try mergeWorkflowMembers(a, gpa, &members, done, JsonView.parseBytes(a, "[]"));
     try std.testing.expectEqual(@as(usize, 1), ended.len);
-    try std.testing.expectEqualStrings("wf:0", ended[0].id);
+    try std.testing.expectEqualStrings("a0b", ended[0].id);
     try std.testing.expectEqual(types.TaskStatus.completed, ended[0].status);
     try std.testing.expectEqual(@as(usize, 0), members.count());
 }
