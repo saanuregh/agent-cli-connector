@@ -285,7 +285,7 @@ pub fn mcpConfig(a: Allocator, servers: ?std.json.ArrayHashMap(types.McpServer))
     const map = servers orelse return out.value();
     for (try kit.sortedKeys(a, map.map.keys())) |k| {
         const server = map.map.get(k).?;
-        if (server.enabled) |enabled| if (!enabled) continue;
+        if (server.disabled) continue;
         var entry: ObjectBuilder = .init(a);
         switch (server.resolvedTransport()) {
             .http, .sse => |transport| {
@@ -323,7 +323,7 @@ pub fn mcpViaControl(cfg: types.Config, session_options: options.SessionOptions)
     if (session_options.mcp_via_control) return true;
     const map = cfg.mcp_servers orelse return false;
     for (map.map.values()) |server| {
-        if (server.enabled) |enabled| if (!enabled) continue;
+        if (server.disabled) continue;
         const has_headers = if (server.headers) |h| h.map.count() > 0 else false;
         const has_env = if (server.env) |e| e.map.count() > 0 else false;
         if (has_headers or has_env or server.args.len > 0 or urlMayHoldSecret(server.url)) return true;
@@ -364,7 +364,7 @@ fn buildEnv(claude: *ClaudeSession, a: Allocator, cfg: types.Config, session_opt
     if (session_options.enable_file_checkpointing) try env.map.put(a, "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING", "true");
     var startup: i64 = 0;
     if (cfg.mcp_servers) |map| for (map.map.values()) |server| {
-        if (server.enabled) |enabled| if (!enabled) continue;
+        if (server.disabled) continue;
         startup = @max(startup, server.startup_timeout_ms);
     };
     if (startup > 0) try env.map.put(a, "MCP_TIMEOUT", try std.fmt.allocPrint(a, "{d}", .{startup}));

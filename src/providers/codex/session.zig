@@ -190,9 +190,9 @@ pub const CodexSession = struct {
             .title = providerkit.firstOf(&.{ cfg.title, thread.str("name") }),
             .version = providerkit.firstOf(&.{ thread.str("cliVersion"), client.version() }),
             .tools = tools.items,
-            .context_window = context_window,
             .raw = result,
         };
+        codex.rt().setContextWindow(context_window);
         codex.rt().setInfo(info, false);
         // Nothing below fails: a registered session is not discarded.
         client.register(codex, id);
@@ -250,7 +250,6 @@ pub const CodexSession = struct {
         commands: ?[]const types.SlashCommand = null,
         /// Added, or replaces the status of the server with the same name.
         mcp_server: ?types.McpServerStatus = null,
-        context_window: ?i64 = null,
     };
 
     /// Applies `change` to the session info and reports it with
@@ -266,7 +265,6 @@ pub const CodexSession = struct {
         if (change.permission_mode) |mode| info.permission_mode = try a.dupe(u8, mode);
         if (change.title) |title| info.title = try a.dupe(u8, title);
         if (change.commands) |commands| info.commands = try agent.providerkit.clone([]const types.SlashCommand, a, commands);
-        if (change.context_window) |limit| info.context_window = limit;
         if (change.mcp_server) |status| info.mcp_servers = try withServerStatus(a, info.mcp_servers, try agent.providerkit.clone(types.McpServerStatus, a, status));
     }
 
@@ -797,7 +795,7 @@ fn mcpServerConfig(a: Allocator, server: types.McpServer) Allocator.Error!Value 
             try config.strIf("cwd", server.cwd);
         },
     }
-    if (server.enabled) |enabled| try config.put("enabled", .{ .bool = enabled });
+    if (server.disabled) try config.put("enabled", .{ .bool = false });
     if (server.tool_timeout_ms > 0) try config.put("tool_timeout_sec", .{ .float = @as(f64, @floatFromInt(server.tool_timeout_ms)) / 1000 });
     if (server.startup_timeout_ms > 0) try config.put("startup_timeout_sec", .{ .float = @as(f64, @floatFromInt(server.startup_timeout_ms)) / 1000 });
     if (server.enabled_tools.len > 0) try config.put("enabled_tools", try agent.json.stringArray(a, server.enabled_tools));

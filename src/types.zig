@@ -42,6 +42,83 @@ pub const permission_mode = struct {
     pub const auto = "auto";
 };
 
+// ---------------------------------------------------------------- codes
+
+/// `notice.code` values the library chooses. Notices that carry a native
+/// code pass it through unchanged.
+pub const notice_code = struct {
+    pub const auth = "auth";
+    pub const bridge_unloaded = "bridge_unloaded";
+    pub const config_ignored = "config_ignored";
+    pub const elicitation_complete = "elicitation_complete";
+    pub const extension = "extension";
+    pub const extension_error = "extension_error";
+    pub const interrupt_failed = "interrupt_failed";
+    pub const mcp_server_failed = "mcp_server_failed";
+    pub const mcp_servers_not_applied = "mcp_servers_not_applied";
+    pub const model_error = "model_error";
+    pub const model_refusal = "model_refusal";
+    pub const model_refusal_fallback = "model_refusal_fallback";
+    pub const model_rerouted = "model_rerouted";
+    pub const model_unavailable = "model_unavailable";
+    pub const moderated = "moderated";
+    pub const permission_denied = "permission_denied";
+    pub const permission_mode_fallback = "permission_mode_fallback";
+    pub const plugin_error = "plugin_error";
+    pub const plugin_install_failed = "plugin_install_failed";
+    pub const queued_turn_failed = "queued_turn_failed";
+    pub const rate_limit = "rate_limit";
+    pub const rate_limit_overage = "rate_limit_overage";
+    pub const retry_failed = "retry_failed";
+    pub const session_writes_lost = "session_writes_lost";
+    /// Codex's thread status name, kept as the harness spells it.
+    pub const system_error = "systemError";
+    pub const thread_closed = "thread_closed";
+};
+
+/// `ErrorInfo.code` values the library chooses. Errors that carry a native
+/// code pass it through unchanged.
+pub const error_code = struct {
+    pub const aborted = "aborted";
+    pub const auth_required = "auth_required";
+    pub const auto_mode_unchecked = "auto_mode_unchecked";
+    pub const @"error" = "error";
+    pub const executable_not_found = "executable_not_found";
+    pub const failed = "failed";
+    pub const initialize_fields_not_delivered = "initialize_fields_not_delivered";
+    pub const interrupted = "interrupted";
+    pub const needs_own_turn = "needs_own_turn";
+    pub const no_structured_output = "no_structured_output";
+    pub const org_policy_limit = "org_policy_limit";
+    pub const prompt_dropped = "prompt_dropped";
+    pub const resume_drops_turn_rejected = "resume_drops_turn_rejected";
+    pub const root_bypass_refused = "root_bypass_refused";
+    pub const thread_in_use = "thread_in_use";
+    pub const usage_limit = "usage_limit";
+};
+
+/// `Task.native_kind` values the library chooses. Tasks that carry a
+/// native kind pass it through unchanged.
+pub const task_native_kind = struct {
+    pub const background_terminal = "background_terminal";
+    pub const cron = "cron";
+    pub const local_agent = "local_agent";
+    pub const local_workflow = "local_workflow";
+    pub const monitor = "monitor";
+    pub const pi_subagent = "pi-subagent";
+    pub const subagent_tool = "subagent-tool";
+    pub const thread = "thread";
+    pub const wakeup = "wakeup";
+};
+
+/// `NativeRequest.method` values with a documented meaning.
+pub const request_method = struct {
+    /// Claude asks the host to show a dialog.
+    pub const request_user_dialog = "request_user_dialog";
+    /// Claude runs a hook the host registered.
+    pub const hook_callback = "hook_callback";
+};
+
 // ---------------------------------------------------------------- config
 
 /// Per-session settings shared by every provider. Fields a harness cannot
@@ -68,6 +145,9 @@ pub const Config = struct {
     /// Requested ID for the new session, also a fork's (Claude needs a
     /// UUID).
     new_session_id: []const u8 = "",
+    /// Service tier, such as "flex" or "priority"; empty uses the
+    /// harness default.
+    service_tier: []const u8 = "",
     /// Do not persist the session.
     ephemeral: bool = false,
     title: []const u8 = "",
@@ -108,6 +188,12 @@ pub const Fork = struct {
 
 pub const McpTransport = enum { stdio, http, sse };
 
+/// OAuth client credentials for an MCP server.
+pub const McpOAuth = struct {
+    client_id: []const u8,
+    client_secret: []const u8 = "",
+};
+
 pub const McpServer = struct {
     /// Defaults to http when `url` is set, else stdio.
     transport: ?McpTransport = null,
@@ -117,7 +203,8 @@ pub const McpServer = struct {
     cwd: []const u8 = "",
     url: []const u8 = "",
     headers: ?StringMap = null,
-    enabled: ?bool = null,
+    disabled: bool = false,
+    oauth: ?McpOAuth = null,
     tool_timeout_ms: i64 = 0,
     startup_timeout_ms: i64 = 0,
     always_load: bool = false,
@@ -134,6 +221,7 @@ pub const ToolDef = struct {
     name: []const u8,
     description: []const u8 = "",
     input_schema: ?RawJson = null,
+    output_schema: ?RawJson = null,
     read_only: bool = false,
     /// Ask for permission before each call.
     needs_approval: bool = false,
@@ -165,7 +253,7 @@ pub const ToolCallRequest = struct {
 pub const ToolResult = struct {
     content: []const ToolContent = &.{},
     is_error: bool = false,
-    structured: ?RawJson = null,
+    structured_content: ?RawJson = null,
 
     /// A text result allocated from `a`.
     pub fn text(a: std.mem.Allocator, s: []const u8) !ToolResult {
@@ -220,6 +308,8 @@ pub const Input = struct {
     /// Switch model from this turn on.
     model: []const u8 = "",
     effort: Effort = "",
+    /// Switch service tier from this turn on.
+    service_tier: []const u8 = "",
     /// Overrides `Config.output_schema` for this turn.
     output_schema: ?RawJson = null,
     /// Provider-specific turn settings.
@@ -283,7 +373,11 @@ pub const Item = struct {
     text: []const u8 = "",
     tool: ?ToolCall = null,
     turn_id: []const u8 = "",
-    time_ms: i64 = 0,
+    /// Unix milliseconds; zero when unknown.
+    started_at_ms: i64 = 0,
+    completed_at_ms: i64 = 0,
+    /// Token use of the model call that produced this item, when known.
+    usage: ?Usage = null,
     /// The `Input.turn_id` of the input this item records, when the harness
     /// stored it.
     input_turn_id: []const u8 = "",
@@ -323,6 +417,8 @@ pub const Image = struct {
     data: []const u8 = "",
     url: []const u8 = "",
     path: []const u8 = "",
+    /// Harness-side file ID.
+    file_id: []const u8 = "",
 };
 
 pub const FileChange = struct {
@@ -352,7 +448,8 @@ pub const Task = struct {
     output: []const u8 = "",
     @"error": []const u8 = "",
     tool_call_id: []const u8 = "",
-    parent_id: []const u8 = "",
+    /// The task this one belongs to, such as a workflow's member agents.
+    parent_task_id: []const u8 = "",
     subagent: ?Subagent = null,
     tool_uses: u32 = 0,
     last_tool: []const u8 = "",
@@ -372,27 +469,12 @@ pub const Subagent = struct {
     depth: u32 = 0,
 };
 
+/// A workflow's members are child tasks with `parent_task_id` set to it.
 pub const Workflow = struct {
     phases: []const WorkflowPhase = &.{},
-    agents: []const WorkflowAgent = &.{},
 };
 
 pub const WorkflowPhase = struct { index: u32 = 0, title: []const u8 = "" };
-
-pub const WorkflowAgent = struct {
-    index: u32 = 0,
-    phase: u32 = 0,
-    label: []const u8 = "",
-    state: []const u8 = "",
-    agent_id: []const u8 = "",
-    model: []const u8 = "",
-    attempt: u32 = 0,
-    tokens: i64 = 0,
-    tool_calls: u32 = 0,
-    duration_ms: i64 = 0,
-    prompt: []const u8 = "",
-    result: []const u8 = "",
-};
 
 pub const Usage = struct {
     input_tokens: i64 = 0,
@@ -404,6 +486,8 @@ pub const Usage = struct {
     cost_usd: f64 = 0,
     context_window: i64 = 0,
     context_tokens: i64 = 0,
+    /// When the prompt cache expires, in Unix milliseconds; zero when unknown.
+    cache_expires_at_ms: i64 = 0,
 
     pub fn add(u: *Usage, o: Usage) void {
         u.input_tokens += o.input_tokens;
@@ -415,6 +499,7 @@ pub const Usage = struct {
         u.cost_usd += o.cost_usd;
         if (o.context_window != 0) u.context_window = o.context_window;
         if (o.context_tokens != 0) u.context_tokens = o.context_tokens;
+        if (o.cache_expires_at_ms != 0) u.cache_expires_at_ms = o.cache_expires_at_ms;
     }
 };
 
@@ -433,6 +518,11 @@ pub const TurnResult = struct {
     structured_output: ?RawJson = null,
     usage: Usage = .{},
     duration_ms: i64 = 0,
+    /// Milliseconds from the turn start to the first streamed token; zero
+    /// when unknown.
+    first_token_ms: i64 = 0,
+    /// Milliseconds spent in model API calls; zero when unknown.
+    api_duration_ms: i64 = 0,
     steps: u32 = 0,
     stop_reason: []const u8 = "",
     /// Set when status is failed or interrupted.
@@ -493,6 +583,7 @@ pub const Capabilities = struct {
     queue: bool = false,
     set_model: bool = false,
     set_effort: bool = false,
+    set_permission_mode: bool = false,
     permission_modes: []const PermissionMode = &.{},
     permission_prompt: bool = false,
     user_questions: bool = false,
@@ -503,19 +594,29 @@ pub const Capabilities = struct {
     fork: bool = false,
     fork_at_turn: bool = false,
     rewind: bool = false,
+    /// `RewindOptions.what` can restore files.
+    rewind_files: bool = false,
     compact: bool = false,
     set_title: bool = false,
     stop_task: bool = false,
-    read_rate_limits: bool = false,
+    set_goal: bool = false,
+    /// `Session.rateLimits` and `Provider.rateLimits`.
+    rate_limits: bool = false,
+    /// `Session.call` reaches the harness.
+    call: bool = false,
+    /// Empty input continues the last turn (`Input.continuation`).
+    continue_turn: bool = false,
     system_prompt: bool = false,
     /// Per-turn `Input.output_schema`.
-    output_schema: bool = false,
+    turn_output_schema: bool = false,
     plans: bool = false,
     tasks: bool = false,
     subagents: bool = false,
     cost_reporting: bool = false,
-    rate_limits: bool = false,
-    hooks: bool = false,
+    /// The harness sends `rate_limit_updated` events.
+    rate_limit_events: bool = false,
+    /// The harness sends `hook_run` events.
+    hook_events: bool = false,
     goals: bool = false,
     /// Tool output streams as `tool_output_delta` events.
     tool_output_stream: bool = false,
@@ -529,8 +630,12 @@ pub const Capabilities = struct {
     /// The harness starts turns on its own, such as when a background task
     /// finishes; their `turn_started` has an `origin`.
     background_turns: bool = false,
-    /// Steered input stops running tool calls.
-    steer_interrupts_tools: bool = false,
+    /// Steered input is accepted while the session compacts.
+    steer_during_compaction: bool = false,
+    /// `Session.fork` works while a turn runs.
+    fork_while_running: bool = false,
+    /// A subagent's transcript can be forked.
+    fork_subagent: bool = false,
     /// The harness sends `native_request` events for requests without a
     /// uniform meaning.
     native_requests: bool = false,
@@ -541,6 +646,8 @@ pub const Capabilities = struct {
     read_history: bool = false,
     delete_session: bool = false,
     list_subagents: bool = false,
+    archive_session: bool = false,
+    login: bool = false,
     /// `Provider.call` reaches the harness without a session.
     provider_call: bool = false,
 };
@@ -558,8 +665,10 @@ pub const SessionInfo = struct {
     tools: []const []const u8 = &.{},
     commands: []const SlashCommand = &.{},
     mcp_servers: []const McpServerStatus = &.{},
-    /// The model's context window in tokens; zero when unknown.
-    context_window: i64 = 0,
+    /// Process ID of the harness; zero when unknown or shared.
+    pid: u32 = 0,
+    /// Harness-native capability names the session reported.
+    native_capabilities: []const []const u8 = &.{},
     raw: ?RawJson = null,
 };
 
@@ -600,12 +709,13 @@ pub const SessionState = struct {
     capabilities: Capabilities = .{},
 };
 
+pub const SlashCommandKind = enum { command, skill, prompt, extension };
+
 pub const SlashCommand = struct {
     name: []const u8 = "",
     description: []const u8 = "",
     argument_hint: []const u8 = "",
-    /// "command", "skill", "prompt", or "extension".
-    kind: []const u8 = "command",
+    kind: SlashCommandKind = .command,
     path: []const u8 = "",
     scope: []const u8 = "",
 };
@@ -636,6 +746,8 @@ pub const Model = struct {
 
 pub const ProviderStatus = struct {
     installed: bool = false,
+    /// The harness executable that was checked.
+    executable: []const u8 = "",
     version: []const u8 = "",
     auth: ?AuthStatus = null,
     /// What is wrong with the installation, if anything.
@@ -663,6 +775,7 @@ pub const SessionSummary = struct {
     effort: Effort = "",
     first_prompt: []const u8 = "",
     last_prompt: []const u8 = "",
+    archived: bool = false,
     raw: ?RawJson = null,
 };
 
@@ -670,6 +783,10 @@ pub const ListSessionsOptions = struct {
     cwd: []const u8 = "",
     limit: u32 = 0,
     offset: u32 = 0,
+    /// List archived sessions instead of active ones.
+    archived: bool = false,
+    /// Only sessions matching this text.
+    query: []const u8 = "",
 };
 
 pub const ReadHistoryOptions = struct {
@@ -725,6 +842,15 @@ pub const PermissionRequest = struct {
     /// Decisions the harness offers; empty means allow and deny.
     decisions: []const PermissionDecision = &.{},
     subagent_id: []const u8 = "",
+    /// The harness could not check the call itself (such as Claude's auto
+    /// mode) and asks instead.
+    unchecked: bool = false,
+    /// Native category of `reason`, such as "rule" or "classifier".
+    reason_kind: []const u8 = "",
+    /// The permission rule that matched, if any.
+    matched_rule: []const u8 = "",
+    /// Only a person can answer; an automatic answer is refused.
+    needs_user: bool = false,
 };
 
 pub const PermissionResponse = struct {
@@ -734,6 +860,8 @@ pub const PermissionResponse = struct {
     updated_input: ?RawJson = null,
     /// A native answer sent as is, bypassing the mapping.
     native: ?RawJson = null,
+    /// Answered by host policy rather than a person.
+    automatic: bool = false,
 };
 
 pub const QuestionOption = struct {
@@ -761,22 +889,25 @@ pub const UserInputRequest = struct {
     questions: []const Question = &.{},
     tool_call_id: []const u8 = "",
     /// The harness does not block on the answer.
-    is_async: bool = false,
+    non_blocking: bool = false,
     subagent_id: []const u8 = "",
 };
 
 pub const UserInputResponse = struct {
     /// Question ID to selected labels or typed text.
     answers: ?std.json.ArrayHashMap([]const []const u8) = null,
+    /// Question ID to why it has no answer.
+    unanswered: ?std.json.ArrayHashMap(UnansweredReason) = null,
     cancelled: bool = false,
 };
+
+pub const UnansweredReason = enum { skipped, replied_in_chat, dismissed };
 
 pub const ElicitationRequest = struct {
     id: []const u8 = "",
     server: []const u8 = "",
     message: []const u8 = "",
-    /// "form" or "url".
-    mode: []const u8 = "form",
+    mode: enum { form, url } = .form,
     schema: ?RawJson = null,
     url: []const u8 = "",
     elicitation_id: []const u8 = "",
@@ -822,6 +953,13 @@ pub const RequestKind = enum { permission, user_input, elicitation, native };
 pub const SessionStatus = enum { idle, running, compacting, waiting };
 pub const NoticeLevel = enum { info, warning, @"error" };
 pub const HookOutcome = enum { none, succeeded, failed, blocked };
+pub const HookEntryKind = enum { warning, stop, feedback, context, @"error", other };
+
+/// One piece of a hook's output.
+pub const HookEntry = struct {
+    kind: HookEntryKind = .other,
+    text: []const u8 = "",
+};
 pub const RequestOutcome = enum { pending, answered, withdrawn };
 /// Why the native session ID changed.
 pub const SessionIdChangedReason = enum { reset, rewind, @"resume" };
@@ -896,6 +1034,7 @@ pub const Event = struct {
             level: NoticeLevel = .info,
             code: []const u8 = "",
             message: []const u8 = "",
+            data: ?RawJson = null,
         },
         permission_request: PermissionRequest,
         user_input_request: UserInputRequest,
@@ -914,7 +1053,7 @@ pub const Event = struct {
             done: bool = false,
             status: []const u8 = "",
             outcome: HookOutcome = .none,
-            output: []const u8 = "",
+            entries: []const HookEntry = &.{},
         },
         goal_updated: struct { goal: ?Goal = null },
         conversation_reset: struct { trigger: []const u8 = "" },

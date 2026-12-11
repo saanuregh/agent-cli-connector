@@ -398,7 +398,7 @@ pub fn historyItems(a: Allocator, chain: []const Entry) Allocator.Error![]const 
         const at = kit.parseTimeMs(json.str("timestamp"));
         for (items.items[start..]) |*item| {
             item.turn_id = turn;
-            item.time_ms = at;
+            item.started_at_ms = at;
         }
     }
     return items.toOwnedSlice(a);

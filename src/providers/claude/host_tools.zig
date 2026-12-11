@@ -134,7 +134,7 @@ pub fn encodeResult(a: Allocator, result: types.ToolResult) Allocator.Error!Valu
     try out.put("content", .{ .array = content });
     if (result.is_error) try out.put("isError", .{ .bool = true });
     // MCP requires structuredContent to be an object.
-    if (result.structured) |structured| {
+    if (result.structured_content) |structured| {
         const trimmed = std.mem.trim(u8, structured.bytes, " \t\r\n");
         if (trimmed.len > 0 and trimmed[0] == '{') try out.put("structuredContent", agent.json.parseValue(a, trimmed) orelse ObjectBuilder.init(a).value());
     }

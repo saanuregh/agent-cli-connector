@@ -496,7 +496,7 @@ pub const Translator = struct {
             .text = text,
             .turn_id = current.slice(),
             .input_turn_id = try pi.takeClientId(a, text),
-            .time_ms = stamp,
+            .started_at_ms = stamp,
             .raw = raw,
         };
         if (pi.bridgeDisabled()) return translator.emit(raw, .{ .item_completed = .{ .item = item } });

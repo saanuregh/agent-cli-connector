@@ -58,15 +58,15 @@ pub const provider_capabilities: types.Capabilities = .{
     .compact = true,
     .set_title = true,
     .stop_task = true,
-    .read_rate_limits = true,
+    .rate_limits = true,
     .system_prompt = true,
-    .output_schema = false,
+    .turn_output_schema = false,
     .plans = true,
     .tasks = true,
     .subagents = true,
     .cost_reporting = true,
-    .rate_limits = true,
-    .hooks = true,
+    .rate_limit_events = true,
+    .hook_events = true,
     .goals = true,
     // Only with SessionOptions.tail_shell_output; set per session.
     .tool_output_stream = false,
@@ -77,7 +77,6 @@ pub const provider_capabilities: types.Capabilities = .{
     .requests_from_subagents = true,
     .background_turns = true,
     // Steered input waits for the running tool call ("next").
-    .steer_interrupts_tools = false,
     // Dialogs (request_user_dialog) of the declared kinds.
     .native_requests = true,
     .check = true,
@@ -570,9 +569,9 @@ fn startSession(claude: *ClaudeSession, diag: ?*Diagnostics) errors.Error!void {
         .title = cfg.title,
         .version = version,
         .commands = try control.slashCommands(scratch_allocator, init_response.get("commands")),
-        .context_window = context_window,
         .raw = RawJson.of(init.raw),
     };
+    claude.rt().setContextWindow(context_window);
     claude.rt().markStarted(info, kit.storedSessionId(cfg.*).len > 0);
 }
 

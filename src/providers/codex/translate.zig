@@ -339,7 +339,7 @@ fn hookRun(codex: *CodexSession, a: Allocator, turn: []const u8, run: JsonView, 
         .done = done,
         .status = run.str("status"),
         .outcome = decode.hookOutcome(run.str("status")),
-        .output = try std.mem.join(a, "\n", out.items),
+        .entries = if (out.items.len > 0) try a.dupe(types.HookEntry, &.{.{ .text = try std.mem.join(a, "\n", out.items) }}) else &.{},
     } });
 }
 
@@ -563,7 +563,7 @@ fn tokenUsage(codex: *CodexSession, turn: []const u8, params: JsonView, raw: Raw
     const translator = &codex.translator;
     lock(codex);
     const limit = token_usage.int("modelContextWindow");
-    if (limit > 0 and limit != codex.rt().contextWindow()) codex.updateInfo(.{ .context_window = limit });
+    codex.rt().setContextWindow(limit);
     translator.context_tokens = last.input + last.output;
     const running, _ = codex.rt().runningTurn();
     const counted = turn.len == 0 or running.eql(turn);
@@ -703,7 +703,7 @@ fn asyncQuestions(codex: *CodexSession, a: Allocator, item: types.Item, native_q
     unlock(codex);
     try tracked;
     const native = try nativeRequest(a, "null", "async", try agent.json.toValue(a, .{ .questions = titles.items }));
-    codex.rt().request(.{ .user_input_request = .{ .id = request_id, .questions = questions.items, .is_async = true } }, raw, native);
+    codex.rt().request(.{ .user_input_request = .{ .id = request_id, .questions = questions.items, .non_blocking = true } }, raw, native);
 }
 
 /// Withdraws the pending async questions of `turn`, or all with `all`.
@@ -1212,7 +1212,7 @@ fn serverRequestInner(codex: *CodexSession, a: Allocator, id: []const u8, method
             .id = request.key,
             .server = params.str("serverName"),
             .message = providerkit.firstOf(&.{ params.str("message"), params.str("description") }),
-            .mode = providerkit.firstOf(&.{ params.str("mode"), "form" }),
+            .mode = if (eql(params.str("mode"), "url")) .url else .form,
             .schema = try params.get("requestedSchema").raw(a),
             .url = params.str("url"),
             .elicitation_id = params.str("elicitationId"),

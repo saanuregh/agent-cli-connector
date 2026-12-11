@@ -263,7 +263,7 @@ fn skillCommands(codex: *CodexSession, a: Allocator) Error![]const types.SlashCo
         try commands.append(a, .{
             .name = skill.str("name"),
             .description = providerkit.firstOf(&.{ short, skill.str("description") }),
-            .kind = "skill",
+            .kind = .skill,
             .path = skill.str("path"),
             .scope = skill.str("scope"),
         });

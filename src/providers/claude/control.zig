@@ -371,10 +371,10 @@ pub fn slashCommands(a: Allocator, list: JsonView) Allocator.Error![]const types
     const out = try a.alloc(types.SlashCommand, values.len);
     for (values, out) |value, *o| {
         const command = JsonView.of(value);
-        var kind: []const u8 = "command";
+        var kind: types.SlashCommandKind = .command;
         var scope: []const u8 = "builtin";
         if (!command.flag("builtin")) {
-            kind = "skill";
+            kind = .skill;
             scope = "";
         }
         if (command.str("plugin").len > 0) scope = "plugin";

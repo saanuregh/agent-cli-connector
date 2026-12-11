@@ -365,7 +365,7 @@ pub const TaskChange = struct {
     fn spawned(change: TaskChange, task: *types.Task) void {
         const subagent = &task.subagent.?;
         if (subagent.depth == 0) subagent.depth = change.sender_depth + 1;
-        if (task.parent_id.len == 0) task.parent_id = change.sender;
+        if (task.parent_task_id.len == 0) task.parent_task_id = change.sender;
     }
 };
 

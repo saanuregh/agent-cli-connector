@@ -554,7 +554,7 @@ const Builder = struct {
     fn addItem(builder: *Builder, entry: Entry, item_in: types.Item) Allocator.Error!void {
         var item = item_in;
         item.turn_id = builder.turn;
-        item.time_ms = parseTimeMs(entry.timestamp);
+        item.started_at_ms = parseTimeMs(entry.timestamp);
         try builder.items.append(builder.a, item);
     }
 

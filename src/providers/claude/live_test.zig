@@ -52,7 +52,7 @@ test "live claude fork persists before its first turn" {
     defer session.deinit();
     const info = try session.info(a);
     try created.append(a, info.id);
-    std.debug.print("started {s} context_window={d}\n", .{ info.id, info.context_window });
+    std.debug.print("started {s} context_window={d}\n", .{ info.id, (try session.state(a)).usage.context_window });
 
     const first = try session.run(.{ .text = "Remember the word zebra. Reply with just OK." }, a, timeout, null);
     std.debug.print("turn 1 {t}: {s}\n", .{ first.status, first.text });

@@ -184,7 +184,7 @@ pub fn readHistory(ptr: *anyopaque, a: Allocator, session_id: []const u8, opts: 
             item.turn_id = turn.str("id");
             item.parent_id = parent;
             item.subagent_id = opts.subagent_id;
-            item.time_ms = itemTimeMs(JsonView.of(raw), item.kind, turn);
+            item.started_at_ms = itemTimeMs(JsonView.of(raw), item.kind, turn);
             endStoppedItem(&item, turn.str("status"));
             try out.append(a, item);
         }

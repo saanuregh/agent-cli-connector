@@ -381,3 +381,74 @@ test "wire encoding leaves out defaults and tags unions" {
     defer a.free(out);
     try std.testing.expectEqualStrings("{\"type\":\"text_delta\",\"delta\":\"hi\",\"session_id\":\"s1\",\"time_ms\":0,\"seq\":0}", out);
 }
+
+/// Encodes `v`, checks the encoding holds every key in `keys`, and checks
+/// that parsing it back gives the same encoding.
+fn expectRoundTrip(a: Allocator, v: anytype, keys: []const []const u8) !void {
+    const out = try stringify(a, v);
+    for (keys) |key| {
+        const quoted = try std.fmt.allocPrint(a, "\"{s}\":", .{key});
+        if (std.mem.indexOf(u8, out, quoted) == null) {
+            std.debug.print("{s} lacks {s}\n", .{ out, key });
+            return error.TestExpectedEqual;
+        }
+    }
+    const back = try parse(@TypeOf(v), a, out);
+    try std.testing.expectEqualStrings(out, try stringify(a, back));
+}
+
+test "renamed and new wire fields round-trip" {
+    const types = @import("types.zig");
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var unanswered: std.json.ArrayHashMap(types.UnansweredReason) = .{};
+    try unanswered.map.put(a, "q1", .replied_in_chat);
+    var servers: std.json.ArrayHashMap(types.McpServer) = .{};
+    try servers.map.put(a, "docs", .{ .url = "https://x", .disabled = true, .oauth = .{ .client_id = "id", .client_secret = "secret" } });
+
+    try expectRoundTrip(a, types.Item{
+        .started_at_ms = 1,
+        .completed_at_ms = 2,
+        .usage = .{ .output_tokens = 3, .cache_expires_at_ms = 4 },
+        .tool = .{ .images = &.{.{ .file_id = "f1" }} },
+    }, &.{ "started_at_ms", "completed_at_ms", "usage", "cache_expires_at_ms", "file_id" });
+    try expectRoundTrip(a, types.ToolDef{ .name = "t", .output_schema = .of("{\"type\":\"object\"}") }, &.{"output_schema"});
+    try expectRoundTrip(a, types.ToolResult{ .structured_content = .of("{\"ok\":true}") }, &.{"structured_content"});
+    try expectRoundTrip(a, types.TurnResult{ .first_token_ms = 5, .api_duration_ms = 6 }, &.{ "first_token_ms", "api_duration_ms" });
+    try expectRoundTrip(a, types.PermissionRequest{ .unchecked = true, .reason_kind = "rule", .matched_rule = "Bash(ls)", .needs_user = true }, &.{ "unchecked", "reason_kind", "matched_rule", "needs_user" });
+    try expectRoundTrip(a, types.PermissionResponse{ .automatic = true }, &.{"automatic"});
+    try expectRoundTrip(a, types.UserInputResponse{ .unanswered = unanswered }, &.{ "unanswered", "q1" });
+    try expectRoundTrip(a, types.UserInputRequest{ .non_blocking = true }, &.{"non_blocking"});
+    try expectRoundTrip(a, types.Config{ .service_tier = "flex", .mcp_servers = servers }, &.{ "service_tier", "disabled", "oauth", "client_id", "client_secret" });
+    try expectRoundTrip(a, types.Input{ .service_tier = "priority" }, &.{"service_tier"});
+    try expectRoundTrip(a, types.SessionInfo{ .pid = 7, .native_capabilities = &.{"x"} }, &.{ "pid", "native_capabilities" });
+    try expectRoundTrip(a, types.SessionSummary{ .archived = true }, &.{"archived"});
+    try expectRoundTrip(a, types.ListSessionsOptions{ .archived = true, .query = "q" }, &.{ "archived", "query" });
+    try expectRoundTrip(a, types.ProviderStatus{ .executable = "/bin/claude" }, &.{"executable"});
+    try expectRoundTrip(a, types.Task{ .parent_task_id = "wf", .workflow = .{ .phases = &.{.{ .title = "p" }} } }, &.{ "parent_task_id", "phases" });
+    try expectRoundTrip(a, types.SlashCommand{ .kind = .extension }, &.{"kind"});
+    try expectRoundTrip(a, types.ElicitationRequest{ .mode = .url }, &.{"mode"});
+    try expectRoundTrip(a, types.Capabilities{
+        .set_permission_mode = true,
+        .rewind_files = true,
+        .set_goal = true,
+        .rate_limits = true,
+        .call = true,
+        .continue_turn = true,
+        .turn_output_schema = true,
+        .rate_limit_events = true,
+        .hook_events = true,
+        .steer_during_compaction = true,
+        .fork_while_running = true,
+        .fork_subagent = true,
+        .archive_session = true,
+        .login = true,
+    }, &.{ "set_permission_mode", "rewind_files", "set_goal", "rate_limits", "call", "continue_turn", "turn_output_schema", "rate_limit_events", "hook_events", "steer_during_compaction", "fork_while_running", "fork_subagent", "archive_session", "login" });
+
+    const hook: types.Event = .{ .payload = .{ .hook_run = .{ .entries = &.{.{ .kind = .@"error", .text = "bad" }} } } };
+    try std.testing.expect(std.mem.indexOf(u8, try stringify(a, hook), "\"entries\":[{\"kind\":\"error\",\"text\":\"bad\"}]") != null);
+    const notice: types.Event = .{ .payload = .{ .notice = .{ .data = .of("{\"n\":1}") } } };
+    try std.testing.expect(std.mem.indexOf(u8, try stringify(a, notice), "\"data\":{\"n\":1}") != null);
+}

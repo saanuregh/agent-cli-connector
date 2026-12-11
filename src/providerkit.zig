@@ -98,7 +98,9 @@ pub fn deriveCapabilities(declared: types.Capabilities, sessions: *const Session
     c.rewind = sessions.rewind != null;
     c.stop_task = sessions.stop_task != null;
     c.fork = sessions.fork != null;
-    c.read_rate_limits = sessions.rate_limits != null;
+    c.set_permission_mode = sessions.set_permission_mode != null;
+    c.rate_limits = sessions.rate_limits != null;
+    c.call = sessions.call != null;
     if (provider) |p| {
         c.check = p.check != null;
         c.list_models = p.list_models != null;

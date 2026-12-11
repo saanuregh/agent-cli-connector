@@ -441,7 +441,8 @@ test "usage events and the session info share one context window" {
     defer threaded.deinit();
     var r: Runtime = .init(testEnv(&threaded), "test", .{});
     defer r.deinit();
-    r.markStarted(.{ .id = "s1", .context_window = 1000 }, false);
+    r.setContextWindow(1000);
+    r.markStarted(.{ .id = "s1" }, false);
     r.emitPayload(.{ .usage_updated = .{ .usage = .{ .context_tokens = 5 } } }, null);
     try std.testing.expectEqual(@as(i64, 1000), r.usage.context_window);
     r.emitPayload(.{ .usage_updated = .{ .usage = .{ .context_window = 2000 } } }, null);

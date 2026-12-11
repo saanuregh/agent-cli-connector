@@ -131,7 +131,7 @@ pub fn capabilities(with_bridge: bool) types.Capabilities {
         caps.permission_prompt = true;
         caps.host_tools = true;
         caps.mcp_servers = true;
-        caps.output_schema = true;
+        caps.turn_output_schema = true;
     }
     return caps;
 }

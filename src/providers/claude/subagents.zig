@@ -64,7 +64,7 @@ pub fn listSubagents(ptr: *anyopaque, a: Allocator, session_id: []const u8, cwd:
             var parts = std.mem.splitScalar(u8, rel, std.fs.path.sep);
             const first = parts.next() orelse "";
             const second = parts.next() orelse "";
-            if (eql(first, "workflows") and parts.next() != null) task.parent_id = second;
+            if (eql(first, "workflows") and parts.next() != null) task.parent_task_id = second;
             try out.append(a, task);
         }
     } else |_| {}
@@ -117,7 +117,7 @@ fn workflowRunId(text: []const u8) ?[]const u8 {
 }
 
 fn subagentTask(io: Io, a: Allocator, file: []const u8, id: []const u8, links: Links) Allocator.Error!types.Task {
-    var task: types.Task = .{ .id = id, .kind = .subagent, .native_kind = "local_agent", .status = .running };
+    var task: types.Task = .{ .id = id, .kind = .subagent, .native_kind = types.task_native_kind.local_agent, .status = .running };
     var subagent: types.Subagent = .{};
     const meta_path = try std.fmt.allocPrint(a, "{s}.meta.json", .{history.withoutTranscriptSuffix(file)});
     const meta = if (Io.Dir.cwd().readFileAlloc(io, meta_path, a, .limited(1 << 20))) |data| JsonView.parseBytes(a, data) else |_| JsonView.empty;
@@ -186,7 +186,7 @@ fn workflowTask(io: Io, a: Allocator, file: []const u8, links: Links) ?types.Tas
     var task: types.Task = .{
         .id = run_id,
         .kind = .workflow,
-        .native_kind = "local_workflow",
+        .native_kind = types.task_native_kind.local_workflow,
         .description = firstOf(&.{ std.mem.trim(u8, run.str("summary"), " \t\r\n"), std.mem.trim(u8, run.str("workflowName"), " \t\r\n") }),
         .tool_call_id = links.by_run.get(run_id) orelse "",
         .output = formatWorkflowResult(a, run.get("result")) catch "",
@@ -230,6 +230,98 @@ pub fn formatWorkflowResult(a: Allocator, raw: JsonView) Allocator.Error![]const
         .bool => |b| if (b) "true" else "false",
         else => std.fmt.allocPrint(a, "```json\n{s}\n```", .{try std.json.Stringify.valueAlloc(a, val, .{ .whitespace = .indent_2 })}),
     };
+}
+
+// ---------------------------------------------------------------- live workflow members
+
+/// A workflow member agent, kept with its attempt so an older attempt does
+/// not replace a newer one.
+pub const WorkflowMember = struct { attempt: u32 = 0, task: types.Task = .{} };
+pub const WorkflowMembers = kit.OwnedMap(*kit.Owned(WorkflowMember));
+
+const NativeMemberState = enum { completed, done, failed, @"error", cancelled, canceled, killed, stopped, skipped };
+
+/// Takes the workflow_agent entries of a workflow_progress snapshot into
+/// `members` as child tasks of workflow `workflow_id`, and returns the ones
+/// that changed. When the workflow has finished, members still running end
+/// with its status and every member of it is dropped from `members`.
+pub fn mergeWorkflowMembers(a: Allocator, gpa: Allocator, members: *WorkflowMembers, workflow: types.Task, entries: JsonView) Allocator.Error![]const types.Task {
+    var changed: std.ArrayList(types.Task) = .empty;
+    for (entries.items()) |value| {
+        const entry = JsonView.of(value);
+        if (entry.get("index").isNull() or !eql(entry.str("type"), "workflow_agent")) continue;
+        const id = try std.fmt.allocPrint(a, "{s}:{d}", .{ workflow.id, entry.uint32("index") });
+        const attempt = entry.uint32("attempt");
+        if (members.get(id)) |known| if (attempt < known.value.attempt) continue;
+        // Other states, such as "pending", are unfinished.
+        const status: types.TaskStatus = if (std.meta.stringToEnum(NativeMemberState, entry.str("state"))) |state| switch (state) {
+            .completed, .done => .completed,
+            .failed, .@"error" => .failed,
+            .cancelled, .canceled, .killed, .stopped, .skipped => .stopped,
+        } else .running;
+        const task: types.Task = .{
+            .id = id,
+            .kind = .subagent,
+            .status = status,
+            .description = entry.str("label"),
+            .output = entry.str("resultPreview"),
+            .parent_task_id = workflow.id,
+            .subagent = .{ .model = entry.str("model"), .prompt = entry.str("promptPreview") },
+            .tool_uses = entry.uint32("toolCalls"),
+            .duration_ms = entry.int("durationMs"),
+            .usage = if (entry.int("tokens") > 0) .{ .total_tokens = entry.int("tokens") } else null,
+        };
+        try members.putCopy(gpa, id, WorkflowMember{ .attempt = attempt, .task = task });
+        try changed.append(a, task);
+    }
+    if (workflow.status != .running) {
+        for (try members.sortedKeys(a)) |id| {
+            const member = members.get(id).?.value;
+            if (!eql(member.task.parent_task_id, workflow.id)) continue;
+            if (member.task.status == .running) {
+                var task = try kit.clone(types.Task, a, member.task);
+                task.status = workflow.status;
+                try changed.append(a, task);
+            }
+            members.remove(gpa, id);
+        }
+    }
+    return changed.items;
+}
+
+test "workflow progress members become child tasks; an older attempt is skipped" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const gpa = std.testing.allocator;
+    var members: WorkflowMembers = .{};
+    defer members.deinit(gpa);
+    const workflow: types.Task = .{ .id = "wf", .kind = .workflow };
+    const first = try mergeWorkflowMembers(a, gpa, &members, workflow, JsonView.parseBytes(a,
+        \\[{"type":"workflow_phase","index":0,"title":"one"},
+        \\{"type":"workflow_agent","index":0,"attempt":1,"label":"x","state":"running","model":"m","tokens":5,"toolCalls":2}]
+    ));
+    try std.testing.expectEqual(@as(usize, 1), first.len);
+    try std.testing.expectEqualStrings("wf:0", first[0].id);
+    try std.testing.expectEqualStrings("wf", first[0].parent_task_id);
+    try std.testing.expectEqual(types.TaskKind.subagent, first[0].kind);
+    try std.testing.expectEqualStrings("m", first[0].subagent.?.model);
+    try std.testing.expectEqual(@as(i64, 5), first[0].usage.?.total_tokens);
+    const later = try mergeWorkflowMembers(a, gpa, &members, workflow, JsonView.parseBytes(a,
+        \\[{"type":"workflow_agent","index":0,"attempt":0,"label":"older"},{"type":"workflow_agent","index":1,"attempt":1,"label":"y","state":"completed"}]
+    ));
+    try std.testing.expectEqual(@as(usize, 1), later.len);
+    try std.testing.expectEqualStrings("y", later[0].description);
+    try std.testing.expectEqual(types.TaskStatus.completed, later[0].status);
+    try std.testing.expectEqualStrings("x", members.get("wf:0").?.value.task.description);
+
+    var done = workflow;
+    done.status = .completed;
+    const ended = try mergeWorkflowMembers(a, gpa, &members, done, JsonView.parseBytes(a, "[]"));
+    try std.testing.expectEqual(@as(usize, 1), ended.len);
+    try std.testing.expectEqualStrings("wf:0", ended[0].id);
+    try std.testing.expectEqual(types.TaskStatus.completed, ended[0].status);
+    try std.testing.expectEqual(@as(usize, 0), members.count());
 }
 
 test "workflow results" {

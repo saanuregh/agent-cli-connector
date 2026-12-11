@@ -81,7 +81,7 @@ test "a scripted turn streams text and completes a shell call" {
     try std.testing.expect(saw_user);
     try std.testing.expectEqualStrings("accept_edits", info_mode);
     try std.testing.expectEqualStrings("c1", started_client);
-    try std.testing.expectEqual(@as(i64, 200000), (try s.info(a)).context_window);
+    try std.testing.expectEqual(@as(i64, 200000), (try s.state(a)).usage.context_window);
     const call = bash.?.tool.?;
     try std.testing.expectEqual(agent.types.ToolKind.shell, call.kind);
     try std.testing.expectEqualStrings("ls", call.command);
@@ -246,7 +246,7 @@ test "dialogs of declared kinds become native requests; answers and withdrawals 
     // A dialog of an undeclared kind is never answered.
     try std.testing.expect(std.mem.indexOf(u8, out, "\"d2\"") == null);
     try std.testing.expect(std.mem.indexOf(u8, out, "\"d3\"") == null);
-    try std.testing.expectEqual(@as(i64, 123456), (try s.info(a)).context_window);
+    try std.testing.expectEqual(@as(i64, 123456), (try s.state(a)).usage.context_window);
 }
 
 test "without declared dialog kinds the initialize request names none" {

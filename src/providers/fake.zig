@@ -5,9 +5,11 @@
 //! result. One containing "dialog" or "native" sends a `native_request`
 //! ("request_user_dialog" like Claude's dialogs, or "fake/ping") and replies
 //! with the answer; one containing "task" runs a background task for the
-//! turn; one containing "fail" ends the turn failed. Steered input is taken
-//! in at the next streamed word, except input containing "drop", which
-//! waits for the turn's end and is dropped when the turn is interrupted.
+//! turn; one containing "fail" ends the turn failed. One containing
+//! "notice" sends a notice with data, "hook" a hook run, and "image" a tool
+//! call with an image file ID. Steered input is taken in at the next
+//! streamed word, except input containing "drop", which waits for the
+//! turn's end and is dropped when the turn is interrupted.
 //! Compaction waits until the session call "finish_compaction"; the call
 //! "echo" returns its params. Rewinding continues under a new session ID.
 const std = @import("std");
@@ -222,7 +224,7 @@ fn runTurn(job: *Job) void {
     if (has_task) rt.emit(.{ .turn_id = turn, .payload = .{ .task_updated = .{ .task = .{ .id = "task-1", .kind = .shell, .description = "fake task" } } } });
     const request_id = rt.env.uuid();
     if (std.mem.indexOf(u8, job.prompt, "dialog") != null) {
-        reply = ask(fs, a, .{ .native_request = .{ .id = request_id.slice(), .method = "request_user_dialog", .params = .of("{\"dialog_kind\":\"fake_dialog\"}") } });
+        reply = ask(fs, a, .{ .native_request = .{ .id = request_id.slice(), .method = types.request_method.request_user_dialog, .params = .of("{\"dialog_kind\":\"fake_dialog\"}") } });
     }
     if (std.mem.indexOf(u8, job.prompt, "native") != null) {
         reply = ask(fs, a, .{ .native_request = .{ .id = request_id.slice(), .method = "fake/ping", .params = .of("{}") } });
@@ -240,6 +242,17 @@ fn runTurn(job: *Job) void {
         if (res.is_error) awaitStop(fs, 1000);
     }
 
+    if (std.mem.indexOf(u8, job.prompt, "notice") != null) {
+        rt.emit(.{ .turn_id = turn, .payload = .{ .notice = .{ .code = "fake_notice", .message = "fake notice", .data = .of("{\"fake\":true}") } } });
+    }
+    if (std.mem.indexOf(u8, job.prompt, "hook") != null) {
+        rt.emit(.{ .turn_id = turn, .payload = .{ .hook_run = .{ .id = "hook-1", .event = "Stop", .done = true, .outcome = .succeeded, .entries = &.{.{ .kind = .context, .text = "fake hook context" }} } } });
+    }
+    if (std.mem.indexOf(u8, job.prompt, "image") != null) {
+        const tool_item_id = std.fmt.allocPrint(a, "image-{s}", .{turn}) catch "image";
+        rt.emit(.{ .turn_id = turn, .payload = .{ .item_completed = .{ .item = .{ .id = tool_item_id, .kind = .tool_call, .turn_id = turn, .tool = .{ .name = "view_image", .images = &.{.{ .media_type = "image/png", .file_id = "file-1" }} } } } } });
+    }
+
     const item_id = std.fmt.allocPrint(a, "msg-{s}", .{turn}) catch "msg";
     var status: types.TurnStatus = .completed;
     var it = std.mem.splitScalar(u8, reply, ' ');
@@ -255,7 +268,8 @@ fn runTurn(job: *Job) void {
         rt.emit(.{ .turn_id = turn, .payload = .{ .text_delta = .{ .item_id = item_id, .delta = delta } } });
         if (fs.options.delay_ms > 0) rt.env.io.sleep(.fromMilliseconds(fs.options.delay_ms), .awake) catch {};
     }
-    rt.emit(.{ .turn_id = turn, .payload = .{ .item_completed = .{ .item = .{ .id = item_id, .kind = .assistant_message, .text = reply, .turn_id = turn } } } });
+    const usage: types.Usage = .{ .input_tokens = @intCast(job.prompt.len), .output_tokens = @intCast(reply.len) };
+    rt.emit(.{ .turn_id = turn, .payload = .{ .item_completed = .{ .item = .{ .id = item_id, .kind = .assistant_message, .text = reply, .turn_id = turn, .usage = usage } } } });
     if (has_task) rt.emit(.{ .turn_id = turn, .payload = .{ .task_updated = .{ .task = .{ .id = "task-1", .kind = .shell, .status = .completed, .description = "fake task" } } } });
     {
         const io = rt.env.io;
@@ -269,7 +283,8 @@ fn runTurn(job: *Job) void {
     rt.finishTurn(turn, .{
         .status = if (failed) .failed else status,
         .text = reply,
-        .usage = .{ .input_tokens = @intCast(job.prompt.len), .output_tokens = @intCast(reply.len) },
+        .usage = usage,
+        .first_token_ms = 1,
         .@"error" = if (failed) .{ .kind = .turn_failed, .code = "fake_failure", .message = "the prompt asked to fail" } else null,
     });
 }
@@ -513,7 +528,7 @@ test "fake provider: native callbacks answer dialog-style and other native reque
     defer provider.deinit();
     const Handler = struct {
         fn native(_: ?*anyopaque, req: *const types.NativeRequest) types.NativeResponse {
-            if (std.mem.eql(u8, req.method, "request_user_dialog")) return .{ .result = .of("{\"behavior\":\"cancelled\"}") };
+            if (std.mem.eql(u8, req.method, types.request_method.request_user_dialog)) return .{ .result = .of("{\"behavior\":\"cancelled\"}") };
             std.debug.assert(std.mem.eql(u8, req.method, "fake/ping"));
             return .{ .result = .of("\"pong\"") };
         }
@@ -731,5 +746,67 @@ test "fake provider: state mid-turn holds the partial reply and the last seq" {
         defer ev.destroy();
         if (ev.event.seq <= st.seq) continue;
         try std.testing.expect(ev.event.seq > last_seq);
+    } else |e| try std.testing.expectEqual(error.EndOfStream, e);
+}
+
+test "fake provider: turn timing, item usage, notice data, hook entries, and image file IDs" {
+    const gpa = std.testing.allocator;
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const env: Env = .{ .io = threaded.io(), .gpa = gpa, .environ = .empty };
+    const provider = try create(env, .{});
+    defer provider.deinit();
+    const s = try provider.start(.{}, null);
+    defer s.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var turn = try s.send(.{ .text = "notice hook image" }, null);
+    var notice_data: []const u8 = "";
+    var hook_entries: []const types.HookEntry = &.{};
+    while (turn.nextEvent(testTimeout(5000))) |ev| {
+        defer ev.destroy();
+        switch (ev.event.payload) {
+            .notice => |n| notice_data = try a.dupe(u8, n.data.?.bytes),
+            .hook_run => |h| hook_entries = try kit.clone([]const types.HookEntry, a, h.entries),
+            else => {},
+        }
+    } else |e| try std.testing.expectEqual(error.EndOfStream, e);
+    try std.testing.expectEqualStrings("{\"fake\":true}", notice_data);
+    try std.testing.expectEqual(@as(usize, 1), hook_entries.len);
+    try std.testing.expectEqual(types.HookEntryKind.context, hook_entries[0].kind);
+    try std.testing.expectEqualStrings("fake hook context", hook_entries[0].text);
+
+    const res = try turn.wait(a, .none, null);
+    try std.testing.expectEqual(@as(i64, 1), res.first_token_ms);
+    var image_file_id: []const u8 = "";
+    var reply_usage: ?types.Usage = null;
+    for (res.items) |item| {
+        if (item.tool) |tool| if (tool.images.len > 0) {
+            image_file_id = tool.images[0].file_id;
+        };
+        if (item.kind == .assistant_message) reply_usage = item.usage;
+    }
+    try std.testing.expectEqualStrings("file-1", image_file_id);
+    try std.testing.expectEqual(res.usage.output_tokens, reply_usage.?.output_tokens);
+}
+
+test "fake provider: dialog requests use the request_user_dialog method constant" {
+    const gpa = std.testing.allocator;
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const env: Env = .{ .io = threaded.io(), .gpa = gpa, .environ = .empty };
+    const provider = try create(env, .{});
+    defer provider.deinit();
+    const s = try provider.start(.{}, null);
+    defer s.deinit();
+    var turn = try s.send(.{ .text = "dialog" }, null);
+    while (turn.nextEvent(testTimeout(5000))) |ev| {
+        defer ev.destroy();
+        if (ev.event.payload != .native_request) continue;
+        const req = ev.event.payload.native_request;
+        try std.testing.expectEqualStrings(types.request_method.request_user_dialog, req.method);
+        try s.respond(req.id, .{ .native = .{} }, null);
     } else |e| try std.testing.expectEqual(error.EndOfStream, e);
 }

@@ -84,6 +84,7 @@ pub const Translator = struct {
 
     task_mutex: Io.Mutex = .init,
     tasks: OwnedMap(*Owned(types.Task)) = .{},
+    workflow_members: subagents.WorkflowMembers = .{},
     /// Effort reported before the subagent's task_started.
     pending_effort: OwnedMap([]const u8) = .{},
 
@@ -123,6 +124,7 @@ pub const Translator = struct {
         translator.hidden.deinit(gpa);
         gpa.free(translator.plugin_errors);
         translator.tasks.deinit(gpa);
+        translator.workflow_members.deinit(gpa);
         translator.pending_effort.deinit(gpa);
         translator.message_items.deinit(gpa);
         translator.item_message.deinit(gpa);
@@ -1008,7 +1010,7 @@ pub const Translator = struct {
             for (models.values()) |v| window = @max(window, JsonView.of(v).int("contextWindow"));
         };
         if (window > 0) translator.claude.rt().setContextWindow(window);
-        usage.context_window = if (window > 0) window else info.context_window;
+        usage.context_window = if (window > 0) window else translator.claude.rt().contextWindow();
         usage.context_tokens = translator.context_tokens;
         translator.turn_usage = .{};
 
@@ -1218,15 +1220,18 @@ pub const Translator = struct {
             .task_updated => try translator.handleTask(a, .updated, message, meta),
             .task_notification => try translator.handleTask(a, .notification, message, meta),
             .commands_changed => translator.claude.setInfoField("commands", try control.slashCommands(a, message.get("commands"))),
-            .hook_started, .hook_progress, .hook_response => translator.emit(meta, .{ .hook_run = .{
-                .id = message.str("hook_id"),
-                .event = message.str("hook_event"),
-                .name = message.str("hook_name"),
-                .done = subtype == .hook_response,
-                .status = message.str("outcome"),
-                .outcome = decode.hookOutcome(message.str("outcome"), message.get("exit_code")),
-                .output = firstOf(&.{ message.str("output"), message.str("stdout"), message.str("stderr") }),
-            } }),
+            .hook_started, .hook_progress, .hook_response => {
+                const output = firstOf(&.{ message.str("output"), message.str("stdout"), message.str("stderr") });
+                translator.emit(meta, .{ .hook_run = .{
+                    .id = message.str("hook_id"),
+                    .event = message.str("hook_event"),
+                    .name = message.str("hook_name"),
+                    .done = subtype == .hook_response,
+                    .status = message.str("outcome"),
+                    .outcome = decode.hookOutcome(message.str("outcome"), message.get("exit_code")),
+                    .entries = if (output.len > 0) try a.dupe(types.HookEntry, &.{.{ .text = output }}) else &.{},
+                } });
+            },
             .local_command_output => translator.emit(meta, .{ .item_completed = .{ .item = .{ .id = message.str("uuid"), .kind = .assistant_message, .status = .completed, .text = message.str("content") } } }),
             .background_tasks_changed => translator.emit(meta, .{ .native = .{ .name = "claude/background_tasks_changed", .data = (try message.get("tasks").raw(a)) orelse RawJson.of("[]") } }),
         }
@@ -1405,7 +1410,7 @@ pub const Translator = struct {
                 new_agent = true;
             }
         }
-        task.parent_id = firstOf(&.{ message.str("parent_task_id"), task.parent_id });
+        task.parent_task_id = firstOf(&.{ message.str("parent_task_id"), task.parent_task_id });
         if (task.kind == .subagent) {
             var subagent = task.subagent orelse types.Subagent{};
             subagent.type = firstOf(&.{ message.str("subagent_type"), subagent.type });
@@ -1421,7 +1426,7 @@ pub const Translator = struct {
             if (new_agent or (kind == .started and task.tool_call_id.len > 0)) try translator.bindSubagent(a, &task, meta);
         }
         const progress = message.get("workflow_progress");
-        if (progress.len() > 0) task.workflow = try mergeWorkflow(a, task.workflow, progress);
+        if (progress.len() > 0) task.workflow = .{ .phases = try mergePhases(a, if (task.workflow) |known| known.phases else &.{}, progress) };
         if (message.str("workflow_name").len > 0 and task.description.len == 0) task.description = message.str("workflow_name");
         const usage = message.get("usage");
         if (usage.object() != null) {
@@ -1446,6 +1451,9 @@ pub const Translator = struct {
         }
         if (taskStatus(native_status)) |new_status| task.status = new_status;
         translator.emit(meta, .{ .task_updated = .{ .task = task } });
+        if (task.kind == .workflow) for (try subagents.mergeWorkflowMembers(a, translator.gpa, &translator.workflow_members, task, progress)) |member| {
+            translator.emit(meta, .{ .task_updated = .{ .task = member } });
+        };
         if (task.status != .running) try translator.completeAsyncCall(a, task, meta);
         if (task.status != .running and kind == .notification) {
             translator.tasks.remove(translator.gpa, task_id);
@@ -1612,61 +1620,28 @@ fn setString(gpa: Allocator, field: *[]u8, value: []const u8) Allocator.Error!vo
     field.* = copy;
 }
 
-/// Applies a workflow_progress snapshot to the known phases and agents,
-/// keyed by index. An agent's older attempt does not replace a newer one.
-fn mergeWorkflow(a: Allocator, previous: ?types.Workflow, entries: JsonView) Allocator.Error!types.Workflow {
+/// Applies a workflow_progress snapshot to the known phases, keyed by
+/// index.
+fn mergePhases(a: Allocator, known_phases: []const types.WorkflowPhase, entries: JsonView) Allocator.Error![]const types.WorkflowPhase {
     var phases: std.ArrayList(types.WorkflowPhase) = .empty;
-    var agents: std.ArrayList(types.WorkflowAgent) = .empty;
-    if (previous) |known| {
-        try phases.appendSlice(a, known.phases);
-        try agents.appendSlice(a, known.agents);
-    }
+    try phases.appendSlice(a, known_phases);
     for (entries.items()) |value| {
         const progress_entry = JsonView.of(value);
-        if (progress_entry.get("index").isNull()) continue;
-        const index: u32 = progress_entry.uint32("index");
-        if (eql(progress_entry.str("type"), "workflow_phase")) {
-            const phase: types.WorkflowPhase = .{ .index = index, .title = progress_entry.str("title") };
-            for (phases.items) |*known| {
-                if (known.index == index) {
-                    known.* = phase;
-                    break;
-                }
-            } else try phases.append(a, phase);
-        } else if (eql(progress_entry.str("type"), "workflow_agent")) {
-            const workflow_agent: types.WorkflowAgent = .{
-                .index = index,
-                .phase = progress_entry.uint32("phaseIndex"),
-                .label = progress_entry.str("label"),
-                .state = progress_entry.str("state"),
-                .agent_id = progress_entry.str("agentId"),
-                .model = progress_entry.str("model"),
-                .attempt = progress_entry.uint32("attempt"),
-                .tokens = progress_entry.int("tokens"),
-                .tool_calls = progress_entry.uint32("toolCalls"),
-                .duration_ms = progress_entry.int("durationMs"),
-                .prompt = progress_entry.str("promptPreview"),
-                .result = progress_entry.str("resultPreview"),
-            };
-            for (agents.items) |*known| {
-                if (known.index == index) {
-                    if (workflow_agent.attempt >= known.attempt) known.* = workflow_agent;
-                    break;
-                }
-            } else try agents.append(a, workflow_agent);
-        }
+        if (progress_entry.get("index").isNull() or !eql(progress_entry.str("type"), "workflow_phase")) continue;
+        const phase: types.WorkflowPhase = .{ .index = progress_entry.uint32("index"), .title = progress_entry.str("title") };
+        for (phases.items) |*known| {
+            if (known.index == phase.index) {
+                known.* = phase;
+                break;
+            }
+        } else try phases.append(a, phase);
     }
     std.mem.sort(types.WorkflowPhase, phases.items, {}, struct {
         fn less(_: void, x: types.WorkflowPhase, y: types.WorkflowPhase) bool {
             return x.index < y.index;
         }
     }.less);
-    std.mem.sort(types.WorkflowAgent, agents.items, {}, struct {
-        fn less(_: void, x: types.WorkflowAgent, y: types.WorkflowAgent) bool {
-            return x.index < y.index;
-        }
-    }.less);
-    return .{ .phases = phases.items, .agents = agents.items };
+    return phases.items;
 }
 
 test "a held item replaces the one with its ID or is added" {
@@ -1684,7 +1659,7 @@ test "a held item replaces the one with its ID or is added" {
     try std.testing.expect(!held[1].done);
 }
 
-test "workflow progress adds phases and agents and updates known ones" {
+test "workflow progress adds phases and updates known ones" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1692,17 +1667,13 @@ test "workflow progress adds phases and agents and updates known ones" {
         \\[{"type":"workflow_phase","index":0,"title":"one"},{"type":"workflow_phase","index":1,"title":"two"},
         \\{"type":"workflow_agent","index":0,"attempt":1,"label":"x"}]
     );
-    const merged = try mergeWorkflow(a, null, first);
-    try std.testing.expectEqual(@as(usize, 2), merged.phases.len);
-    try std.testing.expectEqual(@as(usize, 1), merged.agents.len);
+    const merged = try mergePhases(a, &.{}, first);
+    try std.testing.expectEqual(@as(usize, 2), merged.len);
     const later = JsonView.parseBytes(a,
         \\[{"type":"workflow_phase","index":1,"title":"two again"},{"type":"workflow_phase","index":2,"title":"three"},
         \\{"type":"workflow_agent","index":0,"attempt":0,"label":"older"},{"type":"workflow_agent","index":1,"attempt":1,"label":"y"}]
     );
-    const updated = try mergeWorkflow(a, merged, later);
-    try std.testing.expectEqual(@as(usize, 3), updated.phases.len);
-    try std.testing.expectEqualStrings("two again", updated.phases[1].title);
-    try std.testing.expectEqual(@as(usize, 2), updated.agents.len);
-    try std.testing.expectEqualStrings("x", updated.agents[0].label);
-    try std.testing.expectEqualStrings("y", updated.agents[1].label);
+    const updated = try mergePhases(a, merged, later);
+    try std.testing.expectEqual(@as(usize, 3), updated.len);
+    try std.testing.expectEqualStrings("two again", updated[1].title);
 }

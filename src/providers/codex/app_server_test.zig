@@ -235,7 +235,7 @@ test "turn_started carries the Codex turn ID, the client ID, and the origin of t
     defer provider.deinit();
     const session = try provider.start(.{}, null);
     defer session.deinit();
-    try std.testing.expectEqual(@as(i64, 272000), (try session.info(a)).context_window);
+    try std.testing.expectEqual(@as(i64, 272000), (try session.state(a)).usage.context_window);
 
     const turn = try session.send(.{ .text = "bg please", .turn_id = "c1" }, null);
     {
@@ -257,7 +257,7 @@ test "turn_started carries the Codex turn ID, the client ID, and the origin of t
     }
 
     _ = try session.run(.{ .text = "usage" }, a, timeout, null);
-    try std.testing.expectEqual(@as(i64, 258400), (try session.info(a)).context_window);
+    try std.testing.expectEqual(@as(i64, 258400), (try session.state(a)).usage.context_window);
 }
 
 test "provider call reaches a short-lived and a shared app-server" {

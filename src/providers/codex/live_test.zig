@@ -184,5 +184,5 @@ test "live codex" {
     const sessions = try provider.listSessions(a, .{ .cwd = dir, .limit = 3 }, null);
     for (sessions) |summary| std.debug.print("session {s} title={s} updated={d}\n", .{ summary.id, summary.title, summary.updated_at_ms });
     const items = try provider.readHistory(a, id, .{ .limit = 6 }, null);
-    for (items) |item| std.debug.print("history {t} {t} turn={s} time={d} text={s}\n", .{ item.kind, item.status, item.turn_id[0..@min(item.turn_id.len, 8)], item.time_ms, item.text[0..@min(item.text.len, 40)] });
+    for (items) |item| std.debug.print("history {t} {t} turn={s} time={d} text={s}\n", .{ item.kind, item.status, item.turn_id[0..@min(item.turn_id.len, 8)], item.started_at_ms, item.text[0..@min(item.text.len, 40)] });
 }

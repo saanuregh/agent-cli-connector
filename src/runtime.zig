@@ -306,6 +306,8 @@ pub const Runtime = struct {
     session_id: std.ArrayList(u8) = .empty,
     info_arena: std.heap.ArenaAllocator,
     info: types.SessionInfo = .{},
+    /// The model's context window in tokens; 0 when unknown.
+    context_window: i64 = 0,
 
     events: std.Deque(*OwnedEvent) = .empty,
     dropped: u64 = 0,
@@ -524,11 +526,11 @@ pub const Runtime = struct {
         }
     }
 
-    /// The context window of the session info; 0 when unknown.
+    /// The session's context window; 0 when unknown.
     pub fn contextWindow(r: *Runtime) i64 {
         r.lock();
         defer r.unlock();
-        return r.info.context_window;
+        return r.context_window;
     }
 
     /// Records a context window the provider learned, without an event.
@@ -538,11 +540,12 @@ pub const Runtime = struct {
         _ = r.reconcileContextWindowLocked(window);
     }
 
-    /// Keeps the info's context window and a usage window in step: a
-    /// reported window becomes the info's, and none reported is the info's.
+    /// Keeps the session's context window and a usage window in step: a
+    /// reported window becomes the session's, and none reported is the
+    /// session's.
     fn reconcileContextWindowLocked(r: *Runtime, reported: i64) i64 {
-        if (reported > 0) r.info.context_window = reported;
-        return r.info.context_window;
+        if (reported > 0) r.context_window = reported;
+        return r.context_window;
     }
 
     /// A snapshot of the session, copied into `a`.
@@ -559,7 +562,11 @@ pub const Runtime = struct {
             .queued_turn_ids = queued,
             .tasks = tasks,
             .pending_requests = try r.pendingRequestsLocked(a),
-            .usage = r.usage,
+            .usage = usage: {
+                var usage = r.usage;
+                if (usage.context_window == 0) usage.context_window = r.context_window;
+                break :usage usage;
+            },
             .info = try clone(types.SessionInfo, a, r.info),
             .background_work = tasks.len > 0 or if (running) |t| !t.origin.isEmpty() else false,
             .seq = r.seq,

@@ -34,6 +34,8 @@ pub fn getState(pi: *PiSession, a: Allocator, timeout_ms: i64, diag: ?*Diagnosti
 pub fn applyState(pi: *PiSession, a: Allocator, state: JsonView, announce: bool, reason: types.SessionIdChangedReason) Allocator.Error!void {
     pi.rt().setSessionId(state.str("sessionId"));
     const model = state.get("model");
+    // The state's model is its entry in Pi's model list.
+    if (model.object() != null) pi.rt().setContextWindow(model.int("contextWindow"));
     pi.lock();
     if (model.object() != null) {
         pi.model_provider = .of(model.str("provider"));
@@ -63,8 +65,6 @@ const StateUpdate = struct {
         const model = state.get("model");
         if (model.object() != null) {
             info.model = try std.fmt.allocPrint(a, "{s}/{s}", .{ model.str("provider"), model.str("id") });
-            // The state's model is its entry in Pi's model list.
-            info.context_window = model.int("contextWindow");
         }
         info.raw = try state.raw(a);
         var tools: std.ArrayList([]const u8) = .empty;
@@ -97,8 +97,8 @@ pub fn loadCommands(pi: *PiSession, a: Allocator) void {
 
 /// Terminal commands Pi runs only in its UI, which send runs through RPC.
 const builtin_commands = [_]types.SlashCommand{
-    .{ .name = "compact", .description = "Compact the conversation", .argument_hint = "[instructions]", .kind = "command", .scope = "builtin" },
-    .{ .name = "autocompact", .description = "Turn automatic compaction on or off", .argument_hint = "[on|off|toggle]", .kind = "command", .scope = "builtin" },
+    .{ .name = "compact", .description = "Compact the conversation", .argument_hint = "[instructions]", .kind = .command, .scope = "builtin" },
+    .{ .name = "autocompact", .description = "Turn automatic compaction on or off", .argument_hint = "[on|off|toggle]", .kind = .command, .scope = "builtin" },
 };
 
 /// Extension commands, prompt templates, skills, and the built-in commands
@@ -114,7 +114,7 @@ fn commands(pi: *PiSession, a: Allocator, diag: ?*Diagnostics) Error![]const typ
             continue;
         }
         const source = command.get("sourceInfo");
-        try out.append(a, .{ .name = command.str("name"), .description = command.str("description"), .kind = command.str("source"), .path = source.str("path"), .scope = decode.commandScope(source.str("scope")) });
+        try out.append(a, .{ .name = command.str("name"), .description = command.str("description"), .kind = std.meta.stringToEnum(types.SlashCommandKind, command.str("source")) orelse .command, .path = source.str("path"), .scope = decode.commandScope(source.str("scope")) });
     }
     // Pi loads extensions again for every session it switches to.
     pi.bridge_loaded.store(loaded, .release);
@@ -225,7 +225,7 @@ fn setModelOn(pi: *PiSession, a: Allocator, model: []const u8, diag: ?*Diagnosti
     pi.model_provider = .of(new_provider);
     pi.model_images = if (data.get("input").v != null) kit.contains(try data.get("input").strings(a), "image") else null;
     pi.unlock();
-    if (data.int("contextWindow") > 0) try pi.setInfoField(false, .context_window, data.int("contextWindow"));
+    pi.rt().setContextWindow(data.int("contextWindow"));
     try pi.setInfoField(true, .model, full);
 }
 

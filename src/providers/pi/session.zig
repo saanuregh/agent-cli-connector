@@ -619,7 +619,7 @@ pub const PiSession = struct {
     pub fn extensionCommand(pi: *PiSession, a: Allocator, in: types.Input) Error!bool {
         const slash = try slashCommand(a, in) orelse return false;
         const info = try pi.rt().sessionInfo(a);
-        for (info.commands) |c| if (eql(c.name, slash.name) and eql(c.kind, "extension")) return true;
+        for (info.commands) |c| if (eql(c.name, slash.name) and c.kind == .extension) return true;
         return false;
     }
 
@@ -1071,7 +1071,7 @@ fn bridgeToolResult(a: Allocator, result: types.ToolResult) Allocator.Error!RawJ
         .text => .{ .type = "text", .text = part.text },
         .image => .{ .type = "image", .data = part.data, .mimeType = part.media_type },
     };
-    return RawJson.encode(a, .{ .content = content, .isError = result.is_error, .structured = result.structured }) catch error.OutOfMemory;
+    return RawJson.encode(a, .{ .content = content, .isError = result.is_error, .structured = result.structured_content }) catch error.OutOfMemory;
 }
 
 /// Splits input "/name args" into its name and arguments.
@@ -1290,7 +1290,7 @@ pub fn start(provider: *Provider, opts: agent.StartOptions, diag: ?*Diagnostics)
     if (pi.opts.no_tools) {
         caps.host_tools = false;
         caps.mcp_servers = false;
-        caps.output_schema = false;
+        caps.turn_output_schema = false;
     }
     var start_opts = opts;
     start_opts.config = pi.cfg;
@@ -1492,7 +1492,7 @@ const BridgeServer = struct {
 };
 
 fn bridgeServer(a: Allocator, server: types.McpServer) Allocator.Error!BridgeServer {
-    var out: BridgeServer = .{ .enabled = server.enabled };
+    var out: BridgeServer = .{ .enabled = if (server.disabled) false else null };
     if (server.resolvedTransport() == .http) {
         out.url = server.url;
         if (server.headers) |headers| if (headers.map.count() > 0) {
@@ -1557,7 +1557,7 @@ test "bridge config lists host tools and MCP servers" {
     defer arena.deinit();
     const a = arena.allocator();
     var servers: std.json.ArrayHashMap(types.McpServer) = .{};
-    try servers.map.put(a, "web", .{ .url = "http://x", .enabled = false, .tool_timeout_ms = 1500 });
+    try servers.map.put(a, "web", .{ .url = "http://x", .disabled = true, .tool_timeout_ms = 1500 });
     try servers.map.put(a, "files", .{ .command = "npx", .args = &.{"files"}, .always_load = true, .enabled_tools = &.{"read"} });
     const tools = [_]types.ToolDef{.{ .name = "lookup", .read_only = true }};
     const config = try bridgeConfig(a, "tok", .{ .tools = &tools, .mcp_servers = servers });

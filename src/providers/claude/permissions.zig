@@ -114,7 +114,7 @@ pub fn handleElicitation(claude: *ClaudeSession, a: Allocator, id: []const u8, r
         .id = id,
         .server = request.str("mcp_server_name"),
         .message = request.str("message"),
-        .mode = kit.firstOf(&.{ request.str("mode"), "form" }),
+        .mode = if (std.mem.eql(u8, request.str("mode"), "url")) .url else .form,
         .schema = try request.get("requested_schema").raw(a),
         .url = request.str("url"),
         .elicitation_id = request.str("elicitation_id"),
