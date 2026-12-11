@@ -498,6 +498,14 @@ pub fn commandScope(scope: []const u8) []const u8 {
 }
 
 /// Describes a failed assistant message beyond its error text.
+/// The message of a turn whose model request failed with `error_message`
+/// and `detail` (see `errorDetail`).
+pub fn failureMessage(a: Allocator, error_message: []const u8, detail: []const u8) Allocator.Error![]const u8 {
+    const message = if (error_message.len > 0) error_message else "the model request failed";
+    if (detail.len == 0) return message;
+    return std.fmt.allocPrint(a, "{s} ({s})", .{ message, detail });
+}
+
 pub fn errorDetail(a: Allocator, message: JsonView) Allocator.Error![]const u8 {
     var parts: std.ArrayList([]const u8) = .empty;
     if (message.str("stopReason").len > 0) try parts.append(a, try std.fmt.allocPrint(a, "stop reason {s}", .{message.str("stopReason")}));

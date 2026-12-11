@@ -44,7 +44,8 @@
 //!     letters, digits, "_", and "-", and names that differ only in "-" and
 //!     "_" collide. always_load maps to Pi's "direct" exposure;
 //!     enabled_tools hides the server's other tools through Pi's
-//!     toolExposure; approved_tools run without asking.
+//!     toolExposure; approved_tools run without asking; oauth is ignored
+//!     with a "config_ignored" notice.
 //!
 //! Behavior worth knowing:
 //!

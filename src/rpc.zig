@@ -101,8 +101,9 @@ pub const SendResult = struct { turn_id: []const u8 };
 pub const WaitParams = struct {
     session: []const u8,
     turn_id: []const u8,
-    /// Zero waits until the turn ends.
-    timeout_ms: i64 = 0,
+    /// Absent waits until the turn ends; zero does not wait, and fails
+    /// with `timeout` at once unless the turn already ended.
+    timeout_ms: ?i64 = null,
 };
 pub const InterruptParams = struct {
     session: []const u8,

@@ -170,6 +170,9 @@ waiting, and `logout()` signs out. The outcome arrives as `auth_updated` on the 
 The same in Zig, Go, Rust, and TypeScript:
 
 - `wait` never interrupts the turn. A timeout ends only the wait.
+- No timeout waits until the turn ends. A zero timeout does not wait: it returns the result of a turn that already
+  ended, else fails with `timeout` at once (Zig `Io.Timeout` of zero duration, Rust `Some(Duration::ZERO)`, TypeScript
+  `{ timeoutMs: 0 }`, Go a context whose deadline passed, which fails with `context.DeadlineExceeded`).
 - `run(input, timeout)` sends and waits; on timeout it interrupts the turn and fails with `timeout`. Go uses the
   context's deadline; Rust and TypeScript take the timeout as an argument (Rust `Option<Duration>`, TypeScript
   `{ timeoutMs }`).
@@ -211,8 +214,10 @@ background task finished), and `joined_turn_id`. A user item the harness stores 
   new one, cut after `at_turn` when set, and leaves the original as it is. The two cannot be combined.
   `Config.new_session_id` asks for the new session's ID where the harness allows it (Claude, a UUID).
 - `Session.fork(opts, at_turn)` forks a live session; `at_turn` is a library or native turn ID. Fields `opts` leaves
-  unset are inherited, and in the bindings the fork also inherits tools and request handlers. Setting `resume_id` or
-  `fork` in `opts` fails with `invalid_params`.
+  unset are inherited, and so are tools and request handlers. Tool definitions come only with the handler that runs
+  them: a Zig fork with its own `tool_handler` has only the tools its config lists. An explicit empty tool list forks
+  without tools (TypeScript `tools: []`, Go `WithTools()`, Rust `.tools([])`). Setting `resume_id` or `fork` in `opts`
+  fails with `invalid_params`.
 - `rewind(turn_id, RewindOptions{ .what })` drops the turn and every later one (`what = conversation`, the default),
   undoes the file changes made since it (`files`, needs `Capabilities.rewind_files`), or both. It returns a
   `RewindResult`: the session ID afterwards, whether it `forked`, the removed item IDs when the harness reports them,
@@ -262,8 +267,12 @@ Codex sends every app-server request without a typed form as a `native_request`.
   requests, and then drops buffered events with a `seq` up to `SessionState.seq`. `state()` is the one live read of a
   session's info and capabilities.
 - **Items.** Besides messages, reasoning, and tool calls, the library emits `plan` items (updated in place beside
-  `plan_updated`), a `compaction` item that starts `in_progress`, and an `error` item for a failed or interrupted
-  turn, live and in `readHistory`, so a reloaded transcript matches a live one. Items have `started_at_ms`,
+  `plan_updated`), a `compaction` item that starts `in_progress`, and an `error` item (ID `error-<turn_id>`) for a
+  failed or interrupted turn. `readHistory` rebuilds it where the stored session records the outcome, so a reloaded
+  transcript matches a live one: Codex from the turn's status; Claude from the interrupt marker Claude Code writes
+  and from an API error answer; Pi from the stop reason (`aborted` or `error`) of the turn's last answer. A failure
+  the harness does not store (such as one Claude Code reports only in its result) has the item only live. A steer
+  that joined a failed turn adds no item of its own. Items have `started_at_ms`,
   `completed_at_ms`, and `usage` when the harness reports them.
 - **Transcript.** `Transcript` (Go `agent.Transcript`, Rust `Transcript`, TypeScript `Transcript`) folds events with
   `apply`, returns `items`, `item(id)`, and items grouped by turn (`byTurn` / `ByTurn` / `by_turn`), and starts from

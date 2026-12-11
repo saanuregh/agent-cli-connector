@@ -178,7 +178,7 @@ pub const Session = struct {
     }
 
     /// Submits input as a turn with ID `in.turn_id`, or a new ID when it is
-    /// empty. Fails with `invalid_params` when the session already knows
+    /// empty. Fails with `invalid_params` when the session already used
     /// that turn ID. When a turn is running, `in.delivery` decides whether
     /// the input is queued, steered into it, or interrupts it.
     pub fn send(s: *Session, in: types.Input, diag: ?*Diagnostics) Error!Turn {
@@ -260,6 +260,9 @@ pub const Session = struct {
     /// `unsupported`. The result, allocated from `a`, has the session ID
     /// afterwards, which changes on some harnesses
     /// (`Capabilities.rewind_changes_session_id`), and the restored files.
+    /// With `what = .both`, files are restored first: when the conversation
+    /// rewind then fails, the files stay restored and the error's `data`
+    /// (in `diag`) lists them as `files_changed`.
     pub fn rewind(s: *Session, turn_id: []const u8, opts: types.RewindOptions, a: Allocator, diag: ?*Diagnostics) Error!types.RewindResult {
         try checkId(turn_id, diag);
         try s.rt.ensureOpen(diag);
@@ -279,8 +282,10 @@ pub const Session = struct {
     /// Copies the conversation into a new, independent session, cut after
     /// turn `at_turn` (a library or native turn ID) when it is not empty.
     /// Unset fields of `opts.config` and unset handlers are taken from this
-    /// session. Fails with `invalid_params` when `opts.config` sets
-    /// `resume_id` or `fork`.
+    /// session. Tool definitions are taken only together with the tool
+    /// handler: a fork with its own `tool_handler` has the tools its config
+    /// lists, possibly none. Fails with `invalid_params` when `opts.config`
+    /// sets `resume_id` or `fork`.
     pub fn fork(s: *Session, opts: StartOptions, at_turn: []const u8, diag: ?*Diagnostics) Error!*Session {
         try checkId(at_turn, diag);
         try s.rt.ensureOpen(diag);

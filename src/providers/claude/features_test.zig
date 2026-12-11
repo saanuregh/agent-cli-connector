@@ -131,6 +131,23 @@ test "rewind files restores files first and reports them; it needs checkpointing
         try std.testing.expect(contains(diag.info.?.message, "no checkpoint for that message"));
         try std.testing.expectEqualStrings("rewind_files_refused", diag.info.?.code);
     }
+    {
+        // Files restored, then the conversation rewind refused: the error
+        // still names the files.
+        var h: Harness = undefined;
+        try h.init(&.{
+            .{ "FAKE_REPLY_rewind_files", "{\"canRewind\":true,\"filesChanged\":[\"a.txt\"]}" },
+            .{ "FAKE_REPLY_rewind_conversation", "{\"rewound\":false,\"reason\":\"in_progress\",\"error\":\"a turn runs\"}" },
+        });
+        defer h.deinit();
+        try h.transcript(session_id, prompt_transcript);
+        const s = try h.start(.{ .provider_options = .of("{\"enable_file_checkpointing\":true}") });
+        defer s.deinit();
+        var diag: agent.Diagnostics = .{};
+        try std.testing.expectError(error.Protocol, s.rewind("p1", .{ .what = .both }, h.arena.allocator(), &diag));
+        try std.testing.expectEqualStrings("in_progress", diag.info.?.code);
+        try std.testing.expectEqualStrings("{\"files_changed\":[\"a.txt\"]}", diag.info.?.data.?.bytes);
+    }
 }
 
 /// A turn cut off while a tool waited: the tool was refused and the turn
@@ -197,6 +214,11 @@ test "a continuation restarts at the resume point and sends Claude Code's resume
     defer s.deinit();
     try std.testing.expect(s.capabilities.continue_turn);
     try std.testing.expectError(error.InvalidParams, s.send(.{ .continuation = true, .text = "no" }, null));
+    // Refused before the CLI restarts.
+    try std.testing.expectError(error.Unsupported, s.send(.{ .continuation = true, .output_schema = .of("{\"type\":\"object\"}") }, null));
+    try std.testing.expectError(error.InvalidParams, s.send(.{ .continuation = true, .provider_options = .of("{\"priority\":7}") }, null));
+    try std.testing.expect(!try h.hasArg("--resume-session-at=a1"));
+    try std.testing.expectEqual(@as(usize, 1), (try h.fileLines("env.txt")).len);
     _ = try s.send(.{ .continuation = true }, null);
     _ = try s.call("sync", null, a, null);
     try std.testing.expect(try h.hasArg("--resume-session-at=a1"));
@@ -324,4 +346,40 @@ test "sign-in that shows no link in time fails with the CLI's stderr" {
     try std.testing.expectError(error.Protocol, h.provider.login(h.arena.allocator(), .{}, &diag));
     try std.testing.expectEqualStrings("login_url_missing", diag.info.?.code);
     try std.testing.expect(contains(diag.info.?.stderr, "starting"));
+}
+
+test "an interrupt of a named turn waits once in all for the cancel and the interrupt" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    var h: Harness = undefined;
+    try h.init(&.{
+        .{ "FAKE_DELAY_cancel_async_message", "3" },
+        .{ "FAKE_REPLY_cancel_async_message", "{\"cancelled\":false}" },
+        .{ "FAKE_SILENT_interrupt", "1" },
+    });
+    defer h.deinit();
+    const s = try h.start(.{});
+    defer s.deinit();
+    const turn = try s.send(.{ .text = "go" }, null);
+    const io = std.testing.io;
+    const began = std.Io.Clock.awake.now(io).toMilliseconds();
+    try std.testing.expectError(error.Timeout, turn.interrupt(null));
+    const waited = std.Io.Clock.awake.now(io).toMilliseconds() - began;
+    try std.testing.expect(waited < agent.providerkit.interrupt_ack_timeout_ms + 1000);
+}
+
+test "a steer the interrupt cancels before it ran ends with prompt_dropped" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const steer_id = "22222222-2222-4222-8222-222222222222";
+    var h: Harness = undefined;
+    try h.init(&.{.{ "FAKE_REPLY_interrupt", "{\"still_queued\":[],\"cancelled\":[\"" ++ steer_id ++ "\"]}" }});
+    defer h.deinit();
+    const a = h.arena.allocator();
+    const s = try h.start(.{});
+    defer s.deinit();
+    _ = try s.send(.{ .text = "go" }, null);
+    const steer = try s.send(.{ .text = "and this", .turn_id = steer_id, .delivery = .steer }, null);
+    try s.interrupt("", null);
+    var diag: agent.Diagnostics = .{};
+    try std.testing.expectError(error.Cancelled, steer.wait(a, test_cli.short_wait, &diag));
+    try std.testing.expectEqualStrings(types.error_code.prompt_dropped, diag.info.?.code);
 }

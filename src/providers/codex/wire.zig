@@ -27,9 +27,8 @@ pub fn checkConfig(a: Allocator, cfg: types.Config, owned: bool, experimental: b
     var ignored: std.ArrayList([]const u8) = .empty;
     if (cfg.tools.len > 0 and !experimental) try ignored.append(a, "tools (dynamic tools need the experimental API)");
     if (cfg.allowed_tools.len > 0) try ignored.append(a, "allowed_tools");
-    if (cfg.mcp_servers) |servers| {
-        for (try providerkit.sortedKeys(a, servers.map.keys())) |key| if (servers.map.get(key).?.always_load) try ignored.append(a, try std.fmt.allocPrint(a, "mcp_servers[{s}].always_load", .{key}));
-    }
+    try ignored.appendSlice(a, try providerkit.mcpServersSetting(a, cfg, "always_load"));
+    try ignored.appendSlice(a, try providerkit.mcpServersSetting(a, cfg, "oauth"));
     if (!owned and cfg.env != null and cfg.env.?.map.count() > 0) try ignored.append(a, "env on a shared app-server");
     if (!owned and cfg.wire_tap) try ignored.append(a, "wire_tap on a shared app-server");
     if (!owned and cfg.command_prefix.len > 0) try ignored.append(a, "command_prefix on a shared app-server");

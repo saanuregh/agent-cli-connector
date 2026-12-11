@@ -6,6 +6,7 @@ const agent = @import("agent");
 const types = agent.types;
 const JsonView = agent.json.JsonView;
 const create = @import("provider.zig").create;
+const history = @import("history.zig");
 
 const testing = std.testing;
 const gpa = testing.allocator;
@@ -235,6 +236,39 @@ test "interrupt gives up after 5 s when Pi does not answer the abort" {
     try testing.expect(waited >= agent.providerkit.interrupt_ack_timeout_ms - 100);
 }
 
+test "interrupt gives up after 5 s in all when Pi does not answer the queue clear" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var f: Fixture = undefined;
+    try f.start(fakePi(run_arm ++
+        \\
+        \\  *'"type":"abort"'*) data=none;;
+        \\  *'"type":"clear_queue"'*) data=none;;
+    ), .{});
+    defer f.deinit();
+    _ = try f.session.send(.{ .text = "go" }, null);
+    (try f.next(.turn_started)).?.destroy();
+    const io = f.threaded.io();
+    const began = std.Io.Clock.awake.now(io).toMilliseconds();
+    try testing.expectError(error.Timeout, f.session.interrupt("", null));
+    const waited = std.Io.Clock.awake.now(io).toMilliseconds() - began;
+    try testing.expect(waited >= agent.providerkit.interrupt_ack_timeout_ms - 100);
+    try testing.expect(waited < agent.providerkit.interrupt_ack_timeout_ms + 1000);
+}
+
+test "MCP server sign-in settings get a config_ignored notice" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var servers: std.json.ArrayHashMap(types.McpServer) = .{};
+    defer servers.deinit(gpa);
+    try servers.map.put(gpa, "docs", .{ .url = "https://docs.invalid/mcp", .oauth = .{ .client_id = "app" } });
+    var f: Fixture = undefined;
+    try f.start(fakePi(control_arm), .{ .mcp_servers = servers });
+    defer f.deinit();
+    const ev = (try f.next(.notice)).?;
+    defer ev.destroy();
+    try testing.expectEqualStrings("config_ignored", ev.event.payload.notice.code);
+    try testing.expect(std.mem.indexOf(u8, ev.event.payload.notice.message, "mcp_servers[docs].oauth") != null);
+}
+
 test "the service tier reaches the bridge before the turn that sets it" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var f: Fixture = undefined;
@@ -415,4 +449,41 @@ test "provider call and listModels run a short-lived Pi with --offline --no-sess
     try testing.expectEqual(@as(usize, 2), models[0].service_tiers.len);
     try testing.expectEqualStrings("flex", models[0].service_tiers[0]);
     try testing.expectEqualStrings("priority", models[0].service_tiers[1]);
+}
+
+test "history ends failed and aborted turns with the live session's error item" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lines = [_][]const u8{
+        \\{"type":"message","id":"u1","parentId":null,"message":{"role":"user","content":"hi"}}
+        ,
+        \\{"type":"message","id":"a1","parentId":"u1","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"overloaded","model":"m"}}
+        ,
+        \\{"type":"message","id":"u2","parentId":"a1","message":{"role":"user","content":"again"}}
+        ,
+        \\{"type":"message","id":"a2","parentId":"u2","message":{"role":"assistant","content":[{"type":"text","text":"par"}],"stopReason":"aborted"}}
+        ,
+        \\{"type":"message","id":"u3","parentId":"a2","message":{"role":"user","content":"ok"}}
+        ,
+        \\{"type":"message","id":"a3","parentId":"u3","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"stopReason":"stop"}}
+        ,
+    };
+    var chain: std.ArrayList(history.Entry) = .empty;
+    for (lines) |line| {
+        const json = JsonView.parseBytes(a, line);
+        try chain.append(a, .{ .json = json, .id = json.str("id"), .parent = null });
+    }
+    const items = try history.historyItems(a, chain.items);
+    try testing.expectEqual(@as(usize, 7), items.len);
+    try testing.expectEqual(types.ItemKind.@"error", items[1].kind);
+    try testing.expectEqualStrings("error-u1", items[1].id);
+    try testing.expectEqualStrings("u1", items[1].turn_id);
+    try testing.expectEqual(types.ItemStatus.failed, items[1].status);
+    try testing.expectEqualStrings("overloaded (stop reason error, model m)", items[1].text);
+    try testing.expectEqualStrings("error-u2", items[4].id);
+    try testing.expectEqualStrings("u2", items[4].turn_id);
+    try testing.expectEqual(types.ItemStatus.cancelled, items[4].status);
+    try testing.expectEqualStrings("turn interrupted", items[4].text);
+    try testing.expectEqual(types.ItemKind.assistant_message, items[6].kind);
 }

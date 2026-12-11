@@ -147,10 +147,6 @@ pub const LiveTasks = struct {
         l.tasks.deinit(gpa);
     }
 
-    pub fn count(l: *const LiveTasks) usize {
-        return l.tasks.items.len;
-    }
-
     /// Records `task` as the latest update of its task, or forgets the task
     /// once it finished.
     pub fn track(l: *LiveTasks, gpa: Allocator, task: types.Task) void {

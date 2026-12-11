@@ -455,7 +455,7 @@ impl Session {
         let params = WaitParams {
             session: self.session_handle(),
             turn_id: turn_id.clone(),
-            timeout_ms: 0,
+            timeout_ms: None,
         };
         let (log, state) = (log.clone(), self.inner.state.clone());
         self.inner.client.shared.runtime.spawn(async move {
@@ -484,11 +484,12 @@ impl Session {
         result
     }
 
-    /// Waits up to `timeout` (`None`: no limit) for the turn `turn_id` to
-    /// end; it never interrupts the turn. A failed or interrupted turn
-    /// returns its result; check `status`. [`Turn::wait`] is the usual way.
+    /// Waits up to `timeout` (`None`: no limit; zero: no wait) for the turn
+    /// `turn_id` to end; it never interrupts the turn. A failed or
+    /// interrupted turn returns its result; check `status`. [`Turn::wait`]
+    /// is the usual way.
     pub async fn wait(&self, turn_id: &str, timeout: Option<Duration>) -> Result<TurnResult> {
-        let timeout_ms = timeout.map_or(0, |d| d.as_millis().clamp(1, i64::MAX as u128) as i64);
+        let timeout_ms = timeout.map(|d| d.as_millis().min(i64::MAX as u128) as i64);
         self.request(
             method::SESSION_WAIT,
             WaitParams {

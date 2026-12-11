@@ -238,8 +238,22 @@ func TestWaitDoesNotInterruptRunDoes(t *testing.T) {
 	if _, err := turn.Wait(short); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("wait with a deadline: %v", err)
 	}
+	// An expired deadline does not wait.
+	expired, cancelExpired := context.WithDeadline(ctx, time.Now())
+	defer cancelExpired()
+	if _, err := sess.Wait(expired, turn.ID()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("session wait with an expired deadline: %v", err)
+	}
 	if res, err := turn.Wait(ctx); err != nil || res.Status != agent.TurnStatusCompleted || res.Text != words {
 		t.Fatalf("result %+v, error %v", res, err)
+	}
+	for range 20 {
+		if res, err := turn.Wait(expired); err != nil || res.Status != agent.TurnStatusCompleted {
+			t.Fatalf("turn wait with an expired deadline after the end: %+v, %v", res, err)
+		}
+	}
+	if res, err := sess.Wait(expired, turn.ID()); err != nil || res.Status != agent.TurnStatusCompleted {
+		t.Fatalf("session wait with an expired deadline after the end: %+v, %v", res, err)
 	}
 
 	started := make(chan string, 1)

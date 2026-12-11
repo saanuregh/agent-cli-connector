@@ -373,9 +373,14 @@ pub fn historyItems(a: Allocator, chain: []const Entry) Allocator.Error![]const 
     // The tool calls awaiting their results, by call ID.
     var tools: std.StringArrayHashMapUnmanaged(usize) = .empty;
     var turn: []const u8 = "";
+    var outcome: Outcome = .{};
     for (chain) |entry| {
-        const start = items.items.len;
         const json = entry.json;
+        if (isUserMessage(json)) {
+            try outcome.end(a, &items, turn);
+            outcome = .{};
+        }
+        const start = items.items.len;
         if (std.meta.stringToEnum(ItemEntry, json.str("type"))) |kind| switch (kind) {
             .compaction, .branch_summary => {
                 cancelPending(&items, &tools);
@@ -392,6 +397,7 @@ pub fn historyItems(a: Allocator, chain: []const Entry) Allocator.Error![]const 
                 // ends them when the run settles.
                 if (role != .toolResult) cancelPending(&items, &tools);
                 if (role == .user) turn = entry.id;
+                if (role == .assistant) try outcome.add(a, message);
                 try appendHistory(a, &items, &tools, entry.id, message);
             },
         };
@@ -401,8 +407,45 @@ pub fn historyItems(a: Allocator, chain: []const Entry) Allocator.Error![]const 
             item.started_at_ms = at;
         }
     }
+    try outcome.end(a, &items, turn);
     return items.toOwnedSlice(a);
 }
+
+fn isUserMessage(json: JsonView) bool {
+    if (!eql(json.str("type"), "message")) return false;
+    const message = json.get("message");
+    return message.object() != null and decode.Role.of(message) == .user;
+}
+
+/// How a turn's last assistant message ended, followed as the live
+/// session follows a run.
+const Outcome = struct {
+    stop: []const u8 = "",
+    error_message: []const u8 = "",
+    error_detail: []const u8 = "",
+
+    fn add(outcome: *Outcome, a: Allocator, message: JsonView) Allocator.Error!void {
+        outcome.stop = message.str("stopReason");
+        if (eql(outcome.stop, "error")) {
+            outcome.error_message = message.str("errorMessage");
+            outcome.error_detail = try decode.errorDetail(a, message);
+        } else if (!eql(outcome.stop, "aborted")) {
+            outcome.error_message = "";
+            outcome.error_detail = "";
+        }
+    }
+
+    /// Adds the `error` item the live session ends turn `turn` with when
+    /// Pi stored it aborted or failed.
+    fn end(outcome: Outcome, a: Allocator, items: *std.ArrayList(types.Item), turn: []const u8) Allocator.Error!void {
+        if (turn.len == 0) return;
+        if (eql(outcome.stop, "aborted")) {
+            try items.append(a, try kit.runtime.errorItem(a, turn, true, kit.runtime.interrupted_message));
+        } else if (outcome.error_message.len > 0 or eql(outcome.stop, "error")) {
+            try items.append(a, try kit.runtime.errorItem(a, turn, false, try decode.failureMessage(a, outcome.error_message, outcome.error_detail)));
+        }
+    }
+};
 
 fn cancelPending(items: *std.ArrayList(types.Item), tools: *std.StringArrayHashMapUnmanaged(usize)) void {
     for (tools.values()) |i| items.items[i].status = .cancelled;

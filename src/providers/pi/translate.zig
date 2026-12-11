@@ -602,11 +602,10 @@ pub const Translator = struct {
         };
         if (aborted) {
             result.status = .interrupted;
-            result.@"error" = .{ .kind = .interrupted, .code = types.error_code.aborted, .message = "turn interrupted" };
+            result.@"error" = .{ .kind = .interrupted, .code = types.error_code.aborted, .message = kit.runtime.interrupted_message };
         } else if (translator.run.error_message.len > 0 or eql(translator.run.stop_reason, "error")) {
             result.status = .failed;
-            var message = kit.firstOf(&.{ translator.run.error_message, "the model request failed" });
-            if (translator.run.error_detail.len > 0) message = try std.fmt.allocPrint(a, "{s} ({s})", .{ message, translator.run.error_detail });
+            const message = try decode.failureMessage(a, translator.run.error_message, translator.run.error_detail);
             result.@"error" = .{ .kind = .turn_failed, .code = types.error_code.@"error", .message = try a.dupe(u8, message) };
         }
         const wanted, const wrapped = pi.takeOutput(current.slice());

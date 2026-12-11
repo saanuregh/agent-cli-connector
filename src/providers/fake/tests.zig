@@ -507,3 +507,20 @@ test "fake provider: provider call and listModels without a session" {
     try std.testing.expectEqualStrings("echo", models[0].id);
     try std.testing.expectEqualStrings("{\"cwd\":\"/w\"}", models[0].raw.?.bytes);
 }
+
+test "fake provider: a turn ID stays in use for the session's lifetime" {
+    const gpa = std.testing.allocator;
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const env: Env = .{ .io = threaded.io(), .gpa = gpa, .environ = .empty };
+    const provider = try create(env, .{});
+    defer provider.deinit();
+    const s = try provider.start(.{}, null);
+    defer s.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    _ = try s.run(.{ .text = "first", .turn_id = "first" }, arena.allocator(), .none, null);
+    // Far more turns than the session keeps results of.
+    for (0..100) |_| _ = try s.run(.{ .text = "next" }, arena.allocator(), .none, null);
+    try std.testing.expectError(error.InvalidParams, s.send(.{ .text = "again", .turn_id = "first" }, null));
+}

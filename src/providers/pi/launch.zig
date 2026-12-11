@@ -94,6 +94,7 @@ fn startSession(pi: *PiSession, diag: ?*Diagnostics) Error!void {
         }
     }
     pi.service_tier = .of(cfg.service_tier);
+    try ignored.appendSlice(a, try kit.mcpServersSetting(a, cfg.*, "oauth"));
     if (try kit.ignoredConfig(a, name, cfg.*, ignored.items, diag)) |notice| runtime.emitPayload(notice, null);
 
     for (cfg.tools) |tool| if (eql(tool.name, decode.output_tool))

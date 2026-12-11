@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"iter"
 	"sync"
 	"time"
@@ -39,7 +40,8 @@ func (s *Session) dropTurnLog(id string) {
 	s.mu.Unlock()
 }
 
-// interruptTimeout bounds the interrupt Run sends after its context ended.
+// interruptTimeout bounds the calls made after a context ended: the
+// interrupt Run sends, and the no-wait call of Session.Wait.
 const interruptTimeout = 10 * time.Second
 
 // Run sends input and waits for its turn to end. A turn that ran returns
@@ -64,9 +66,24 @@ func (s *Session) Run(ctx context.Context, in Input) (*TurnResult, error) {
 // Turn.Wait is the usual way. A turn that ran returns its result without
 // an error, also when it failed or was interrupted; input that never ran
 // returns an error, such as ErrCancelled.
+//
+// A context whose deadline passed does not wait: it returns the result of
+// a turn that already ended, else the context's error.
 func (s *Session) Wait(ctx context.Context, turnID string) (*TurnResult, error) {
+	params := WaitParams{Session: s.handle, TurnID: turnID}
+	call := ctx
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		noWait := int64(0)
+		params.TimeoutMs = &noWait
+		var cancel context.CancelFunc
+		call, cancel = context.WithTimeout(context.WithoutCancel(ctx), interruptTimeout)
+		defer cancel()
+	}
 	var res TurnResult
-	if err := s.client.call(ctx, MethodSessionWait, WaitParams{Session: s.handle, TurnID: turnID}, &res); err != nil {
+	if err := s.client.call(call, MethodSessionWait, params, &res); err != nil {
+		if errors.Is(err, ErrTimeout) && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
 	return &res, nil
@@ -122,6 +139,12 @@ func (t *Turn) await() {
 // interrupted (see TurnResult.Err); input that never ran returns only an
 // error, such as ErrCancelled.
 func (t *Turn) Wait(ctx context.Context) (*TurnResult, error) {
+	// A turn that already ended wins over a context that already ended.
+	select {
+	case <-t.done:
+		return t.result, t.err
+	default:
+	}
 	select {
 	case <-t.done:
 		return t.result, t.err

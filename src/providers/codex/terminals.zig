@@ -27,8 +27,6 @@ const log = std.log.scoped(.agent);
 /// terminals remembered per turn.
 const max_process_turns = 32;
 const max_turn_processes = 32;
-/// Bounds the pages of one listing.
-const max_pages = 20;
 const poll_interval_ms = 5_000;
 const list_timeout_ms = 10_000;
 /// Bounds each terminate call of an interrupted turn's terminals.
@@ -263,10 +261,14 @@ fn listOnce(codex: *CodexSession) void {
     apply(codex, a, rows) catch outOfMemory("updating background terminal tasks");
 }
 
+/// Every background terminal of the thread, following the list's pages to
+/// the end. A cursor Codex gives twice fails the listing, since a partial
+/// one would report the unlisted terminals as ended.
 fn listRows(codex: *CodexSession, a: Allocator, diag: *Diagnostics) Error![]const Row {
     var rows: std.ArrayList(Row) = .empty;
     var params = try codex.threadIdParams(a);
-    for (0..max_pages) |_| {
+    var cursors: std.StringHashMapUnmanaged(void) = .empty;
+    while (true) {
         const response = try codex.threadCall(a, "thread/backgroundTerminals/list", params.value(), list_timeout_ms, diag);
         for (response.get("data").items()) |value| {
             const row = JsonView.of(value);
@@ -276,6 +278,10 @@ fn listRows(codex: *CodexSession, a: Allocator, diag: *Diagnostics) Error![]cons
         }
         const cursor = response.str("nextCursor");
         if (cursor.len == 0) break;
+        if ((try cursors.getOrPut(a, cursor)).found_existing) {
+            log.warn("codex: thread/backgroundTerminals/list gave cursor {s} twice; background terminals are not updated", .{cursor});
+            return errors.fail(diag, .protocol, "codex: thread/backgroundTerminals/list gave cursor {s} twice", .{cursor});
+        }
         try params.str("cursor", cursor);
     }
     return rows.items;

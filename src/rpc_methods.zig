@@ -201,7 +201,7 @@ pub const Job = struct {
             },
             .@"session/wait" => {
                 const p = try job.param(rpc.WaitParams);
-                const timeout: Io.Timeout = if (p.timeout_ms > 0) .{ .duration = .{ .raw = .fromMilliseconds(p.timeout_ms), .clock = .awake } } else .none;
+                const timeout: Io.Timeout = if (p.timeout_ms) |ms| .{ .duration = .{ .raw = .fromMilliseconds(@max(ms, 0)), .clock = .awake } } else .none;
                 job.reply(try sess.wait(p.turn_id, a, timeout, diag));
             },
             .@"session/state" => job.reply(try sess.state(a)),

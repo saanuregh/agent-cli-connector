@@ -30,4 +30,9 @@ func TestForkInheritsTools(t *testing.T) {
 	if o.handlers.UserInput == nil || o.handlers.Permission == nil || o.handlers.Native == nil {
 		t.Fatalf("handlers %+v", o.handlers)
 	}
+
+	// WithTools() with no tools forks without this session's tools.
+	if o = parent.forkOptions(collectOptions([]SessionOption{WithTools()})); len(o.tools) != 0 {
+		t.Fatalf("tools %+v", o.tools)
+	}
 }

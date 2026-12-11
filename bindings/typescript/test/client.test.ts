@@ -205,9 +205,14 @@ for (const transport of ["native", "agentd"] as const) {
       const turn = await session.send(words);
       await assert.rejects(turn.wait({ timeoutMs: 30 }), (err: unknown) => err instanceof AgentError && err.kind === "timeout");
       await assert.rejects(session.wait(turn.id, { timeoutMs: 30 }), (err: unknown) => err instanceof AgentError && err.kind === "timeout");
+      // Zero does not wait.
+      const began = Date.now();
+      await assert.rejects(turn.wait({ timeoutMs: 0 }), (err: unknown) => err instanceof AgentError && err.kind === "timeout");
+      assert.ok(Date.now() - began < 200);
       const done = await turn.wait();
       assert.equal(done.status, "completed");
       assert.equal(done.text, words);
+      assert.equal((await turn.wait({ timeoutMs: 0 })).status, "completed");
 
       const startedTurns: string[] = [];
       const unsubscribe = session.subscribe((ev) => void (ev.type === "turn_started" && startedTurns.push(ev.turn_id ?? "")));

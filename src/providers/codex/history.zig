@@ -222,6 +222,12 @@ pub fn readHistory(ptr: *anyopaque, a: Allocator, session_id: []const u8, opts: 
             endStoppedItem(&item, turn.str("status"));
             try out.append(a, item);
         }
+        if (try turnErrorItem(a, turn)) |item| {
+            var error_item = item;
+            error_item.parent_id = parent;
+            error_item.subagent_id = opts.subagent_id;
+            try out.append(a, error_item);
+        }
     }
     return providerkit.lastPage(types.Item, out.items, opts.limit, opts.offset);
 }
@@ -230,6 +236,18 @@ pub fn readHistory(ptr: *anyopaque, a: Allocator, session_id: []const u8, opts: 
 /// cannot read before the first user message.
 fn isUnmaterialized(info: types.ErrorInfo) bool {
     return std.mem.indexOf(u8, session.protocolMessage(info), "is not materialized yet") != null;
+}
+
+/// The `error` item the live session ends an interrupted or failed turn
+/// with, or null for another turn. A stored turn does not tell whether
+/// its prompt was dropped, so an interrupted one has the plain message.
+fn turnErrorItem(a: Allocator, turn: JsonView) Allocator.Error!?types.Item {
+    const status = turn.str("status");
+    if (eql(status, "interrupted")) return try providerkit.runtime.errorItem(a, turn.str("id"), true, providerkit.runtime.interrupted_message);
+    if (!eql(status, "failed")) return null;
+    const err = turn.get("error");
+    const message = if (err.isNull()) "turn failed" else decode.errorMessage(a, err);
+    return try providerkit.runtime.errorItem(a, turn.str("id"), false, message);
 }
 
 /// Ends an item that an interrupted or failed turn left in progress, as

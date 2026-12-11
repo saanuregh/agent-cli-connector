@@ -128,11 +128,11 @@ pub fn of(ptr: *anyopaque) *Provider {
 fn deinit(ptr: *anyopaque) void {
     const provider = of(ptr);
     provider.events.close();
+    // Stopped first: its reader runs the sign-in listener, which uses the
+    // sign-in state login.deinit frees.
+    if (provider.shared) |client| client.close();
     login.deinit(provider);
-    if (provider.shared) |client| {
-        client.close();
-        client.release();
-    }
+    if (provider.shared) |client| client.release();
     provider.events.deinit();
     provider.arena.deinit();
     provider.env.gpa.destroy(provider);
@@ -248,11 +248,14 @@ fn check(ptr: *anyopaque, a: Allocator, _: ?*Diagnostics) Error!types.ProviderSt
 /// page's data.
 fn listPages(client: *Client, a: Allocator, method: []const u8, params: *ObjectBuilder, diag: ?*Diagnostics) Error![]const Value {
     var out: std.ArrayList(Value) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
     while (true) {
         const response = try client.callJson(a, method, params.value(), .{}, diag);
         try out.appendSlice(a, response.get("data").items());
         const cursor = response.str("nextCursor");
         if (cursor.len == 0) return out.items;
+        // A cursor Codex already returned would page forever.
+        if ((try seen.getOrPut(a, cursor)).found_existing) return errors.fail(diag, .protocol, "codex: {s} repeated the page cursor {s}", .{ method, cursor });
         try params.str("cursor", cursor);
     }
 }

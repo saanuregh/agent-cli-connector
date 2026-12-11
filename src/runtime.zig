@@ -200,6 +200,21 @@ pub const TurnOptions = struct {
 
 const recent_turns = 64;
 
+const IdContext = struct {
+    pub fn hash(_: IdContext, k: Id) u32 {
+        return @truncate(std.hash.Wyhash.hash(0, k.slice()));
+    }
+    pub fn eql(_: IdContext, x: Id, y: Id, _: usize) bool {
+        return std.mem.eql(u8, x.slice(), y.slice());
+    }
+};
+
+/// An insertion-ordered map keyed by inline identifiers, so keys need no
+/// allocation.
+pub fn IdMap(comptime V: type) type {
+    return std.ArrayHashMapUnmanaged(Id, V, IdContext, true);
+}
+
 /// Stack size for the threads of an `Io.Threaded` the library creates
 /// itself (the C ABI). Zig's 16 MiB default reserves far more address space
 /// than the library's tasks use.
@@ -323,6 +338,9 @@ pub const Runtime = struct {
 
     turns: std.ArrayList(*TurnState) = .empty,
     recent: std.ArrayList(*TurnState) = .empty,
+    /// The IDs of turns that left `recent`, so a turn ID stays in use for
+    /// the session's lifetime.
+    retired_ids: IdMap(void) = .empty,
     pending: std.ArrayList(*Pending) = .empty,
     early_withdrawn: std.ArrayList(Id) = .empty,
 
@@ -397,6 +415,7 @@ pub const Runtime = struct {
         r.turns.deinit(gpa);
         for (r.recent.items) |t| t.destroy(gpa);
         r.recent.deinit(gpa);
+        r.retired_ids.deinit(gpa);
         for (r.pending.items) |p| destroyPending(gpa, p);
         r.pending.deinit(gpa);
         for (r.inputs.items) |q| destroyQueued(gpa, q);
@@ -869,11 +888,11 @@ pub const Runtime = struct {
         return if (r.turns.items.len > 0) r.turns.items[0].id else .{};
     }
 
-    /// Whether turn `id` is unfinished or among the recently finished.
+    /// Whether the session ever used turn ID `id`.
     pub fn knowsTurn(r: *Runtime, id: []const u8) bool {
         r.lock();
         defer r.unlock();
-        return r.findTurn(id) != null or r.findRecent(id) != null;
+        return r.findTurn(id) != null or r.findRecent(id) != null or r.retired_ids.contains(.of(id));
     }
 
     pub fn hasTurn(r: *Runtime, id: []const u8) bool {
@@ -940,7 +959,9 @@ pub const Runtime = struct {
         if (state) |t| {
             if (!t.submitted.eql(t.id.slice())) res.native_turn_id = t.id.slice();
             res.turn_id = t.submitted.slice();
-            if (res.status != .completed) r.errorItemLocked(t, res);
+            // A turn that joined another shares its failure, whose error
+            // item the joined turn carries.
+            if (res.status != .completed and t.follows.isEmpty()) r.errorItemLocked(t, res);
             if (res.items.len == 0) res.items = t.items.items;
             if (res.duration_ms == 0) res.duration_ms = r.env.nowMs() - t.started_ms;
         }
@@ -970,14 +991,9 @@ pub const Runtime = struct {
     /// Delivers the `error` item of turn `t`, which ended with `res`, and
     /// adds it to the turn's items.
     fn errorItemLocked(r: *Runtime, t: *TurnState, res: TurnResult) void {
-        var id_buf: [Id.capacity + 6]u8 = undefined;
-        const item: types.Item = .{
-            .id = std.fmt.bufPrint(&id_buf, "error-{s}", .{t.submitted.slice()}) catch unreachable,
-            .kind = .@"error",
-            .status = if (res.status == .interrupted) .cancelled else .failed,
-            .text = if (res.@"error") |e| e.message else "",
-            .turn_id = t.submitted.slice(),
-        };
+        var id_buf: [Id.capacity + error_item_prefix.len]u8 = undefined;
+        var fixed: std.heap.FixedBufferAllocator = .init(&id_buf);
+        const item = errorItem(fixed.allocator(), t.submitted.slice(), res.status == .interrupted, if (res.@"error") |e| e.message else "") catch unreachable;
         collectItem(t, item);
         var ev: Event = .{ .turn_id = t.submitted.slice(), .payload = .{ .item_completed = .{ .item = item } } };
         r.stampLocked(&ev);
@@ -1121,8 +1137,21 @@ pub const Runtime = struct {
 
     fn rememberLocked(r: *Runtime, t: *TurnState) void {
         t.live.deinit(r.env.gpa);
-        r.recent.append(r.env.gpa, t) catch return t.destroy(r.env.gpa);
-        if (r.recent.items.len > recent_turns) r.recent.orderedRemove(0).destroy(r.env.gpa);
+        r.recent.append(r.env.gpa, t) catch {
+            r.retireLocked(t);
+            return t.destroy(r.env.gpa);
+        };
+        if (r.recent.items.len > recent_turns) {
+            const old = r.recent.orderedRemove(0);
+            r.retireLocked(old);
+            old.destroy(r.env.gpa);
+        }
+    }
+
+    /// Keeps the IDs of turn `t`, which is about to be freed, in use.
+    fn retireLocked(r: *Runtime, t: *const TurnState) void {
+        for ([_]Id{ t.submitted, t.id }) |id| if (!id.isEmpty()) r.retired_ids.put(r.env.gpa, id, {}) catch
+            log.err("out of memory: turn ID {s} can be used again", .{id.slice()});
     }
 
     /// Waits for turn `id` to end and copies its result into `a`. A turn
@@ -1792,12 +1821,30 @@ pub const Runtime = struct {
 };
 
 /// Fills the error of a failed or interrupted result that has none.
+const error_item_prefix = "error-";
+
+/// The message of an interrupted turn whose harness gives none.
+pub const interrupted_message = "turn interrupted";
+
+/// The `error` item that ends turn `turn_id`, which was interrupted or
+/// failed with `message`. The runtime emits it live as the turn ends;
+/// history readers rebuild it from stored transcripts, so both match.
+pub fn errorItem(a: Allocator, turn_id: []const u8, interrupted: bool, message: []const u8) Allocator.Error!types.Item {
+    return .{
+        .id = try std.mem.concat(a, u8, &.{ error_item_prefix, turn_id }),
+        .kind = .@"error",
+        .status = if (interrupted) .cancelled else .failed,
+        .text = message,
+        .turn_id = turn_id,
+    };
+}
+
 fn normalizeResult(res: *TurnResult) void {
     if (res.status == .completed or res.@"error" != null) return;
     res.@"error" = .{
         .kind = if (res.status == .interrupted) .interrupted else .turn_failed,
         .code = res.stop_reason,
-        .message = if (res.status == .interrupted) "turn interrupted" else "turn failed",
+        .message = if (res.status == .interrupted) interrupted_message else "turn failed",
     };
 }
 

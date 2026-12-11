@@ -64,156 +64,25 @@ pub fn mediaType(path: []const u8) []const u8 {
 /// fails with `timeout` (`Session.interrupt`).
 pub const interrupt_ack_timeout_ms = 5_000;
 
-/// Fails with `invalid_params` unless `cfg` names at most one stored
-/// session: `resume_id` or `fork`, with `fork.id` set.
-pub fn checkResume(cfg: types.Config, diag: ?*errors.Diagnostics) errors.Error!void {
-    const f = cfg.fork orelse return;
-    if (cfg.resume_id.len > 0) return errors.fail(diag, .invalid_params, "config.resume_id and config.fork cannot both be set", .{});
-    _ = f;
-}
-
-/// Fails unless `cfg.fork` names the session to copy. An empty `fork.id`
-/// means "the session the provider picks", which only Claude's `continue`
-/// option supports; every other provider calls this.
-pub fn requireForkId(cfg: types.Config, diag: ?*errors.Diagnostics) errors.Error!void {
-    if (cfg.fork) |f| if (f.id.len == 0) return errors.fail(diag, .invalid_params, "config.fork.id is empty", .{});
-}
-
-/// Fails unless a continuation (`Input.continuation`) is valid: no text or
-/// parts, queue delivery (`invalid_params`), and a harness with
-/// `continue_turn` (`unsupported`).
-pub fn checkContinuation(in: types.Input, capabilities: types.Capabilities, harness: []const u8, diag: ?*errors.Diagnostics) errors.Error!void {
-    if (!in.continuation) return;
-    if (in.text.len > 0 or in.parts.len > 0) return errors.fail(diag, .invalid_params, "a continuation has no text or parts", .{});
-    if (in.delivery != .queue) return errors.fail(diag, .invalid_params, "a continuation needs queue delivery", .{});
-    if (!capabilities.continue_turn) return errors.unsupported(diag, harness, "continue_turn");
-}
-
-/// Whether the session's title or first or last prompt contains `query`,
-/// ignoring case (`ListSessionsOptions.query`). An empty query matches
-/// every session.
-pub fn matchesQuery(summary: types.SessionSummary, query: []const u8) bool {
-    if (query.len == 0) return true;
-    for ([_][]const u8{ summary.title, summary.first_prompt, summary.last_prompt }) |text| {
-        if (std.ascii.findIgnoreCase(text, query) != null) return true;
-    }
-    return false;
-}
-
-test matchesQuery {
-    const summary: types.SessionSummary = .{ .id = "parser-1", .title = "Fix Bug", .first_prompt = "look at the PARSER", .last_prompt = "ship it", .cwd = "/src/lexer" };
-    try std.testing.expect(matchesQuery(summary, ""));
-    try std.testing.expect(matchesQuery(summary, "fix bug"));
-    try std.testing.expect(matchesQuery(summary, "parser"));
-    try std.testing.expect(matchesQuery(summary, "SHIP"));
-    try std.testing.expect(!matchesQuery(summary, "lexer"));
-    try std.testing.expect(!matchesQuery(summary, "parser-1"));
-    try std.testing.expect(!matchesQuery(.{}, "x"));
-}
-
-test checkContinuation {
-    const caps: types.Capabilities = .{ .continue_turn = true };
-    try checkContinuation(.{ .text = "hi" }, .{}, "h", null);
-    try checkContinuation(.{ .continuation = true }, caps, "h", null);
-    try std.testing.expectError(error.InvalidParams, checkContinuation(.{ .continuation = true, .text = "hi" }, caps, "h", null));
-    try std.testing.expectError(error.InvalidParams, checkContinuation(.{ .continuation = true, .delivery = .steer }, caps, "h", null));
-    try std.testing.expectError(error.Unsupported, checkContinuation(.{ .continuation = true }, .{}, "h", null));
-}
-
-/// The stored session `cfg` continues or copies; empty for a new session.
-pub fn storedSessionId(cfg: types.Config) []const u8 {
-    return if (cfg.fork) |f| f.id else cfg.resume_id;
-}
-
-/// The native turn a fork is cut after; empty keeps the whole history.
-pub fn forkAtTurn(cfg: types.Config) []const u8 {
-    return if (cfg.fork) |f| f.at_turn else "";
-}
-
-/// `declared` with the method flags taken from the vtables, so they cannot
-/// disagree with what the methods do. Without `provider`, the
-/// provider-level flags stay as declared.
-pub fn deriveCapabilities(declared: types.Capabilities, sessions: *const SessionVTable, provider: ?*const ProviderVTable) types.Capabilities {
-    var c = declared;
-    c.set_model = sessions.set_model != null;
-    c.set_effort = sessions.set_effort != null;
-    c.set_title = sessions.set_title != null;
-    c.compact = sessions.compact != null;
-    c.rewind = sessions.rewind != null;
-    c.stop_task = sessions.stop_task != null;
-    c.fork = sessions.fork != null;
-    c.set_permission_mode = sessions.set_permission_mode != null;
-    c.set_goal = sessions.set_goal != null;
-    c.rate_limits = sessions.rate_limits != null;
-    c.call = sessions.call != null;
-    if (provider) |p| {
-        c.check = p.check != null;
-        c.list_models = p.list_models != null;
-        c.list_sessions = p.list_sessions != null;
-        c.read_history = p.read_history != null;
-        c.delete_session = p.delete_session != null;
-        c.list_subagents = p.list_subagents != null;
-        c.archive_session = p.set_session_archived != null;
-        c.login = p.login != null;
-        c.provider_call = p.call != null;
-        // One flag for both methods: set when either reaches the harness.
-        c.rate_limits = c.rate_limits or p.rate_limits != null;
-    }
-    return c;
-}
-
-/// `cfg` with unset fields taken from the live session and then from the
-/// session's original config, for forks.
-pub fn inheritConfig(cfg: types.Config, base: types.Config, live: types.SessionInfo) types.Config {
-    var out = cfg;
-    out.cwd = firstOf(&.{ cfg.cwd, base.cwd, live.cwd });
-    out.model = firstOf(&.{ cfg.model, live.model, base.model });
-    out.effort = firstOf(&.{ cfg.effort, live.effort, base.effort });
-    out.permission_mode = firstOf(&.{ cfg.permission_mode, live.permission_mode, base.permission_mode });
-    out.system_prompt = firstOf(&.{ cfg.system_prompt, base.system_prompt });
-    out.append_system_prompt = firstOf(&.{ cfg.append_system_prompt, base.append_system_prompt });
-    if (cfg.output_schema == null) out.output_schema = base.output_schema;
-    out.ephemeral = cfg.ephemeral or base.ephemeral;
-    if (cfg.mcp_servers == null) out.mcp_servers = base.mcp_servers;
-    if (cfg.tools.len == 0) out.tools = base.tools;
-    if (cfg.allowed_tools.len == 0) out.allowed_tools = base.allowed_tools;
-    if (cfg.disallowed_tools.len == 0) out.disallowed_tools = base.disallowed_tools;
-    if (cfg.additional_directories.len == 0) out.additional_directories = base.additional_directories;
-    if (cfg.env == null) out.env = base.env;
-    if (cfg.unset_env.len == 0) out.unset_env = base.unset_env;
-    if (cfg.command_prefix.len == 0) out.command_prefix = base.command_prefix;
-    if (cfg.event_buffer_limit == 0) out.event_buffer_limit = base.event_buffer_limit;
-    out.wire_tap = cfg.wire_tap or base.wire_tap;
-    out.include_raw = cfg.include_raw or base.include_raw;
-    if (cfg.provider_options == null) out.provider_options = base.provider_options;
-    return out;
-}
+/// Config, capability, and fork helpers (provider_config.zig).
+const provider_config = @import("provider_config.zig");
+pub const checkResume = provider_config.checkResume;
+pub const requireForkId = provider_config.requireForkId;
+pub const checkContinuation = provider_config.checkContinuation;
+pub const matchesQuery = provider_config.matchesQuery;
+pub const storedSessionId = provider_config.storedSessionId;
+pub const forkAtTurn = provider_config.forkAtTurn;
+pub const deriveCapabilities = provider_config.deriveCapabilities;
+pub const keepsToolHandler = provider_config.keepsToolHandler;
+pub const inheritConfig = provider_config.inheritConfig;
+pub const ignoredConfig = provider_config.ignoredConfig;
+pub const mcpServersSetting = provider_config.mcpServersSetting;
+pub const checkPermissionMode = provider_config.checkPermissionMode;
 
 /// The first non-empty string.
 pub fn firstOf(list: []const []const u8) []const u8 {
     for (list) |s| if (s.len > 0) return s;
     return "";
-}
-
-/// For config fields the harness ignores: fails when `cfg.strict` is set,
-/// otherwise returns the `config_ignored` notice to emit after
-/// `session_started` (null when nothing is ignored).
-pub fn ignoredConfig(a: Allocator, provider: []const u8, cfg: types.Config, ignored: []const []const u8, diag: ?*Diagnostics) errors.Error!?types.Event.Payload {
-    if (ignored.len == 0) return null;
-    const list = try std.mem.join(a, ", ", ignored);
-    if (cfg.strict) return errors.fail(diag, .unsupported, "{s}: {s} not supported (config.strict is set)", .{ provider, list });
-    return .{ .notice = .{
-        .level = .warning,
-        .code = "config_ignored",
-        .message = try std.fmt.allocPrint(a, "{s} ignores {s}", .{ provider, list }),
-    } };
-}
-
-/// Fails unless `mode` is empty or one of `supported`.
-pub fn checkPermissionMode(provider: []const u8, mode: []const u8, supported: []const []const u8, diag: ?*Diagnostics) errors.Error!void {
-    if (mode.len == 0) return;
-    for (supported) |s| if (std.mem.eql(u8, s, mode)) return;
-    return errors.fail(diag, .unsupported, "{s}: permission mode {s} is not supported", .{ provider, mode });
 }
 
 /// Runs `<exe> --version` and reports the installation. Harness problems
@@ -435,20 +304,7 @@ fn stringLessThan(_: void, x: []const u8, y: []const u8) bool {
     return std.mem.lessThan(u8, x, y);
 }
 
-const IdContext = struct {
-    pub fn hash(_: IdContext, k: Id) u32 {
-        return @truncate(std.hash.Wyhash.hash(0, k.slice()));
-    }
-    pub fn eql(_: IdContext, x: Id, y: Id, _: usize) bool {
-        return std.mem.eql(u8, x.slice(), y.slice());
-    }
-};
-
-/// An insertion-ordered map keyed by inline identifiers, so keys need no
-/// allocation.
-pub fn IdMap(comptime V: type) type {
-    return std.ArrayHashMapUnmanaged(Id, V, IdContext, true);
-}
+pub const IdMap = runtime.IdMap;
 
 pub const contains = runtime.contains;
 pub const containsId = runtime.containsId;
@@ -664,4 +520,8 @@ test planText {
     const text = try planText(a, &.{ .{ .text = "a", .status = .completed }, .{ .text = "b", .status = .in_progress }, .{ .text = "c" } });
     defer a.free(text);
     try std.testing.expectEqualStrings("- [x] a\n- [-] b\n- [ ] c", text);
+}
+
+test {
+    _ = provider_config;
 }

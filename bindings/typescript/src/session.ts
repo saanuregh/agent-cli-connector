@@ -29,7 +29,10 @@ export interface SessionOptions extends Omit<Config, "tools">, RequestHandlers {
 }
 
 export interface WaitOptions {
-  /** Gives up after this many milliseconds with an AgentError of kind "timeout". */
+  /**
+   * Gives up after this many milliseconds with an AgentError of kind
+   * "timeout". Unset waits until the turn ends; 0 does not wait.
+   */
   timeoutMs?: number;
 }
 
@@ -154,7 +157,7 @@ export class Session extends SessionMethods {
   /**
    * Forks the conversation into a new session, cut after turn `atTurn` (a
    * library or native turn ID) when given. Tools and request handlers the
-   * options leave unset are this session's.
+   * options leave unset are this session's; `tools: []` forks without tools.
    */
   fork(options: SessionOptions = {}, atTurn?: string): Promise<Session> {
     const inherited: SessionOptions = { ...options };

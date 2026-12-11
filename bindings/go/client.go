@@ -202,7 +202,9 @@ func (c *Client) Close() error {
 type SessionOption func(*sessionOptions)
 
 type sessionOptions struct {
-	tools    []Tool
+	tools []Tool
+	// toolsSet is true once WithTools was given, even with no tools.
+	toolsSet bool
 	handlers Handlers
 }
 
@@ -215,9 +217,13 @@ func collectOptions(opts []SessionOption) sessionOptions {
 }
 
 // WithTools registers host tools for the session. Their definitions are
-// added to Config.Tools.
+// added to Config.Tools. For Fork, WithTools() with no tools starts the
+// fork without this session's tools.
 func WithTools(tools ...Tool) SessionOption {
-	return func(o *sessionOptions) { o.tools = append(o.tools, tools...) }
+	return func(o *sessionOptions) {
+		o.tools = append(o.tools, tools...)
+		o.toolsSet = true
+	}
 }
 
 // WithHandlers answers requests with callbacks. The requests are still

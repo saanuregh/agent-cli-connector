@@ -686,6 +686,8 @@ pub const RewindResult = struct {
     /// Transcript items the rewind dropped.
     removed_item_ids: []const []const u8 = &.{},
     /// Files the rewind restored, when `RewindOptions.what` includes files.
+    /// When files were restored and the conversation rewind then failed,
+    /// the error's `data` lists them as `files_changed` instead.
     files_changed: []const []const u8 = &.{},
 };
 

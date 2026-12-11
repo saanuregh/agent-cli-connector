@@ -747,7 +747,7 @@ pub struct WaitParams {
     pub session: String,
     pub turn_id: String,
     #[serde(skip_serializing_if = "is_default")]
-    pub timeout_ms: i64,
+    pub timeout_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

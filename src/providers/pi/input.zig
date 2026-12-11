@@ -3,6 +3,7 @@
 //! commands.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Io = std.Io;
 const agent = @import("agent");
 const types = agent.types;
 const errors = agent.providerkit.errors;
@@ -265,7 +266,7 @@ pub fn interruptTurn(pi: *PiSession, want: []const u8, diag: ?*Diagnostics) Erro
         // that compaction; otherwise Pi ignores it. Either way the
         // record stays pending, and prompt sends the abort again once Pi
         // reports the run started.
-        if (pi.compacting.load(.acquire)) _ = try pi.command(a, "abort", .{}, diag);
+        if (pi.compacting.load(.acquire)) _ = try pi.commandTimeout(a, "abort", .{}, kit.interrupt_ack_timeout_ms, diag);
         return;
     }
     // Pi's abort waits for the run to stop, and a tool call waiting on a
@@ -275,9 +276,11 @@ pub fn interruptTurn(pi: *PiSession, want: []const u8, diag: ?*Diagnostics) Erro
         .user_input_request => |request| answerInterrupted(pi, request.id, .{ .user_input = .{ .cancelled = true } }),
         else => {},
     };
+    // The queue clear and the abort share one bound.
+    const deadline = Io.Clock.awake.now(pi.io).toMilliseconds() + kit.interrupt_ack_timeout_ms;
     var clear_diag: Diagnostics = .{};
     var clear_error: ?types.ErrorInfo = null;
-    if (pi.command(a, "clear_queue", .{}, &clear_diag)) |cleared| {
+    if (pi.commandTimeout(a, "clear_queue", .{}, kit.interrupt_ack_timeout_ms, &clear_diag)) |cleared| {
         // Steers Pi had queued are gone; their echoes never arrive.
         for (try cleared.get("steering").strings(a)) |text| {
             const echo = try pi.takeEcho(a, text);
@@ -285,6 +288,9 @@ pub fn interruptTurn(pi: *PiSession, want: []const u8, diag: ?*Diagnostics) Erro
         }
         pi.clearEchoes();
     } else |e| {
+        // Pi does not answer; the interrupt stays requested, as after an
+        // abort that timed out.
+        if (e == error.Timeout) return errors.failWith(diag, Diagnostics.of(&clear_diag, e));
         const info = Diagnostics.of(&clear_diag, e);
         // Older Pi versions lack the command.
         if (std.mem.indexOf(u8, info.message, "Unknown command") == null) clear_error = try agent.providerkit.clone(types.ErrorInfo, a, info);
@@ -306,7 +312,8 @@ pub fn interruptTurn(pi: *PiSession, want: []const u8, diag: ?*Diagnostics) Erro
         }
     };
     var abort_reply: AbortReply = .{ .pi = pi, .id = current };
-    _ = pi.callOrdered(a, pi.newRequestId(), "abort", .{}, .{ .context = &abort_reply, .function = AbortReply.onReply }, kit.interrupt_ack_timeout_ms, diag) catch |e| {
+    const remaining = @max(1, deadline - Io.Clock.awake.now(pi.io).toMilliseconds());
+    _ = pi.callOrdered(a, pi.newRequestId(), "abort", .{}, .{ .context = &abort_reply, .function = AbortReply.onReply }, remaining, diag) catch |e| {
         // Past the timeout Pi may still act on the abort.
         if (e != error.Timeout) runtime.clearInterrupt(current.slice());
         return e;

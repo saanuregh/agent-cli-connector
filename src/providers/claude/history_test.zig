@@ -140,3 +140,40 @@ test "subagents that handed back or finished are completed; workflow members kee
     } else return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("w1", member.id);
 }
+
+/// A turn that failed with an API error, and one the user interrupted
+/// during a tool call, which Claude Code marks twice.
+const failed_transcript =
+    \\{"type":"user","uuid":"u1","parentUuid":null,"cwd":"/work/project","timestamp":"2026-01-01T00:00:00.000Z","message":{"role":"user","content":"first"}}
+    \\{"type":"assistant","uuid":"a1","parentUuid":"u1","isApiErrorMessage":true,"timestamp":"2026-01-01T00:00:01.000Z","message":{"id":"m1","model":"<synthetic>","content":[{"type":"text","text":"API Error: 529 overloaded"}]}}
+    \\{"type":"user","uuid":"u2","parentUuid":"a1","timestamp":"2026-01-01T00:00:02.000Z","message":{"role":"user","content":"second"}}
+    \\{"type":"assistant","uuid":"a2","parentUuid":"u2","timestamp":"2026-01-01T00:00:03.000Z","message":{"id":"m2","model":"m","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"sleep 9"}}]}}
+    \\{"type":"user","uuid":"r1","parentUuid":"a2","timestamp":"2026-01-01T00:00:04.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"The user doesn't want to proceed with this tool use.","is_error":true}]}}
+    \\{"type":"user","uuid":"i1","parentUuid":"r1","timestamp":"2026-01-01T00:00:05.000Z","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user for tool use]"}]}}
+    \\{"type":"user","uuid":"i2","parentUuid":"i1","timestamp":"2026-01-01T00:00:06.000Z","message":{"role":"user","content":"[Request interrupted by user]"}}
+    \\
+;
+
+test "history ends failed and interrupted turns with the live session's error item" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = try Store.init(&tmp, a, failed_transcript);
+    defer store.provider.deinit();
+
+    const items = try store.provider.readHistory(a, session_id, .{ .cwd = cwd }, null);
+    var errors: std.ArrayList(types.Item) = .empty;
+    for (items) |item| if (item.kind == .@"error") try errors.append(a, item);
+    try std.testing.expectEqual(@as(usize, 2), errors.items.len);
+    try std.testing.expectEqualStrings("error-u1", errors.items[0].id);
+    try std.testing.expectEqualStrings("u1", errors.items[0].turn_id);
+    try std.testing.expectEqual(types.ItemStatus.failed, errors.items[0].status);
+    try std.testing.expectEqualStrings("API Error: 529 overloaded", errors.items[0].text);
+    try std.testing.expectEqualStrings("error-u2", errors.items[1].id);
+    try std.testing.expectEqualStrings("u2", errors.items[1].turn_id);
+    try std.testing.expectEqual(types.ItemStatus.cancelled, errors.items[1].status);
+    try std.testing.expectEqualStrings("turn interrupted", errors.items[1].text);
+    try std.testing.expectEqual(types.ItemKind.@"error", items[items.len - 1].kind);
+}

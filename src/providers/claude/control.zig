@@ -436,7 +436,7 @@ pub fn call(s: *Session, method: []const u8, params: ?RawJson, a: Allocator, dia
     const fields = JsonView.parseBytes(a, if (params) |p| p.bytes else "{}");
     switch (native) {
         .rewind => return try RawJson.encode(a, try rewind_mod.rewindTurn(claude, a, fields.str("turn_id"), diag)),
-        .interrupt => return RawJson.of(try session_mod.interruptWithOptions(claude, a, "", fields.flag("cancel_queued"), diag)),
+        .interrupt => return RawJson.of(try session_mod.interruptWithOptions(claude, a, "", fields.flag("cancel_queued"), kit.interrupt_ack_timeout_ms, diag)),
         .cancel_async_message => {
             const cancelled = try session_mod.cancelQueuedMessage(claude, a, fields.str("message_uuid"), diag);
             return RawJson.of(if (cancelled) "{\"cancelled\":true}" else "{\"cancelled\":false}");

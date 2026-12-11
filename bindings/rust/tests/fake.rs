@@ -424,11 +424,20 @@ async fn wait_does_not_interrupt_run_does() {
         session.wait(&turn.id, short).await.unwrap_err().kind(),
         ErrorKind::Timeout
     );
+    // Zero does not wait.
+    let zero = Some(std::time::Duration::ZERO);
+    let began = std::time::Instant::now();
+    assert_eq!(
+        turn.wait(zero).await.unwrap_err().kind(),
+        ErrorKind::Timeout
+    );
+    assert!(began.elapsed() < std::time::Duration::from_millis(200));
     let done = turn.wait(None).await.unwrap();
     assert_eq!(
         (done.status, done.text.as_str()),
         (TurnStatus::Completed, words)
     );
+    assert_eq!(turn.wait(zero).await.unwrap().status, TurnStatus::Completed);
 
     let started = Arc::new(Mutex::new(Vec::new()));
     let sink = started.clone();

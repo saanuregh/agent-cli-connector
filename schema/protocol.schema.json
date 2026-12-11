@@ -1351,7 +1351,14 @@
           "type": "string"
         },
         "timeout_ms": {
-          "type": "integer"
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [

@@ -224,7 +224,9 @@ fn stopChildren(codex: *CodexSession, a: Allocator, diag: ?*Diagnostics) Error!v
     if (children.len == 0) return;
     for (children) |child| {
         const params = try agent.json.toValue(a, .{ .threadId = child.thread, .turnId = child.turn });
-        _ = codex.client.call(a, "turn/interrupt", params, .{ .owner = codex, .timeout_ms = providerkit.interrupt_ack_timeout_ms }, null) catch |e|
+        // Sent without waiting for each reply: the loop below bounds the
+        // whole stop by child_stop_timeout_ms.
+        codex.client.send(a, "turn/interrupt", params, null) catch |e|
             log.debug("codex: interrupting subagent turn of {s} failed: {t}", .{ child.thread, e });
     }
     var waited: i64 = 0;
@@ -300,7 +302,7 @@ pub fn fork(session: *Session, opts: agent.StartOptions, at_turn: []const u8, di
     defer arena.deinit();
     const a = arena.allocator();
     var start = opts;
-    start.config = providerkit.inheritConfig(opts.config, codex.cfg, try codex.rt().sessionInfo(a));
+    start.config = providerkit.inheritConfig(opts.config, codex.cfg, try codex.rt().sessionInfo(a), providerkit.keepsToolHandler(opts, session));
     start.config.fork = .{ .id = try a.dupe(u8, codex.threadId().slice()), .at_turn = at_turn };
     if (start.tool_handler == null) start.tool_handler = codex.session.tool_handler;
     const child = try CodexSession.create(codex.env, start, false, codex.experimental, codex.session.capabilities, diag);

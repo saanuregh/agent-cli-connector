@@ -583,6 +583,8 @@ const Builder = struct {
     turn: []const u8 = "",
     /// The task list TaskCreate, TaskUpdate, and TaskList maintain.
     plan: []const types.PlanStep = &.{},
+    /// The last turn that got its `error` item.
+    error_turn: []const u8 = "",
 
     /// Adds an item of `entry`; one not in progress also completed then.
     fn addItem(builder: *Builder, entry: Entry, item_in: types.Item) Allocator.Error!void {
@@ -645,6 +647,7 @@ const Builder = struct {
                 .tool_result => try builder.result(entry, block.str("tool_use_id"), block.get("content"), block.flag("is_error"), structured),
             }
         }
+        try builder.endTurnOnError(entry, blocks.items);
     }
 
     fn text(builder: *Builder, entry: Entry, block: JsonView, id: []const u8, kind: types.ItemKind, plain: bool) Allocator.Error!void {
@@ -702,6 +705,29 @@ const Builder = struct {
         }
     }
 
+    /// Adds the `error` item the live session ends a turn with, once per
+    /// turn: for the interrupt marker Claude Code writes as a user entry,
+    /// and for the API error it writes as an assistant answer.
+    fn endTurnOnError(builder: *Builder, entry: Entry, blocks: []const JsonView) Allocator.Error!void {
+        if (builder.turn.len == 0 or eql(builder.error_turn, builder.turn)) return;
+        var interrupted = false;
+        var message: []const u8 = "";
+        if (eql(entry.type, "user")) {
+            for (blocks) |block| if (eql(block.str("type"), "text") and isInterruptMarker(block.str("text"))) {
+                interrupted = true;
+            };
+            if (!interrupted) return;
+            message = kit.runtime.interrupted_message;
+        } else {
+            if (!entry.record.flag("isApiErrorMessage")) return;
+            var texts: std.ArrayList([]const u8) = .empty;
+            for (blocks) |block| if (eql(block.str("type"), "text")) try texts.append(builder.a, block.str("text"));
+            message = try std.mem.join(builder.a, "\n", texts.items);
+        }
+        builder.error_turn = builder.turn;
+        try builder.items.append(builder.a, try kit.runtime.errorItem(builder.a, builder.turn, interrupted, message));
+    }
+
     /// Cancels the tool calls that never got a result although a later turn
     /// started. Calls of the last turn may still be running.
     fn endOrphanedCalls(builder: *Builder) void {
@@ -711,6 +737,12 @@ const Builder = struct {
         }
     }
 };
+
+/// The user entry Claude Code writes when the user interrupts a turn:
+/// "[Request interrupted by user]" or "... for tool use]".
+fn isInterruptMarker(text: []const u8) bool {
+    return std.mem.startsWith(u8, std.mem.trim(u8, text, " \t\r\n"), "[Request interrupted by user") and decode.isTranscriptNoise(text);
+}
 
 test "project directory names match the SDK" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);

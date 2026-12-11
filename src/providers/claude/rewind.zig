@@ -45,14 +45,24 @@ const Result = struct {
 
 /// `agent.providerkit.SessionVTable.rewind`. Files are restored first, with
 /// rewind_files (the session runs with `enable_file_checkpointing`, or
-/// `Capabilities.rewind_files` is false). The session continues under its
-/// ID unless a restart at the first turn started a new one; it never forks.
+/// `Capabilities.rewind_files` is false). When the conversation rewind then
+/// fails, the files stay restored and the error's data lists them as
+/// `files_changed`. The session continues under its ID unless a restart at
+/// the first turn started a new one; it never forks.
 pub fn rewind(s: *Session, turn_id: []const u8, opts: types.RewindOptions, a: Allocator, diag: ?*Diagnostics) errors.Error!types.RewindResult {
     const claude = ClaudeSession.of(s);
     var files: []const []const u8 = &.{};
     if (opts.what != .conversation) files = try rewindFiles(claude, a, turn_id, diag);
     if (opts.what == .files) return .{ .files_changed = files };
-    const result = try rewindTurn(claude, a, turn_id, diag);
+    var turn_diag: Diagnostics = .{};
+    const result = rewindTurn(claude, a, turn_id, &turn_diag) catch |e| {
+        var info = Diagnostics.of(&turn_diag, e);
+        if (files.len > 0) {
+            const changed = try RawJson.encode(a, .{ .files_changed = files });
+            info.data = .of(try agent.json.mergeObject(a, if (info.data) |data| data.bytes else "{}", changed));
+        }
+        return errors.failWith(diag, info);
+    };
     return .{ .session_id = result.session_id, .removed_item_ids = result.removed_item_ids, .files_changed = files };
 }
 
@@ -232,14 +242,14 @@ fn restartRewind(claude: *ClaudeSession, a: Allocator, graph: history.Graph, tar
     var launch_diag: Diagnostics = .{};
     const first = launch_mod.launch(claude, a, cfg, session_options, session_id, true, &launch_diag);
     const init = if (first) |ok| ok else |e| blk: {
-        if (!eql(Diagnostics.of(&launch_diag, e).code, launch_mod.drops_turn_rejected_code)) return restartFailed(claude, a, e, &launch_diag, diag);
+        if (!eql(Diagnostics.of(&launch_diag, e).code, launch_mod.drops_turn_rejected_code)) return restartFailed(claude, a, "after rewind", e, &launch_diag, diag);
         // --resume-drops-turn only accepts dropping exactly that turn; later
         // turns make it refuse. Rewinding drops them too, so resume at the
         // same point without the guard.
         retireProcess(claude);
         session_options.resume_drops_turn = "";
         break :blk launch_mod.launch(claude, a, cfg, session_options, session_id, true, &launch_diag) catch |retry_error|
-            return restartFailed(claude, a, retry_error, &launch_diag, diag);
+            return restartFailed(claude, a, "after rewind", retry_error, &launch_diag, diag);
     };
     try adoptRestart(claude, a, init, session_id);
     return result;
@@ -371,15 +381,15 @@ pub fn restartForContinuation(claude: *ClaudeSession, diag: ?*Diagnostics) error
     }
     var launch_diag: Diagnostics = .{};
     const init = launch_mod.launch(claude, a, cfg, session_options, session_id, true, &launch_diag) catch |e|
-        return restartFailed(claude, a, e, &launch_diag, diag);
+        return restartFailed(claude, a, "to continue", e, &launch_diag, diag);
     try adoptRestart(claude, a, init, session_id);
 }
 
-/// Ends the session after a failed restart and returns the failure, whose
-/// details are in `details`.
-fn restartFailed(claude: *ClaudeSession, a: Allocator, err: errors.Error, details: *const Diagnostics, diag: ?*Diagnostics) errors.Error {
+/// Ends the session after a failed restart, `why` such as "after rewind",
+/// and returns the failure, whose details are in `details`.
+fn restartFailed(claude: *ClaudeSession, a: Allocator, why: []const u8, err: errors.Error, details: *const Diagnostics, diag: ?*Diagnostics) errors.Error {
     var info = Diagnostics.of(details, err);
-    info.message = std.fmt.allocPrint(a, "claude: restart after rewind: {s}", .{info.message}) catch info.message;
+    info.message = std.fmt.allocPrint(a, "claude: restart {s}: {s}", .{ why, info.message }) catch info.message;
     const copy = agent.providerkit.clone(types.ErrorInfo, a, info) catch info;
     claude.rt().finish(copy);
     claude.session.close();

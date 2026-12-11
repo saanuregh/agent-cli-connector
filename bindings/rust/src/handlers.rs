@@ -24,6 +24,8 @@ where
 pub struct SessionOptions {
     pub config: Config,
     hooks: Hooks,
+    /// Whether the host tools were set, possibly to none.
+    tools_set: bool,
 }
 
 impl SessionOptions {
@@ -38,6 +40,16 @@ impl SessionOptions {
     /// `config.tools`.
     pub fn tool(mut self, tool: Tool) -> Self {
         self.hooks.tools.push(tool);
+        self.tools_set = true;
+        self
+    }
+
+    /// Sets the host tools the model can call, replacing any added before.
+    /// For [`Session::fork`](crate::Session::fork), `tools([])` starts the
+    /// fork without the parent's tools.
+    pub fn tools(mut self, tools: impl IntoIterator<Item = Tool>) -> Self {
+        self.hooks.tools = tools.into_iter().collect();
+        self.tools_set = true;
         self
     }
 
@@ -99,10 +111,11 @@ impl SessionOptions {
     }
 
     /// Fills the tools and handlers these options leave unset with
-    /// `parent`'s, for a fork.
+    /// `parent`'s, for a fork. The library gives a fork tool definitions
+    /// only with their handlers, so the inherited tools are sent with it.
     pub(crate) fn inherit(mut self, parent: &Hooks) -> Self {
         let hooks = &mut self.hooks;
-        if hooks.tools.is_empty() {
+        if !self.tools_set {
             hooks.tools = parent.tools.clone();
         }
         hooks.on_permission = hooks.on_permission.take().or(parent.on_permission.clone());
@@ -271,5 +284,9 @@ mod tests {
         assert!(own.hooks.on_permission.is_some() && own.hooks.on_native_request.is_some());
         let (config, _) = own.split();
         assert_eq!(config.tools.len(), 1);
+
+        // An explicit empty list forks without the parent's tools.
+        let none = SessionOptions::default().tools([]).inherit(&parent);
+        assert!(none.hooks.tools.is_empty());
     }
 }

@@ -45,12 +45,21 @@ pub const Logins = struct {
     tasks: providerkit.runtime.TaskScope = .{},
 };
 
-/// Waits for the tasks of finished sign-ins and stops the app-server of
-/// those in progress. Call once the event stream closed.
+/// Stops the app-server of the sign-ins in progress and waits for the
+/// tasks of finished ones. Call once the event stream closed and the
+/// shared app-server, if any, stopped.
 pub fn deinit(provider: *Provider) void {
     const logins = &provider.logins;
-    logins.tasks.join(provider.env.io);
-    if (logins.client) |client| client.release();
+    const io = provider.env.io;
+    // Taken first so no release task stops it too; stopped before the
+    // state its reader uses is freed.
+    logins.mutex.lockUncancelable(io);
+    const own = logins.client;
+    logins.client = null;
+    logins.mutex.unlock(io);
+    if (own) |client| client.close();
+    logins.tasks.join(io);
+    if (own) |client| client.release();
     logins.pending.deinit(provider.env.gpa);
     logins.ended.deinit(provider.env.gpa);
 }

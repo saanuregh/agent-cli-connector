@@ -32,7 +32,8 @@
 //!     refused, because a restriction is never ignored. new_session_id is
 //!     not supported (Codex assigns thread IDs).
 //!   - McpServer.enabled_tools maps to enabled_tools and approved_tools to
-//!     tools.<name>.approval_mode = "approve"; always_load is ignored.
+//!     tools.<name>.approval_mode = "approve"; always_load and oauth are
+//!     ignored with a "config_ignored" notice.
 //!   - env, unset_env, and command_prefix apply to a dedicated app-server
 //!     only. On a shared server env, command_prefix, and wire_tap are
 //!     ignored, and unset_env is refused; `Options.command_prefix` wraps
@@ -52,7 +53,9 @@
 //!   - Interrupt stops the running turn and its subagents' turns, then
 //!     terminates the background terminals the turn started; queued input
 //!     still runs. A turn interrupted before Codex recorded its prompt ends
-//!     with code "prompt_dropped".
+//!     with code "prompt_dropped". When Codex answers that another turn
+//!     runs, an interrupt that named no turn stops that turn; one that
+//!     named a turn fails.
 //!   - A permission answer cannot change a call's arguments, so an allowing
 //!     answer with `updated_input` is refused.
 //!   - A file part is sent as text holding its absolute path.

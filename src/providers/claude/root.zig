@@ -41,7 +41,12 @@
 //! Behavior worth knowing:
 //!   - Input sent during a turn goes to the CLI's own queue with a
 //!     priority: queue is "later", steer "next", and interrupt "now"
-//!     (`TurnOptions.priority` overrides it).
+//!     (`TurnOptions.priority` overrides it). A message the CLI folds into
+//!     the running turn joins it: its own `turn_started` (with
+//!     `joined_turn_id`) comes when the CLI echoes or starts it, or at the
+//!     latest with the turn's result, and it ends with that turn's result.
+//!     A message the CLI cancels before it ran ends with code
+//!     "prompt_dropped".
 //!   - `Input.continuation` restarts the CLI at the point where the last
 //!     turn stopped and sends "Continue from where you left off." The
 //!     session ID stays; it fails while a turn runs and on an ephemeral

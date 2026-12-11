@@ -13,8 +13,10 @@ const JsonView = agent.json.JsonView;
 /// every control request: initialize with $FAKE_INIT (and the response
 /// fields $FAKE_INIT_EXTRA beside it), set_permission_mode with
 /// $FAKE_MODE_REPLY, a subtype with $FAKE_REPLY_<subtype> when set, others
-/// with {}. A request "trigger<name>" makes it print $FAKE_trigger<name>
-/// first, with @ID@ replaced by the request's ID.
+/// with {}; with $FAKE_DELAY_<subtype> it waits that many seconds first,
+/// and with $FAKE_SILENT_<subtype> it never answers. A request
+/// "trigger<name>" makes it print $FAKE_trigger<name> first, with @ID@
+/// replaced by the request's ID.
 pub const script =
     \\#!/bin/sh
     \\if [ "$1" = "--version" ]; then printf '%s (Claude Code)\n' "$FAKE_VERSION"; exit 0; fi
@@ -27,6 +29,9 @@ pub const script =
     \\  sub=$(printf '%s' "$l" | sed -n 's/.*"subtype":"\([a-z_]*\)".*/\1/p')
     \\  eval "reply=\${FAKE_REPLY_$sub:-}"
     \\  [ -n "$reply" ] || reply='{}'
+    \\  eval "delay=\${FAKE_DELAY_$sub:-}; silent=\${FAKE_SILENT_$sub:-}"
+    \\  [ -n "$delay" ] && sleep "$delay"
+    \\  [ -n "$silent" ] && { printf '%s\n' "$l" >> out.txt; continue; }
     \\  case "$l" in
     \\    *'"type":"control_response"'*) printf '%s\n' "$l" >> out.txt ;;
     \\    *'"type":"user"'*) printf '%s\n' "$l" >> out.txt ;;

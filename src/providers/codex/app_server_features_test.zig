@@ -61,6 +61,26 @@ test "a background terminal that outlives its turn is a task until stopTask term
     try std.testing.expect(std.mem.indexOf(u8, terminate[0], "\"threadId\":\"th1\",\"processId\":\"pty-5\"") != null);
 }
 
+test "background terminals are listed to the last page" {
+    try skipOnWindows();
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    const provider = try root.create(fixture.env, .{ .path = fixture.path });
+    defer provider.deinit();
+    const session = try provider.start(.{}, null);
+    defer session.deinit();
+    _ = try session.run(.{ .text = "bgpages" }, a, timeout, null);
+    while (true) {
+        const owned = try waitFor(session, .task_updated);
+        defer owned.destroy();
+        const task = owned.event.payload.task_updated.task;
+        try std.testing.expectEqual(types.TaskStatus.running, task.status);
+        if (std.mem.eql(u8, task.id, "pty-p24")) break;
+    }
+    try std.testing.expectEqual(@as(usize, 25), (try session.state(a)).tasks.len);
+}
+
 test "rewinding a legacy thread stops its subagents, then forks before the turn under a new session ID" {
     try skipOnWindows();
     var fixture: Fixture = try .init();
@@ -165,6 +185,18 @@ test "a ChatGPT sign-in keeps its app-server until it completes on the provider 
     try std.testing.expect(std.mem.indexOf(u8, starts[0], "\"params\":{\"type\":\"chatgpt\"}") != null);
     try std.testing.expect(std.mem.indexOf(u8, starts[1], "\"params\":{\"type\":\"chatgptDeviceCode\"}") != null);
     try std.testing.expect(std.mem.indexOf(u8, (try fixture.linesWith("wire.log", "\"account/login/cancel\""))[0], "\"loginId\":\"lg2\"") != null);
+}
+
+test "a sign-in that completes while a shared app-server stops does not touch freed sign-in state" {
+    try skipOnWindows();
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    const provider = try root.create(fixture.env, .{ .path = fixture.path, .shared_server = true });
+    const device = try provider.login(a, .{ .method = "chatgptDeviceCode" }, null);
+    try std.testing.expectEqualStrings("lg2", device.login_id);
+    try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "login_on_exit", .data = "" });
+    provider.deinit();
 }
 
 test "provider rate limits and the shared app-server's account notifications on the provider stream" {

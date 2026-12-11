@@ -20,9 +20,11 @@ const types = agent.types;
 /// "stuck" turn's interrupt is refused naming the running turn "real". A
 /// steer whose text starts with "keep" is recorded as a user message.
 /// "bgterm" leaves background terminal pty-5 running until it is
-/// terminated; "spawn" leaves subagent thread ch1 running, which ends 0.5 s
-/// after its interrupt. A ChatGPT sign-in completes 0.3 s after it starts.
-/// A turn without input (a continuation) runs like "drop".
+/// terminated; "bgpages" lists 25 pages of one terminal each; "spawn" leaves subagent thread ch1 running, which ends 0.5 s
+/// after its interrupt; "hang" leaves both running and never answers
+/// turn/interrupt. A ChatGPT sign-in completes 0.3 s after it starts.
+/// A turn without input (a continuation) runs like "drop". With the file
+/// "login_on_exit", sign-in lg2 completes when the app-server's input ends.
 const script =
     \\#!/bin/sh
     \\dir=$(dirname "$0")
@@ -49,7 +51,12 @@ const script =
     \\    thread/list) r='{"data":[{"id":"l1","name":"Fix Bug in parser","preview":"fix it"},{"id":"l2","preview":"write docs"},{"id":"l3","preview":"PARSER cleanup"}],"nextCursor":null}';;
     \\    thread/backgroundTerminals/list)
     \\      r='{"data":[]}'
-    \\      [ "$mode" = bgterm ] && [ ! -e "$dir/terminated" ] && r='{"data":[{"processId":"pty-5","itemId":"c5","command":"npm run dev","cwd":"/w"}]}';;
+    \\      [ "$mode" = bgterm ] && [ ! -e "$dir/terminated" ] && r='{"data":[{"processId":"pty-5","itemId":"c5","command":"npm run dev","cwd":"/w"}]}'
+    \\      if [ "$mode" = bgpages ]; then
+    \\        p=$(printf '%s' "$l" | sed -n 's/.*"cursor":"c\([0-9]*\)".*/\1/p'); p=${p:-0}
+    \\        next=null; [ "$p" -lt 24 ] && next='"c'"$((p+1))"'"'
+    \\        r='{"data":[{"processId":"pty-p'"$p"'","itemId":"cp'"$p"'","command":"serve","cwd":"/w"}],"nextCursor":'"$next"'}'
+    \\      fi;;
     \\    thread/backgroundTerminals/terminate) : > "$dir/terminated"; r='{"terminated":true}';;
     \\    account/login/start)
     \\      case "$l" in
@@ -68,6 +75,7 @@ const script =
     \\    thread/read)
     \\      case "$l" in
     \\        *'"empty1"'*) e='{"code":-32600,"message":"thread empty1 is not materialized yet; includeTurns is unavailable before first user message"}';;
+    \\        *'"hist2"'*) r='{"thread":{"id":"hist2","turns":[{"id":"t1","status":"failed","items":[],"error":{"message":"no"}},{"id":"t2","status":"interrupted","items":[]},{"id":"t3","status":"completed","items":[]}]}}';;
     \\        *'"hist1"'*) r='{"thread":{"id":"hist1","turns":[{"id":"t1","status":"completed","items":[{"type":"commandExecution","id":"c1","command":"ls","cwd":"/w","status":"completed","startedAtMs":1000,"completedAtMs":1600}]}]}}';;
     \\        *) r='{"thread":{"id":"th1","historyMode":"legacy"}}';;
     \\      esac;;
@@ -78,6 +86,7 @@ const script =
     \\      case "$mode:$l" in stuck:*'"turnId":"real"'*) ;; stuck:*) e='{"code":-32600,"message":"expected active turn id `tu'"$turn"'` but found `real`"}';; esac;;
     \\    *) r='{"method":"'"$method"'"}';;
     \\  esac
+    \\  [ "$mode:$method" = hang:turn/interrupt ] && continue
     \\  if [ -n "$e" ]; then say "{\"id\":$id,\"error\":$e}"; continue; fi
     \\  say "{\"id\":$id,\"result\":$r}"
     \\  case "$method" in
@@ -131,16 +140,21 @@ const script =
     \\    spend) fail_turn projectSpendLimitExceeded;;
     \\    unauth) fail_turn unauthorized;;
     \\    stuck) say '{"method":"item/started","params":{"threadId":"th1","turnId":"real","item":{"type":"commandExecution","id":"c9","command":"sleep 99","cwd":"/w","status":"inProgress","processId":"pty-9"}}}';;
+    \\    bgpages)
+    \\      note item/started '"item":{"type":"commandExecution","id":"cp24","command":"serve","cwd":"/w","status":"inProgress","processId":"pty-p24"}'
+    \\      done_turn "tu$turn";;
     \\    bgterm)
     \\      note item/started '"item":{"type":"commandExecution","id":"c5","command":"npm run dev","cwd":"/w","status":"inProgress","processId":"pty-5"}'
     \\      done_turn "tu$turn";;
     \\    spawn)
     \\      say '{"method":"turn/started","params":{"threadId":"ch1","turn":{"id":"ct1","status":"inProgress","items":[],"rootTurnId":"tu'"$turn"'"}}}'
     \\      done_turn "tu$turn";;
+    \\    hang) say '{"method":"turn/started","params":{"threadId":"ch1","turn":{"id":"ct1","status":"inProgress","items":[],"rootTurnId":"tu'"$turn"'"}}}';;
     \\    long|drop) ;;
     \\    *) done_turn "tu$turn";;
     \\  esac
     \\done
+    \\[ -e "$dir/login_on_exit" ] && say '{"method":"account/login/completed","params":{"loginId":"lg2","success":false}}'
 ;
 
 /// Logs its arguments without the first, which it drops, then runs the
@@ -402,6 +416,26 @@ test "command prefixes wrap the app-server; a shared app-server ignores the sess
     try std.testing.expectEqual(@as(usize, 0), (try fixture.linesWith("argv.log", "ignored")).len);
 }
 
+test "MCP server settings Codex cannot apply get a config_ignored notice, and strict refuses them" {
+    if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    const provider = try root.create(fixture.env, .{ .path = fixture.path });
+    defer provider.deinit();
+    var servers: std.json.ArrayHashMap(types.McpServer) = .{};
+    try servers.map.put(a, "docs", .{ .url = "https://docs.invalid/mcp", .always_load = true, .oauth = .{ .client_id = "app" } });
+    {
+        const session = try provider.start(.{ .config = .{ .mcp_servers = servers } }, null);
+        defer session.deinit();
+        const owned = try waitFor(session, .notice);
+        defer owned.destroy();
+        try std.testing.expectEqualStrings("config_ignored", owned.event.payload.notice.code);
+        try std.testing.expect(std.mem.indexOf(u8, owned.event.payload.notice.message, "mcp_servers[docs].always_load, mcp_servers[docs].oauth") != null);
+    }
+    try std.testing.expectError(error.Unsupported, provider.start(.{ .config = .{ .mcp_servers = servers, .strict = true } }, null));
+}
+
 test "items carry their times, file images, auto-review denials, hook entries, and a moderation notice" {
     if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = try .init();
@@ -515,14 +549,37 @@ test "an interrupt refused for another running turn stops that turn and its back
     defer session.deinit();
     const turn = try session.send(.{ .text = "stuck" }, null);
     (try waitFor(session, .item_started)).destroy();
-    try turn.interrupt(null);
+    // A named turn Codex does not run is not swapped for the one it runs.
+    try std.testing.expectError(error.Protocol, turn.interrupt(null));
+    try std.testing.expectEqual(@as(usize, 1), (try fixture.linesWith("wire.log", "\"turn/interrupt\"")).len);
+    try session.interrupt("", null);
     try std.testing.expectEqual(types.TurnStatus.interrupted, (try turn.wait(a, timeout, null)).status);
     const interrupts = try fixture.linesWith("wire.log", "\"turn/interrupt\"");
-    try std.testing.expectEqual(@as(usize, 2), interrupts.len);
+    try std.testing.expectEqual(@as(usize, 3), interrupts.len);
     try std.testing.expect(std.mem.indexOf(u8, interrupts[0], "\"turnId\":\"tu1\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, interrupts[1], "\"turnId\":\"real\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, interrupts[1], "\"turnId\":\"tu1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, interrupts[2], "\"turnId\":\"real\"") != null);
     const terminate = try fixture.waitForLine("wire.log", "\"thread/backgroundTerminals/terminate\"");
     try std.testing.expect(std.mem.indexOf(u8, terminate, "\"processId\":\"pty-9\"") != null);
+}
+
+test "an interrupt waits once for Codex, not once more per subagent turn" {
+    if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    const provider = try root.create(fixture.env, .{ .path = fixture.path });
+    defer provider.deinit();
+    const session = try provider.start(.{}, null);
+    defer session.deinit();
+    _ = try session.send(.{ .text = "hang" }, null);
+    (try waitFor(session, .task_updated)).destroy();
+    const io = std.testing.io;
+    const began = std.Io.Clock.awake.now(io).toMilliseconds();
+    try std.testing.expectError(error.Timeout, session.interrupt("", null));
+    const waited = std.Io.Clock.awake.now(io).toMilliseconds() - began;
+    try std.testing.expect(waited < agent.providerkit.interrupt_ack_timeout_ms + 1000);
+    const interrupts = try fixture.linesWith("wire.log", "\"turn/interrupt\"");
+    try std.testing.expectEqual(@as(usize, 2), interrupts.len);
 }
 
 test "a steer Codex records starts its own turn and one it never records is dropped" {
@@ -664,7 +721,7 @@ test "turn and resume errors carry uniform or native codes; spend limits are not
     try std.testing.expectEqualStrings(types.error_code.thread_in_use, diag.info.?.code);
 }
 
-test "history carries item times, and a thread without turns has no items" {
+test "history carries item times and the error items of failed and interrupted turns; a thread without turns has no items" {
     if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = try .init();
     defer fixture.deinit();
@@ -677,6 +734,23 @@ test "history carries item times, and a thread without turns has no items" {
     try std.testing.expectEqual(@as(i64, 1600), items[0].completed_at_ms);
     try std.testing.expectEqual(@as(i64, 600), items[0].tool.?.duration_ms);
     try std.testing.expectEqual(@as(usize, 0), (try provider.readHistory(a, "empty1", .{}, null)).len);
+
+    // A failed and an interrupted turn end with the error item the live
+    // session emits.
+    const session = try provider.start(.{}, null);
+    defer session.deinit();
+    const live = try session.run(.{ .text = "spend" }, a, timeout, null);
+    const live_error = live.items[live.items.len - 1];
+    const stored = try provider.readHistory(a, "hist2", .{}, null);
+    try std.testing.expectEqual(@as(usize, 2), stored.len);
+    try std.testing.expectEqual(types.ItemKind.@"error", stored[0].kind);
+    try std.testing.expectEqualStrings("error-t1", stored[0].id);
+    try std.testing.expectEqualStrings("t1", stored[0].turn_id);
+    try std.testing.expectEqual(live_error.status, stored[0].status);
+    try std.testing.expectEqualStrings(live_error.text, stored[0].text);
+    try std.testing.expectEqualStrings("error-t2", stored[1].id);
+    try std.testing.expectEqual(types.ItemStatus.cancelled, stored[1].status);
+    try std.testing.expectEqualStrings("turn interrupted", stored[1].text);
 }
 
 test "custom prompts in CODEX_HOME are slash commands" {

@@ -208,6 +208,7 @@ pub fn login(ptr: *anyopaque, a: Allocator, opts: types.LoginOptions, diag: ?*Di
     started = true;
 
     const link = try waitForUrl(l, a, provider.startupTimeoutMs(), diag);
+    const login_id = try a.dupe(u8, l.id.slice());
     {
         provider.logins.mutex.lockUncancelable(io);
         defer provider.logins.mutex.unlock(io);
@@ -217,7 +218,9 @@ pub fn login(ptr: *anyopaque, a: Allocator, opts: types.LoginOptions, diag: ?*Di
             return errors.fail(diag, .internal, "claude: sign-in: cannot start its task", .{});
         };
     }
-    return .{ .login_id = try a.dupe(u8, l.id.slice()), .url = link, .needs_code = paste };
+    // `watch` owns `l` from here, so nothing below may fail and run the
+    // errdefer.
+    return .{ .login_id = login_id, .url = link, .needs_code = paste };
 }
 
 /// Waits for the sign-in link, the CLI's exit, or the timeout.

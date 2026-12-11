@@ -13,6 +13,7 @@ const clone = agent.providerkit.clone;
 const kit = agent.providerkit;
 const eql = kit.eql;
 const firstOf = kit.firstOf;
+const Diagnostics = agent.Diagnostics;
 
 const decode = @import("decode.zig");
 const launch_mod = @import("launch.zig");
@@ -416,7 +417,8 @@ pub const Translator = struct {
         const state = message.str("state");
         if (std.meta.stringToEnum(CommandState, state)) |known| switch (known) {
             .started => try translator.turnStarted(uuid, message.str("wakeup_source"), meta),
-            .cancelled => translator.claude.rt().abandonTurn(uuid, .{ .kind = .cancelled, .message = "message cancelled" }),
+            // The CLI dropped the message before it ran.
+            .cancelled => translator.claude.rt().steerDropped(uuid),
             // The CLI completes a message whose uuid its transcript already
             // holds without running it, and nothing will answer it. A
             // message folded into a running turn is finished by that turn's
@@ -450,12 +452,37 @@ pub const Translator = struct {
     /// source names what started one.
     pub fn turnStarted(translator: *Translator, id: []const u8, wakeup_source: []const u8, meta_in: Meta) Allocator.Error!void {
         if (id.len == 0 or translator.started_turns.contains(id)) return;
+        // The CLI runs one turn at a time, so a message that starts while
+        // another turn runs was folded into it.
+        if (translator.joinRunning(id)) return;
         try translator.started_turns.put(translator.gpa, id, {});
         if (!translator.claude.rt().hasTurn(id)) translator.claude.rt().trackTurn(id);
         var meta = meta_in;
         meta.turn_id = id;
         translator.emit(meta, .{ .turn_started = .{ .origin = wakeup_source } });
         translator.emit(meta, .{ .status_changed = .{ .status = .running } });
+    }
+
+    /// Joins host turn `id` to the running turn once the CLI took its
+    /// message into that turn (a steer): `id` gets its own `turn_started`
+    /// naming the joined turn and ends with that turn's outcome. False
+    /// when no other turn runs, or `id` is no host turn waiting to run.
+    pub fn joinRunning(translator: *Translator, id: []const u8) bool {
+        if (id.len == 0 or translator.started_turns.count() == 0 or translator.started_turns.contains(id)) return false;
+        return translator.joinInto(id, translator.started_turns.keys()[0]);
+    }
+
+    /// Joins host turn `id` to turn `lead`; see `joinRunning`.
+    pub fn joinInto(translator: *Translator, id: []const u8, lead: []const u8) bool {
+        const rt = translator.claude.rt();
+        if (eql(id, lead) or !rt.hasTurn(id)) return false;
+        var diag: Diagnostics = .{};
+        rt.joinTurn(id, lead, &diag) catch |e| {
+            log.err("claude: turn {s} cannot join turn {s}: {s}", .{ id, lead, Diagnostics.of(&diag, e).message });
+            return false;
+        };
+        rt.steerConsumed(id);
+        return true;
     }
 
     // ------------------------------------------------------------ stream
@@ -895,6 +922,8 @@ pub const Translator = struct {
     // ------------------------------------------------------------ user
 
     fn user(translator: *Translator, a: Allocator, message: JsonView, meta: Meta) !void {
+        // The CLI echoes a steered message once it took it in.
+        if (message.str("parent_tool_use_id").len == 0) _ = translator.joinRunning(message.str("uuid"));
         if (message.flag("isReplay") or message.flag("isCompactSummary") or message.flag("isVisibleInTranscriptOnly")) return;
         const parent = message.str("parent_tool_use_id");
         const subagent_id = try translator.subagentOf(a, parent, message.str("agent_id"));

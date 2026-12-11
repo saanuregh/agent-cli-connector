@@ -24,9 +24,21 @@ const started_interrupt_timeout_ms = 10_000;
 /// running turns of its subagents. A turn whose turn/start is in flight is
 /// interrupted once Codex reports its ID; a turn that already ended is not
 /// an error. When Codex answers that another turn runs, that turn is
-/// interrupted instead, once. The background terminals the interrupted
+/// interrupted instead, once, but only when `want` is empty: a named turn
+/// that Codex does not run fails. The background terminals the interrupted
 /// turn started are then terminated.
 pub fn interruptTurn(codex: *CodexSession, want: []const u8, diag: ?*Diagnostics) Error!void {
+    return interruptWith(codex, want, want.len == 0, diag);
+}
+
+/// Interrupts the session's running turn `running` for input delivered as
+/// an interrupt, which names no turn: when Codex runs another one, that
+/// one is stopped.
+pub fn interruptForInput(codex: *CodexSession, running: []const u8, diag: ?*Diagnostics) Error!void {
+    return interruptWith(codex, running, true, diag);
+}
+
+fn interruptWith(codex: *CodexSession, want: []const u8, retry_other_turn: bool, diag: ?*Diagnostics) Error!void {
     var arena: std.heap.ArenaAllocator = .init(codex.env.gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -35,6 +47,14 @@ pub fn interruptTurn(codex: *CodexSession, want: []const u8, diag: ?*Diagnostics
     const children = translate.childTurnsLocked(codex, a);
     codex.mutex.unlock(codex.env.io);
     if (active.isEmpty() or starting) return;
+    // Sent without waiting for the answers, so the interrupt as a whole
+    // waits for one acknowledgement.
+    for (children) |child| {
+        const child_params = try agent.json.toValue(a, .{ .threadId = child.thread, .turnId = child.turn });
+        codex.client.send(a, "turn/interrupt", child_params, null) catch |e|
+            log.debug("codex: interrupting subagent turn of {s} failed: {t}", .{ child.thread, e });
+    }
+    const deadline = std.Io.Clock.awake.now(codex.env.io).toMilliseconds() + providerkit.interrupt_ack_timeout_ms;
     var params = try codex.threadIdParams(a);
     try params.str("turnId", active.slice());
     // A refused interrupt is cleared as its reply is read, so a
@@ -58,9 +78,10 @@ pub fn interruptTurn(codex: *CodexSession, want: []const u8, diag: ?*Diagnostics
         var info = Diagnostics.of(&call_diag, e);
         var failure = e;
         stopped = .{};
-        if (mismatchedTurn(info)) |found| {
+        if (if (retry_other_turn) mismatchedTurn(info) else null) |found| {
+            const remaining = @max(1, deadline - std.Io.Clock.awake.now(codex.env.io).toMilliseconds());
             var retry_diag: Diagnostics = .{};
-            if (sendInterrupt(codex, a, found, providerkit.interrupt_ack_timeout_ms, &retry_diag)) |_| {
+            if (sendInterrupt(codex, a, found, remaining, &retry_diag)) |_| {
                 _ = codex.rt().markInterrupt(found);
                 stopped = .of(found);
             } else |retry_error| {
@@ -71,11 +92,6 @@ pub fn interruptTurn(codex: *CodexSession, want: []const u8, diag: ?*Diagnostics
         if (stopped.isEmpty() and !session_module.isInvalidRequest(info, "no active turn to interrupt")) result = session_module.forward(diag, info, failure);
     }
     if (!stopped.isEmpty()) terminals.endLater(codex, stopped);
-    for (children) |child| {
-        const child_params = try agent.json.toValue(a, .{ .threadId = child.thread, .turnId = child.turn });
-        _ = codex.client.call(a, "turn/interrupt", child_params, .{ .owner = codex, .timeout_ms = providerkit.interrupt_ack_timeout_ms }, null) catch |e|
-            log.debug("codex: interrupting subagent turn of {s} failed: {t}", .{ child.thread, e });
-    }
     return result;
 }
 

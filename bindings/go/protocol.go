@@ -481,7 +481,7 @@ type SendResult struct {
 type WaitParams struct {
 	Session   string `json:"session"`
 	TurnID    string `json:"turn_id"`
-	TimeoutMs int64  `json:"timeout_ms,omitempty"`
+	TimeoutMs *int64 `json:"timeout_ms,omitempty"`
 }
 
 type InterruptParams struct {

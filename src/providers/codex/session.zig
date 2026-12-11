@@ -440,7 +440,7 @@ pub const CodexSession = struct {
         }
 
         pub fn interrupt(delivery: Delivery, running: []const u8, diag: ?*Diagnostics) Error!void {
-            return interrupt_module.interruptTurn(delivery.codex, running, diag);
+            return interrupt_module.interruptForInput(delivery.codex, running, diag);
         }
     };
 

@@ -404,7 +404,7 @@ pub fn fork(session: *Session, opts: agent.StartOptions, at_turn: []const u8, di
     var arena: std.heap.ArenaAllocator = .init(pi.gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    var cfg = kit.inheritConfig(opts.config, pi.cfg, try session.info(a));
+    var cfg = kit.inheritConfig(opts.config, pi.cfg, try session.info(a), kit.keepsToolHandler(opts, session));
     const entry = if (at_turn.len > 0) try userEntry(pi, a, at_turn, diag) else "";
     cfg.fork = .{ .id = try session.id(a), .at_turn = entry };
     var start_opts = opts;

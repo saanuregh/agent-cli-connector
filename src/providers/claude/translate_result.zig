@@ -189,6 +189,15 @@ pub fn handle(translator: *Translator, a: Allocator, message: JsonView, line: []
 
     try translator.endOpenItems(a, if (turn_result.status == .completed) .completed else .cancelled, true, deferred.str("id"));
 
+    // The turn that started leads; host messages the CLI folded into it
+    // join it and end with its outcome.
+    const lead_index = for (finish.items, 0..) |id, i| {
+        if (translator.started_turns.contains(id)) break i;
+    } else 0;
+    std.mem.swap([]const u8, &finish.items[0], &finish.items[lead_index]);
+    for (finish.items[1..]) |id| {
+        if (!translator.started_turns.contains(id)) _ = translator.joinInto(id, finish.items[0]);
+    }
     for (finish.items) |id| {
         var finished = turn_result;
         finished.turn_id = id;

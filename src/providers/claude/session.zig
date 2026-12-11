@@ -604,20 +604,23 @@ const image_media_types = [_][]const u8{ "image/jpeg", "image/png", "image/gif",
 fn send(s: *Session, input: types.Input, turn_id: []const u8, diag: ?*Diagnostics) errors.Error!void {
     const claude = ClaudeSession.of(s);
     var in = input;
+    // Refused before a continuation restarts the CLI.
+    if (in.output_schema != null) return errors.unsupported(diag, name, "per-turn output schema (use Config.output_schema)");
+    var arena: std.heap.ArenaAllocator = .init(claude.gpa());
+    defer arena.deinit();
+    const a = arena.allocator();
+    const turn_options = try kit.options(options.TurnOptions, a, name, in.provider_options, diag);
     if (in.continuation) {
         // The CLI resumes where the conversation stopped, and the turn's
-        // message is the one Claude Code itself sends to continue.
+        // message is the one Claude Code itself sends to continue. The
+        // restart needs an idle session, so the checks of input queued
+        // behind a running turn below do not apply.
         try rewind_mod.restartForContinuation(claude, diag);
         in.text = rewind_mod.continuation_prompt;
     }
     claude.swap_lock.lockSharedUncancelable(claude.io());
     defer claude.swap_lock.unlockShared(claude.io());
     try s.rt.ensureOpen(diag);
-    if (in.output_schema != null) return errors.unsupported(diag, name, "per-turn output schema (use Config.output_schema)");
-    var arena: std.heap.ArenaAllocator = .init(claude.gpa());
-    defer arena.deinit();
-    const a = arena.allocator();
-    const turn_options = try kit.options(options.TurnOptions, a, name, in.provider_options, diag);
     const busy = s.rt.busy();
     const queued = busy and (eql(turn_options.priority, "later") or (turn_options.priority.len == 0 and in.delivery == .queue));
     if (queued and (in.model.len > 0 or in.effort.len > 0)) {
@@ -785,24 +788,23 @@ fn interrupt(s: *Session, turn_id: []const u8, diag: ?*Diagnostics) errors.Error
     if (!s.rt.busy()) return;
     var arena: std.heap.ArenaAllocator = .init(s.rt.env.gpa);
     defer arena.deinit();
-    _ = try interruptWithOptions(ClaudeSession.of(s), arena.allocator(), "", false, diag);
+    _ = try interruptWithOptions(ClaudeSession.of(s), arena.allocator(), "", false, kit.interrupt_ack_timeout_ms, diag);
 }
 
 /// Stops the running turn, which is `turn` or, when empty, the oldest
 /// unfinished one; with `cancel_queued`, queued messages are cancelled too.
-/// Returns the CLI's receipt.
-pub fn interruptWithOptions(claude: *ClaudeSession, a: Allocator, turn: []const u8, cancel_queued: bool, diag: ?*Diagnostics) errors.Error![]const u8 {
+/// Waits up to `timeout_ms` for the CLI's receipt, which it returns.
+pub fn interruptWithOptions(claude: *ClaudeSession, a: Allocator, turn: []const u8, cancel_queued: bool, timeout_ms: i64, diag: ?*Diagnostics) errors.Error![]const u8 {
     const marked = claude.rt().markInterrupt(turn);
     const payload = RawJson.of(if (cancel_queued) "{\"cancel_queued\":true}" else "{}");
-    const raw = control.control(claude, a, "interrupt", payload, .{ .timeout_ms = kit.interrupt_ack_timeout_ms }, diag) catch |e| {
+    const raw = control.control(claude, a, "interrupt", payload, .{ .timeout_ms = timeout_ms }, diag) catch |e| {
         // Past the timeout the CLI may still act on the interrupt.
         if (!marked.isEmpty() and e != error.Timeout) claude.rt().clearInterrupt(marked.slice());
         return e;
     };
     const receipt = JsonView.parseBytes(a, raw);
-    for (receipt.get("cancelled").items()) |id| if (id == .string) {
-        claude.rt().abandonTurn(id.string, .{ .kind = .cancelled, .message = "message cancelled by interrupt" });
-    };
+    // Messages the interrupt dropped before they ran.
+    for (receipt.get("cancelled").items()) |id| if (id == .string) claude.rt().steerDropped(id.string);
     return raw;
 }
 
@@ -811,6 +813,8 @@ fn interruptTurn(s: *Session, id: []const u8, diag: ?*Diagnostics) errors.Error!
     const claude = ClaudeSession.of(s);
     var arena: std.heap.ArenaAllocator = .init(claude.gpa());
     defer arena.deinit();
+    // The cancel and the interrupt share one bound.
+    const deadline = Io.Clock.awake.now(claude.io()).toMilliseconds() + kit.interrupt_ack_timeout_ms;
     // The CLI does not cancel a message it already started, so an
     // uncancelled turn that is still tracked is running. A CLI without the
     // cancel request answers with an error; interrupting is then the best
@@ -820,7 +824,8 @@ fn interruptTurn(s: *Session, id: []const u8, diag: ?*Diagnostics) errors.Error!
         else => return e,
     };
     if (cancelled or !s.rt.hasTurn(id)) return;
-    _ = try interruptWithOptions(claude, arena.allocator(), id, false, diag);
+    const remaining = @max(1, deadline - Io.Clock.awake.now(claude.io()).toMilliseconds());
+    _ = try interruptWithOptions(claude, arena.allocator(), id, false, remaining, diag);
 }
 
 /// Removes a queued user message before it runs.
@@ -907,7 +912,7 @@ fn fork(s: *Session, start_options: agent.StartOptions, at_turn: []const u8, dia
     defer arena.deinit();
     const a = arena.allocator();
     const live = try s.rt.sessionInfo(a);
-    var cfg = kit.inheritConfig(start_options.config, claude.cfg, live);
+    var cfg = kit.inheritConfig(start_options.config, claude.cfg, live, kit.keepsToolHandler(start_options, s));
     const parent_id = try claude.sessionId(a);
     var fork_at = at_turn;
     cfg.new_session_id = start_options.config.new_session_id;

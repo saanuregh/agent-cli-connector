@@ -296,3 +296,62 @@ test "a resume whose session is gone fails session_not_found" {
     defer provider.deinit();
     try std.testing.expectError(error.SessionNotFound, provider.start(.{ .config = .{ .cwd = fixture.cwd, .resume_id = session_id } }, null));
 }
+
+test "a steer the CLI folds in joins the running turn and its failure has one error item" {
+    if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fixture: Fixture = try .init(a);
+    defer fixture.deinit();
+    const lead = "11111111-1111-4111-8111-111111111111";
+    try fixture.write("turn1.jsonl",
+        \\{"type":"command_lifecycle","command_uuid":"@UUID@","state":"started"}
+        \\
+    );
+    try fixture.write("turn2.jsonl",
+        \\{"type":"command_lifecycle","command_uuid":"@UUID@","state":"started"}
+        \\{"type":"result","subtype":"error_during_execution","is_error":true,"result":"","num_turns":1,"duration_ms":5,"usage":{},"errors":["boom"],"user_message_uuids":["
+    ++ lead ++
+        \\","@UUID@"]}
+        \\
+    );
+    const env: agent.Env = .{ .io = std.testing.io, .gpa = gpa, .environ = std.testing.environ };
+    const provider = try root.create(env, .{ .path = fixture.path });
+    defer provider.deinit();
+    const s = try provider.start(.{ .config = .{ .cwd = fixture.cwd, .new_session_id = session_id } }, null);
+    defer s.deinit();
+
+    const first = try s.send(.{ .text = "long task", .turn_id = lead }, null);
+    const steer = try s.send(.{ .text = "also check tests", .delivery = .steer }, null);
+    const result = try first.wait(a, .none, null);
+    try std.testing.expectEqual(types.TurnStatus.failed, result.status);
+    const joined = try steer.wait(a, .none, null);
+    try std.testing.expectEqual(types.TurnStatus.failed, joined.status);
+
+    var steer_started: ?types.Event = null;
+    var error_items: usize = 0;
+    var completed: usize = 0;
+    var waits: usize = 0;
+    while (completed < 2 and waits < 50) {
+        const owned = s.nextEvent(short_wait) catch {
+            waits += 1;
+            continue;
+        };
+        defer owned.destroy();
+        switch (owned.event.payload) {
+            .turn_started => if (std.mem.eql(u8, owned.event.turn_id, steer.id.slice())) {
+                steer_started = try agent.providerkit.clone(types.Event, a, owned.event);
+            },
+            .item_completed => |done| if (done.item.kind == .@"error") {
+                error_items += 1;
+                try std.testing.expectEqualStrings("error-" ++ lead, done.item.id);
+            },
+            .turn_completed => completed += 1,
+            else => {},
+        }
+    }
+    try std.testing.expectEqualStrings(lead, steer_started.?.payload.turn_started.joined_turn_id);
+    try std.testing.expectEqual(@as(usize, 1), error_items);
+}

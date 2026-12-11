@@ -305,9 +305,10 @@ func (s *Session) Fork(ctx context.Context, cfg Config, atTurn string, opts ...S
 }
 
 // forkOptions fills the tools and handlers o leaves unset with this
-// session's.
+// session's. The library gives a fork tool definitions only with their
+// handlers, so the inherited tools are sent with the fork.
 func (s *Session) forkOptions(o sessionOptions) sessionOptions {
-	if len(o.tools) == 0 {
+	if !o.toolsSet {
 		o.tools = s.opts.tools
 	}
 	h, parent := &o.handlers, s.opts.handlers
