@@ -475,14 +475,16 @@ test "provider call and listModels run a short-lived Pi with --offline --no-sess
     try testing.expectEqualStrings("priority", models[0].service_tiers[1]);
 }
 
-test "history ends failed and aborted turns with the live session's error item" {
+test "history ends failed and aborted turns with the live session's error item, and keeps host turn IDs" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const lines = [_][]const u8{
         \\{"type":"message","id":"u1","parentId":null,"message":{"role":"user","content":"hi"}}
         ,
-        \\{"type":"message","id":"a1","parentId":"u1","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"overloaded","model":"m"}}
+        \\{"type":"custom","id":"c1","parentId":"u1","customType":"agent-cli-turn","data":{"entryId":"u1","turnId":"host-1"}}
+        ,
+        \\{"type":"message","id":"a1","parentId":"c1","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"overloaded","model":"m"}}
         ,
         \\{"type":"message","id":"u2","parentId":"a1","message":{"role":"user","content":"again"}}
         ,
@@ -500,6 +502,9 @@ test "history ends failed and aborted turns with the live session's error item" 
     }
     const items = try history.historyItems(a, chain.items);
     try testing.expectEqual(@as(usize, 7), items.len);
+    // The bridge's agent-cli-turn entry gives u1 its host turn ID; u2 has none.
+    try testing.expectEqualStrings("host-1", items[0].input_turn_id);
+    try testing.expectEqualStrings("", items[2].input_turn_id);
     try testing.expectEqual(types.ItemKind.@"error", items[1].kind);
     try testing.expectEqualStrings("error-u1", items[1].id);
     try testing.expectEqualStrings("u1", items[1].turn_id);

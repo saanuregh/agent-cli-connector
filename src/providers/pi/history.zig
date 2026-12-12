@@ -408,7 +408,23 @@ pub fn historyItems(a: Allocator, chain: []const Entry) Allocator.Error![]const 
         }
     }
     try outcome.end(a, &items, turn);
+    try applyTurnIds(a, chain, items.items);
     return items.toOwnedSlice(a);
+}
+
+/// Sets `input_turn_id` on the user messages the bridge stored a host turn
+/// ID for, in an "agent-cli-turn" entry after the message.
+fn applyTurnIds(a: Allocator, chain: []const Entry, items: []types.Item) Allocator.Error!void {
+    var turn_ids: std.StringHashMapUnmanaged([]const u8) = .empty;
+    for (chain) |entry| {
+        if (!eql(entry.json.str("type"), "custom") or !eql(entry.json.str("customType"), "agent-cli-turn")) continue;
+        const data = entry.json.get("data");
+        try turn_ids.put(a, data.str("entryId"), data.str("turnId"));
+    }
+    if (turn_ids.count() == 0) return;
+    for (items) |*item| if (item.kind == .user_message) {
+        if (turn_ids.get(item.id)) |turn_id| item.input_turn_id = turn_id;
+    };
 }
 
 fn isUserMessage(json: JsonView) bool {
