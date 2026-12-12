@@ -90,8 +90,8 @@ pub fn extensionUi(pi: *PiSession, a: Allocator, request: JsonView, line: []cons
     const method = std.meta.stringToEnum(UiMethod, request.str("method")) orelse .other;
     if (pi.token.len > 0) switch (method) {
         .input => if (eql(request.str("title"), pi.token)) {
-            const placeholder = request.str("placeholder");
-            if (eql(JsonView.parseBytes(a, placeholder).str("kind"), "user")) return userEntryCall(pi, a, request.str("id"), placeholder);
+            const call = JsonView.parseBytes(a, request.str("placeholder"));
+            if (eql(call.str("kind"), "user")) return userEntryCall(pi, a, request.str("id"), call);
             return startBridgeCall(pi, request, line);
         },
         .setStatus => if (try bridgeStatus(pi, a, request, raw)) return,
@@ -132,14 +132,15 @@ fn startBridgeCall(pi: *PiSession, request: JsonView, line: []const u8) !void {
 /// turn ID its input carried, which the bridge stores in the session. Runs
 /// on the reader task, which owns the waiting user items. The answer is
 /// never empty, since the bridge would wait for it.
-fn userEntryCall(pi: *PiSession, a: Allocator, ui_id: []const u8, report: []const u8) void {
+fn userEntryCall(pi: *PiSession, a: Allocator, ui_id: []const u8, report: JsonView) void {
+    const entry = report.str("entryId");
     const turn_id = pi.translator.userEntry(a, report) catch |e| blk: {
-        log.err("pi: matching user entry report {s} failed: {t}", .{ report, e });
+        log.err("pi: matching user entry {s} failed: {t}", .{ entry, e });
         break :blk "";
     };
     var diag: Diagnostics = .{};
     pi.bridgeReply(ui_id, .{ .turnId = turn_id }, &diag) catch |e|
-        log.err("pi: answering user entry report {s} failed: {s}", .{ report, Diagnostics.of(&diag, e).message });
+        log.err("pi: answering user entry {s} failed: {s}", .{ entry, Diagnostics.of(&diag, e).message });
 }
 
 /// Handles a status the bridge set to report to the host: a subagent or

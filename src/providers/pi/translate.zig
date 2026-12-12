@@ -558,8 +558,7 @@ pub const Translator = struct {
     /// Gives a waiting user message item the session entry ID the bridge
     /// reported, and emits it. Returns the item's `input_turn_id`, empty
     /// when no item matched.
-    pub fn userEntry(translator: *Translator, a: Allocator, text: []const u8) ![]const u8 {
-        const reported = JsonView.parseBytes(a, text);
+    pub fn userEntry(translator: *Translator, a: Allocator, reported: JsonView) ![]const u8 {
         const entry = reported.str("entryId");
         if (entry.len == 0) return "";
         const stamp = reported.int("timestamp");

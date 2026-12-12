@@ -16,8 +16,8 @@
 // the control command. Each user message's session entry is a request,
 // {kind: "user", entryId, timestamp}: the host answers {turnId} with the
 // turn ID its input carried, and a non-empty one is stored in an
-// "agent-cli-turn" entry {entryId, turnId}, which session history reads. The host runs the
-// control command by sending the prompt "/agent-cli-control <JSON>"; Pi
+// "agent-cli-turn" entry {entryId, turnId}, which session history reads.
+// The host runs the control command by sending the prompt "/agent-cli-control <JSON>"; Pi
 // runs extension commands at once, even during a run, and records no turn
 // for them. Its actions are "rewind", "service_tier", and "stop_subagent".
 //
