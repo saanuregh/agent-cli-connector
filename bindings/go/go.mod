@@ -4,11 +4,11 @@ go 1.26
 
 require (
 	github.com/ebitengine/purego v0.11.3
-	github.com/saanuregh/agent-cli-connector/bindings/go/lib/darwin-amd64 v0.5.0
-	github.com/saanuregh/agent-cli-connector/bindings/go/lib/darwin-arm64 v0.5.0
-	github.com/saanuregh/agent-cli-connector/bindings/go/lib/linux-amd64 v0.5.0
-	github.com/saanuregh/agent-cli-connector/bindings/go/lib/linux-arm64 v0.5.0
-	github.com/saanuregh/agent-cli-connector/bindings/go/lib/windows-amd64 v0.5.0
+	github.com/saanuregh/agent-cli-connector/bindings/go/lib/darwin-amd64 v0.6.0
+	github.com/saanuregh/agent-cli-connector/bindings/go/lib/darwin-arm64 v0.6.0
+	github.com/saanuregh/agent-cli-connector/bindings/go/lib/linux-amd64 v0.6.0
+	github.com/saanuregh/agent-cli-connector/bindings/go/lib/linux-arm64 v0.6.0
+	github.com/saanuregh/agent-cli-connector/bindings/go/lib/windows-amd64 v0.6.0
 )
 
 // The platform modules live in this repository. Replace directives apply
