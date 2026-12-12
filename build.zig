@@ -139,6 +139,10 @@ pub fn build(b: *std.Build) void {
         const run = b.addRunArtifact(b.addTest(.{ .root_module = mod }));
         // The live tests read <PROVIDER>_LIVE at run time, which the build
         // cache does not see; without this a cached offline run is reused.
+        // The configuration cache does not track environment variables
+        // either, so reading one here must poison it, or a configuration
+        // cached without the variable is reused.
+        b.graph.poisonCache();
         const live_var = comptime blk: {
             var upper: [name.len]u8 = undefined;
             _ = std.ascii.upperString(&upper, name);
