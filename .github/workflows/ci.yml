@@ -38,12 +38,13 @@ jobs:
 
   # The Go binding with cgo, linking the static library of bindings/go/lib.
   # The committed archives are tested first, then rebuilt, so the remaining
-  # tests use this commit's library. There is a runner for every archive.
+  # tests use this commit's library. There is a runner for every archive;
+  # Intel macOS has its own job below.
   go:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -96,6 +97,47 @@ jobs:
         if: runner.os == 'Linux'
         working-directory: examples
         run: go vet ./... && go test ./...
+
+  # Homebrew has no Intel macOS bottle for llvm, and building it takes hours,
+  # so this commit's darwin-amd64 archive is built on Linux for the Intel job.
+  go-libs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - run: |
+          wget -qO "$RUNNER_TEMP/llvm.sh" https://apt.llvm.org/llvm.sh
+          sudo bash "$RUNNER_TEMP/llvm.sh" 21
+          echo /usr/lib/llvm-21/bin >> "$GITHUB_PATH"
+      - run: zig build go-libs
+      - uses: actions/upload-artifact@v7
+        with:
+          name: go-lib-darwin-amd64
+          path: bindings/go/lib/darwin-amd64/libagent-cli-connector.a
+          if-no-files-found: error
+
+  go-macos-intel:
+    needs: go-libs
+    runs-on: macos-15-intel
+    env:
+      CGO_ENABLED: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: bindings/go/go.mod
+      - name: committed libraries
+        working-directory: bindings/go
+        run: go test -run TestStaticLink .
+      - uses: actions/download-artifact@v8
+        with:
+          name: go-lib-darwin-amd64
+          path: bindings/go/lib/darwin-amd64
+      - name: binding
+        working-directory: bindings/go
+        run: test -z "$(gofmt -l .)" && go vet ./... && go test -race ./...
 
   # The Go binding without cgo: purego loads zig-out/lib (bindings/go/main_test.go).
   go-purego:
