@@ -89,7 +89,11 @@ pub fn extensionUi(pi: *PiSession, a: Allocator, request: JsonView, line: []cons
     const raw: RawJson = .of(line);
     const method = std.meta.stringToEnum(UiMethod, request.str("method")) orelse .other;
     if (pi.token.len > 0) switch (method) {
-        .input => if (eql(request.str("title"), pi.token)) return startBridgeCall(pi, request, line),
+        .input => if (eql(request.str("title"), pi.token)) {
+            const placeholder = request.str("placeholder");
+            if (eql(JsonView.parseBytes(a, placeholder).str("kind"), "user")) return userEntryCall(pi, a, request.str("id"), placeholder);
+            return startBridgeCall(pi, request, line);
+        },
         .setStatus => if (try bridgeStatus(pi, a, request, raw)) return,
         else => {},
     };
@@ -124,19 +128,32 @@ fn startBridgeCall(pi: *PiSession, request: JsonView, line: []const u8) !void {
     }
 }
 
+/// Answers the bridge's report of a user message's session entry with the
+/// turn ID its input carried, which the bridge stores in the session. Runs
+/// on the reader task, which owns the waiting user items. The answer is
+/// never empty, since the bridge would wait for it.
+fn userEntryCall(pi: *PiSession, a: Allocator, ui_id: []const u8, report: []const u8) void {
+    const turn_id = pi.translator.userEntry(a, report) catch |e| blk: {
+        log.err("pi: matching user entry report {s} failed: {t}", .{ report, e });
+        break :blk "";
+    };
+    var diag: Diagnostics = .{};
+    pi.bridgeReply(ui_id, .{ .turnId = turn_id }, &diag) catch |e|
+        log.err("pi: answering user entry report {s} failed: {s}", .{ report, Diagnostics.of(&diag, e).message });
+}
+
 /// Handles a status the bridge set to report to the host: a subagent or
-/// workflow event, pi-subagents' RPC, a user entry, the active tools, or a
-/// control answer.
+/// workflow event, pi-subagents' RPC, the active tools, or a control
+/// answer.
 /// Returns false for other statuses.
 fn bridgeStatus(pi: *PiSession, a: Allocator, request: JsonView, raw: RawJson) !bool {
     const key = request.str("statusKey");
     const text = request.str("statusText");
     if (!std.mem.startsWith(u8, key, pi.token) or key.len <= pi.token.len or key[pi.token.len] != ':') return false;
-    const BridgeStatus = enum { event, subagents, user, tools, control };
+    const BridgeStatus = enum { event, subagents, tools, control };
     switch (std.meta.stringToEnum(BridgeStatus, key[pi.token.len + 1 ..]) orelse return false) {
         .event => try subagents.busEvent(pi, a, text, raw),
         .subagents => pi.subagents_rpc.store(true, .release),
-        .user => try pi.translator.userEntry(a, text),
         .tools => try pi.setInfoField(true, .tools, try JsonView.parseBytes(a, text).strings(a)),
         .control => try controlAnswer(pi, a, text),
     }

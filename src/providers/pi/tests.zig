@@ -319,6 +319,24 @@ test "a denied tool call gives Pi the user's reason" {
     try testing.expect(try f.sent(&.{ "\"type\":\"extension_ui_response\"", "\"id\":\"ui1\"", "\\\"allow\\\":false", "\\\"reason\\\":\\\"use make clean\\\"" }));
 }
 
+test "the bridge's user-entry ask gets the input's turn ID" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var f: Fixture = undefined;
+    try f.start(fakePi(
+        \\  *'"type":"prompt"'*)
+        \\    respond '{"disposition":"started"}'; data=none
+        \\    echo '{"type":"agent_start"}'
+        \\    echo '{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"hi"}],"timestamp":7}}'
+        \\    echo '{"type":"extension_ui_request","id":"q1","method":"input","title":"'"$tok"'","placeholder":"{\"kind\":\"user\",\"entryId\":\"e1\",\"timestamp\":7}"}';;
+    ), .{ .wire_tap = true });
+    defer f.deinit();
+    _ = try f.session.send(.{ .text = "hi", .turn_id = "host-1" }, null);
+    const user = try f.nextItem(.item_completed, .user_message);
+    try testing.expectEqualStrings("e1", user.id);
+    try testing.expectEqualStrings("host-1", user.input_turn_id);
+    try testing.expect(try f.sent(&.{ "\"id\":\"q1\"", "turnId", "host-1" }));
+}
+
 test "steers get their own turn start when Pi takes them, and end prompt_dropped when an interrupt clears them" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var f: Fixture = undefined;

@@ -556,11 +556,12 @@ pub const Translator = struct {
     }
 
     /// Gives a waiting user message item the session entry ID the bridge
-    /// reported, and emits it.
-    pub fn userEntry(translator: *Translator, a: Allocator, text: []const u8) !void {
+    /// reported, and emits it. Returns the item's `input_turn_id`, empty
+    /// when no item matched.
+    pub fn userEntry(translator: *Translator, a: Allocator, text: []const u8) ![]const u8 {
         const reported = JsonView.parseBytes(a, text);
         const entry = reported.str("entryId");
-        if (entry.len == 0) return;
+        if (entry.len == 0) return "";
         const stamp = reported.int("timestamp");
         for (translator.pending_users.items, 0..) |pending, i| if (pending.value.stamp == stamp) {
             _ = translator.pending_users.orderedRemove(i);
@@ -569,8 +570,9 @@ pub const Translator = struct {
             user.item.id = entry;
             if (user.first and user.item.turn_id.len > 0) translator.pi.recordTurnEntry(user.item.turn_id, entry);
             translator.emit(user.raw, .{ .item_completed = .{ .item = user.item } });
-            return;
+            return a.dupe(u8, user.item.input_turn_id);
         };
+        return "";
     }
 
     /// Emits user message items whose entry ID never arrived, under their

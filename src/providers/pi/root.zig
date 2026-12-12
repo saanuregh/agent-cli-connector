@@ -70,9 +70,11 @@
 //!   - Plans from todo tools are `plan` items, one per run, updated in
 //!     place; a compaction's item starts `in_progress` with the
 //!     compaction. readHistory has no plan items, and its compaction
-//!     items carry Pi's entry IDs, which live items do not know. Pi's
-//!     session file does not keep `Input.turn_id`, so only live user items
-//!     have `input_turn_id`.
+//!     items carry Pi's entry IDs, which live items do not know.
+//!   - The bridge stores each input's `Input.turn_id` in an
+//!     "agent-cli-turn" session entry after its user message, so history
+//!     items have `input_turn_id` too. Messages sent without the bridge,
+//!     and prompts Pi rewrites (skills, templates), have none.
 //!   - Session switches (the new_session, switch_session, clone, and fork
 //!     commands through `call`) and compact hold the session like a turn:
 //!     they fail while a turn runs or input is queued, and input sent while
@@ -96,8 +98,9 @@
 //!     "pi --mode rpc --offline --no-session" without the bridge in the
 //!     given cwd, or in an empty temporary directory.
 //!   - Pi-specific events arrive as `native` events: "pi/queue_updated",
-//!     "pi/ui_update", "pi/extension_error", "pi/entry_appended", and Pi's
-//!     own type for unmapped messages.
+//!     "pi/ui_update", "pi/extension_error", "pi/entry_appended" (also
+//!     for the bridge's own "agent-cli-turn" and "agent-cli-rewind"
+//!     entries), and Pi's own type for unmapped messages.
 const std = @import("std");
 const agent = @import("agent");
 const options = @import("options.zig");

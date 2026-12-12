@@ -104,14 +104,14 @@ fn checkTurnId(c: *Ctx, name: []const u8) !void {
     c.user_input_turn_id = "";
     const result = try c.drive(.{ .text = "Reply with just OK.", .turn_id = host_turn }, .none);
     c.r.expect(std.mem.eql(u8, result.turn_id, host_turn) and std.mem.eql(u8, c.user_input_turn_id, host_turn), name, "sent {s}; result turn {s}; live user item input_turn_id {s}", .{ host_turn, result.turn_id, c.user_input_turn_id });
-    // Pi's session file has no field for the ID, so history cannot carry it.
+    // The bridge stores the ID in an agent-cli-turn entry, which history reads.
     const id = try c.session.id(c.a);
     const items = try c.provider.readHistory(c.a, id, .{ .cwd = check_dir }, &c.diag);
     var found = false;
     for (items) |item| if (item.kind == .user_message and std.mem.eql(u8, item.input_turn_id, host_turn)) {
         found = true;
     };
-    c.r.observed("D59 Input.turn_id in history", "history input_turn_id found={}", .{found});
+    c.r.expect(found, "D59 Input.turn_id in history", "history input_turn_id found={}", .{found});
 }
 
 fn checkSteer(c: *Ctx, name: []const u8) !void {

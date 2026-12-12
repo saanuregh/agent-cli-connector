@@ -12,8 +12,11 @@
 // Messages that need no answer travel as status updates whose key starts
 // with the token: "<token>:event" forwards subagent and workflow events,
 // "<token>:subagents" reports that pi-subagents answers its RPC channels,
-// "<token>:user" reports the session entry of each user message, and
-// "<token>:control" answers the control command. The host runs the
+// "<token>:tools" reports the active tools, and "<token>:control" answers
+// the control command. Each user message's session entry is a request,
+// {kind: "user", entryId, timestamp}: the host answers {turnId} with the
+// turn ID its input carried, and a non-empty one is stored in an
+// "agent-cli-turn" entry {entryId, turnId}, which session history reads. The host runs the
 // control command by sending the prompt "/agent-cli-control <JSON>"; Pi
 // runs extension commands at once, even during a run, and records no turn
 // for them. Its actions are "rewind", "service_tier", and "stop_subagent".
@@ -110,7 +113,7 @@ export default function (pi: any) {
 	// identity at the next event. Extension handlers run before Pi prints
 	// an event, so the report reaches the host before that event.
 	const submitted: any[] = [];
-	function reportUserEntries(ctx: any) {
+	async function reportUserEntries(ctx: any) {
 		if (submitted.length === 0) return;
 		const entries: any[] = ctx.sessionManager?.getEntries?.() ?? [];
 		for (let i = 0; i < submitted.length; i++) {
@@ -121,7 +124,14 @@ export default function (pi: any) {
 			}
 			if (!entry) continue;
 			submitted.splice(i--, 1);
-			ctx.ui?.setStatus?.(`${token}:user`, JSON.stringify({ entryId: entry.id, timestamp: message.timestamp }));
+			try {
+				const answer = await ask(ctx, { kind: "user", entryId: entry.id, timestamp: message.timestamp });
+				if (typeof answer?.turnId === "string" && answer.turnId) {
+					pi.appendEntry("agent-cli-turn", { entryId: entry.id, turnId: answer.turnId });
+				}
+			} catch (err) {
+				ctx.ui?.notify?.(`agent-cli-connector: turn ID not stored: ${err instanceof Error ? err.message : String(err)}`, "error");
+			}
 		}
 	}
 	pi.on("message_end", async (event: any, _ctx: any) => {
@@ -131,7 +141,7 @@ export default function (pi: any) {
 	pi.on("message_start", async (_event: unknown, ctx: any) => reportUserEntries(ctx));
 	pi.on("turn_end", async (_event: unknown, ctx: any) => reportUserEntries(ctx));
 	pi.on("agent_end", async (_event: unknown, ctx: any) => {
-		reportUserEntries(ctx);
+		await reportUserEntries(ctx);
 		submitted.length = 0;
 	});
 
