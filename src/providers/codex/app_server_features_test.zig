@@ -292,3 +292,22 @@ test "a continuation starts a turn without input, and one interrupted early is n
     try std.testing.expectEqual(@as(usize, 1), starts.len);
     try std.testing.expect(std.mem.indexOf(u8, starts[0], "\"input\":[]") != null);
 }
+
+test "a refused interrupt followed at once by the turn's completion leaves the turn completed" {
+    try skipOnWindows();
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    const provider = try root.create(fixture.env, .{ .path = fixture.path });
+    defer provider.deinit();
+    const session = try provider.start(.{}, null);
+    defer session.deinit();
+    const turn = try session.send(.{ .text = "refuse" }, null);
+    (try waitFor(session, .turn_started)).destroy();
+    var diag: agent.Diagnostics = .{};
+    try std.testing.expectError(error.Protocol, turn.interrupt(&diag));
+    try std.testing.expectEqualStrings("refused", diag.info.?.message);
+    const result = try turn.wait(a, timeout, null);
+    try std.testing.expectEqual(types.TurnStatus.completed, result.status);
+    try std.testing.expect(result.@"error" == null);
+}

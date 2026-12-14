@@ -139,4 +139,5 @@ test {
     _ = @import("history.zig");
     _ = @import("live_test.zig");
     _ = @import("app_server_test.zig");
+    _ = @import("client_test.zig");
 }

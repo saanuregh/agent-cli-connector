@@ -18,6 +18,7 @@ const types = agent.types;
 /// "human" and "tool" send an approval and a host tool call, "spend" and
 /// "unauth" fail, and "stuck", "long", and "drop" run until interrupted. A
 /// "stuck" turn's interrupt is refused naming the running turn "real". A
+/// "refuse" turn's interrupt is refused and the turn completes right after. A
 /// steer whose text starts with "keep" is recorded as a user message.
 /// "bgterm" leaves background terminal pty-5 running until it is
 /// terminated; "bgpages" lists 25 pages of one terminal each; "spawn" leaves subagent thread ch1 running, which ends 0.5 s
@@ -83,11 +84,11 @@ const script =
     \\    turn/steer) r='{"turnId":"tu'"$turn"'"}';;
     \\    turn/interrupt)
     \\      r='{}'
-    \\      case "$mode:$l" in stuck:*'"turnId":"real"'*) ;; stuck:*) e='{"code":-32600,"message":"expected active turn id `tu'"$turn"'` but found `real`"}';; esac;;
+    \\      case "$mode:$l" in stuck:*'"turnId":"real"'*) ;; stuck:*) e='{"code":-32600,"message":"expected active turn id `tu'"$turn"'` but found `real`"}';; refuse:*) e='{"code":-32603,"message":"refused"}';; esac;;
     \\    *) r='{"method":"'"$method"'"}';;
     \\  esac
     \\  [ "$mode:$method" = hang:turn/interrupt ] && continue
-    \\  if [ -n "$e" ]; then say "{\"id\":$id,\"error\":$e}"; continue; fi
+    \\  if [ -n "$e" ]; then say "{\"id\":$id,\"error\":$e}"; [ "$mode:$method" = refuse:turn/interrupt ] && done_turn "tu$turn"; continue; fi
     \\  say "{\"id\":$id,\"result\":$r}"
     \\  case "$method" in
     \\    turn/start) ;;
@@ -150,7 +151,7 @@ const script =
     \\      say '{"method":"turn/started","params":{"threadId":"ch1","turn":{"id":"ct1","status":"inProgress","items":[],"rootTurnId":"tu'"$turn"'"}}}'
     \\      done_turn "tu$turn";;
     \\    hang) say '{"method":"turn/started","params":{"threadId":"ch1","turn":{"id":"ct1","status":"inProgress","items":[],"rootTurnId":"tu'"$turn"'"}}}';;
-    \\    long|drop) ;;
+    \\    long|drop|refuse) ;;
     \\    *) done_turn "tu$turn";;
     \\  esac
     \\done
