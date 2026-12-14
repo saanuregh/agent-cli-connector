@@ -8,6 +8,7 @@ const types = agent.types;
 const JsonView = agent.json.JsonView;
 const kit = agent.providerkit;
 const eql = kit.eql;
+const simpleDiff = kit.simpleDiff;
 
 /// Former Claude Code tool names and their current names, from the Agent
 /// SDK's LEGACY_TOOL_NAME_ALIASES.
@@ -270,34 +271,6 @@ pub fn editChanges(a: Allocator, tool: []const u8, input: JsonView, result: Json
         }
     }
     return a.dupe(types.FileChange, &.{change});
-}
-
-/// Renders a replacement as a unified diff without context.
-pub fn simpleDiff(a: Allocator, path: []const u8, old: []const u8, new: []const u8) Allocator.Error![]const u8 {
-    var b: std.ArrayList(u8) = .empty;
-    try b.print(a, "--- a/{s}\n+++ b/{s}\n", .{ path, path });
-    const old_n = lineCount(old);
-    const new_n = lineCount(new);
-    try b.print(a, "@@ -{d},{d} +{d},{d} @@\n", .{ @min(1, old_n), old_n, @min(1, new_n), new_n });
-    try appendLines(a, &b, '-', old);
-    try appendLines(a, &b, '+', new);
-    return b.items;
-}
-
-fn lineCount(s: []const u8) usize {
-    if (s.len == 0) return 0;
-    return std.mem.count(u8, std.mem.trimEnd(u8, s, "\n")[0..], "\n") + 1;
-}
-
-fn appendLines(a: Allocator, b: *std.ArrayList(u8), mark: u8, s: []const u8) Allocator.Error!void {
-    if (s.len == 0) return;
-    const body = if (std.mem.endsWith(u8, s, "\n")) s[0 .. s.len - 1] else s;
-    var it = std.mem.splitScalar(u8, body, '\n');
-    while (it.next()) |l| {
-        try b.append(a, mark);
-        try b.appendSlice(a, l);
-        try b.append(a, '\n');
-    }
 }
 
 /// Whether a server tool result's content is an error, such as

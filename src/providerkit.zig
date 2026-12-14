@@ -499,6 +499,34 @@ test "parseVersion and time" {
     try std.testing.expect(compareVersions("2.1.10", "2.1.9") > 0);
 }
 
+/// Renders a replacement as a unified diff without context.
+pub fn simpleDiff(a: Allocator, path: []const u8, old: []const u8, new: []const u8) Allocator.Error![]const u8 {
+    var b: std.ArrayList(u8) = .empty;
+    try b.print(a, "--- a/{s}\n+++ b/{s}\n", .{ path, path });
+    const old_n = diffLineCount(old);
+    const new_n = diffLineCount(new);
+    try b.print(a, "@@ -{d},{d} +{d},{d} @@\n", .{ @min(1, old_n), old_n, @min(1, new_n), new_n });
+    try appendDiffLines(a, &b, '-', old);
+    try appendDiffLines(a, &b, '+', new);
+    return b.items;
+}
+
+fn diffLineCount(s: []const u8) usize {
+    if (s.len == 0) return 0;
+    return std.mem.count(u8, std.mem.trimEnd(u8, s, "\n")[0..], "\n") + 1;
+}
+
+fn appendDiffLines(a: Allocator, b: *std.ArrayList(u8), mark: u8, s: []const u8) Allocator.Error!void {
+    if (s.len == 0) return;
+    const body = if (std.mem.endsWith(u8, s, "\n")) s[0 .. s.len - 1] else s;
+    var it = std.mem.splitScalar(u8, body, '\n');
+    while (it.next()) |l| {
+        try b.append(a, mark);
+        try b.appendSlice(a, l);
+        try b.append(a, '\n');
+    }
+}
+
 /// A plan as Markdown task-list text ("- [x] done", "- [-] doing",
 /// "- [ ] todo"), the text of a plan item.
 pub fn planText(a: Allocator, steps: []const types.PlanStep) Allocator.Error![]const u8 {

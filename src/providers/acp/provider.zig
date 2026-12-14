@@ -8,7 +8,8 @@ const errors = kit.errors;
 const Error = errors.Error;
 const Diagnostics = errors.Diagnostics;
 const options = @import("options.zig");
-const acp_session = @import("session.zig");
+const AcpSession = @import("session.zig").AcpSession;
+const launch = @import("launch.zig");
 
 const name = @import("root.zig").name;
 
@@ -20,18 +21,39 @@ pub const Provider = struct {
     pub fn of(ptr: *anyopaque) *Provider {
         return @ptrCast(@alignCast(ptr));
     }
+
+    pub fn startupTimeoutMs(provider: *const Provider) i64 {
+        return kit.orDefault(provider.options.startup_timeout_ms, kit.default_startup_timeout_ms);
+    }
+
+    pub fn shutdownGraceMs(provider: *const Provider) i64 {
+        return kit.orDefault(provider.options.shutdown_grace_ms, kit.default_shutdown_grace_ms);
+    }
 };
 
 /// The upper bound: what the library can do with an agent that advertises
 /// everything. Each session narrows it to what its agent advertised.
+/// The method flags come from the vtables.
 pub const capabilities: types.Capabilities = .{
     .streaming = true,
+    .reasoning_stream = true,
+    .images = true,
+    .queue = true,
+    .permission_prompt = true,
+    .elicitation = true,
+    .mcp_servers = true,
+    .resume_session = true,
+    .system_prompt = true,
+    .plans = true,
+    .tool_output_stream = true,
+    .background_turns = true,
+    .native_requests = true,
 };
 
-const vtable: kit.ProviderVTable = .{
+pub const vtable: kit.ProviderVTable = .{
     .name = name,
     .capabilities = capabilities,
-    .session = &acp_session.vtable,
+    .session = &AcpSession.vtable,
     .start = start,
     .deinit = deinit,
 };
@@ -56,8 +78,5 @@ fn deinit(ptr: *anyopaque) void {
 }
 
 fn start(ptr: *anyopaque, opts: agent.StartOptions, diag: ?*Diagnostics) Error!*agent.Session {
-    _ = opts;
-    const provider = Provider.of(ptr);
-    try provider.options.validate(name, diag);
-    return errors.unsupported(diag, name, "start");
+    return launch.start(Provider.of(ptr), opts, diag);
 }

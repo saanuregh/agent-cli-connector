@@ -1,0 +1,265 @@
+//! The scripted fake ACP agent and the fixture that runs it. One `/bin/sh`
+//! script plays any generation, so each test case runs on version 1 and 2.
+const std = @import("std");
+const agent = @import("agent");
+const types = agent.types;
+const acp_options = @import("options.zig");
+
+/// The fake agent. Its first argument is the agent it plays: `v1`, `v2`,
+/// `dual` (answers the version asked for), or `odd` (version 2 in the v1
+/// shape). It logs every line it reads to wire.log and its arguments to
+/// argv.log, and answers unknown methods with -32601.
+///
+/// The helpers hide the generation: `up` sends a session/update, `begin`
+/// sends the v2 prompt result and `running` (nothing in v1), `finish`
+/// ends the turn the generation's way, `chunk` adds the v2 message ID,
+/// and `tool` creates a tool call. A prompt's first word picks the turn:
+/// say, think, tool, plan, usage, mode, ext, fail, auth, or anything else
+/// for an empty turn. Version 1 offers session/load and no session/resume,
+/// so resuming replays the history. With the file no_delete in its
+/// directory the agent offers no session/delete.
+const script =
+    \\#!/bin/sh
+    \\dir=$(dirname "$0")
+    \\printf '%s\n' "$*" >> "$dir/argv.log"
+    \\kind=$1
+    \\g=1
+    \\sid=s1
+    \\turn=0
+    \\model=fast; effort=low; mode=ask
+    \\say() { printf '%s\n' "$1"; }
+    \\reply() { say '{"jsonrpc":"2.0","id":'"$id"',"result":'"$1"'}'; }
+    \\fail() { say '{"jsonrpc":"2.0","id":'"$id"',"error":{"code":'"$1"',"message":"'"$2"'"}}'; }
+    \\up() { say '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"'"$sid"'","update":'"$1"'}}'; }
+    \\begin() { if [ $g = 2 ]; then reply '{"messageId":"u'"$turn"'"}'; up '{"sessionUpdate":"state_update","state":"running"}'; fi; }
+    \\finish() { if [ $g = 1 ]; then reply '{"stopReason":"'"$1"'"}'; else up '{"sessionUpdate":"state_update","state":"idle","stopReason":"'"$1"'"}'; fi; }
+    \\chunk() { if [ $g = 1 ]; then up '{"sessionUpdate":"'"$1"'","content":{"type":"text","text":"'"$2"'"}}'; else up '{"sessionUpdate":"'"$1"'","messageId":"'"$3"'","content":{"type":"text","text":"'"$2"'"}}'; fi; }
+    \\tool() { if [ $g = 1 ]; then up '{"sessionUpdate":"tool_call",'"$1"'}'; else up '{"sessionUpdate":"tool_call_update",'"$1"'}'; fi; }
+    \\opts() {
+    \\  o='{"id":"model","configId":"model","name":"Model","category":"model","type":"select","currentValue":"'"$model"'","options":[{"value":"fast","name":"Fast"},{"value":"smart","name":"Smart"}]}'
+    \\  o="$o"',{"id":"effort","configId":"effort","name":"Effort","category":"thought_level","type":"select","currentValue":"'"$effort"'","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]}'
+    \\  [ $g = 2 ] && o="$o"',{"configId":"mode","name":"Mode","category":"mode","type":"select","currentValue":"'"$mode"'","options":[{"value":"ask","name":"Ask"},{"value":"code","name":"Code"}]}'
+    \\  printf '[%s]' "$o"
+    \\}
+    \\setup() {
+    \\  r='"configOptions":'"$(opts)"
+    \\  [ $g = 1 ] && r="$r"',"modes":{"currentModeId":"'"$mode"'","availableModes":[{"id":"ask","name":"Ask"},{"id":"code","name":"Code"}]}'
+    \\  [ -n "$1" ] && r='"sessionId":"'"$1"'",'"$r"
+    \\  reply "{$r}"
+    \\}
+    \\field() { printf '%s' "$l" | sed -n 's/.*"'"$1"'":"\([^"]*\)".*/\1/p'; }
+    \\while IFS= read -r l; do
+    \\  printf '%s\n' "$l" >> "$dir/wire.log"
+    \\  id=$(printf '%s' "$l" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\),"method".*/\1/p')
+    \\  method=$(printf '%s' "$l" | sed -n 's/^{"jsonrpc":"2.0","id":[0-9]*,"method":"\([^"]*\)".*/\1/p')
+    \\  [ -z "$id" ] && continue
+    \\  case "$method" in
+    \\    initialize)
+    \\      want=$(printf '%s' "$l" | sed -n 's/.*"params":{"protocolVersion":\([0-9]*\).*/\1/p')
+    \\      case "$kind" in v2) g=2;; dual) g=$want;; *) g=1;; esac
+    \\      if [ $g = 2 ] && [ "$want" -lt 2 ]; then fail -32022 "Unsupported protocol version"; continue; fi
+    \\      del='"delete":{},'; [ -e "$dir/no_delete" ] && del=
+    \\      if [ $g = 1 ]; then
+    \\        v=1; [ "$kind" = odd ] && v=2
+    \\        reply '{"protocolVersion":'"$v"',"agentInfo":{"name":"fake","version":"1.0"},"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true},"mcpCapabilities":{"http":true},"sessionCapabilities":{'"$del"'"close":{},"title":{}}},"authMethods":[]}'
+    \\      else
+    \\        reply '{"protocolVersion":2,"info":{"name":"fake","version":"2.0"},"capabilities":{"session":{'"$del"'"prompt":{"image":{}},"mcp":{"stdio":{},"http":{}},"title":{}}},"authMethods":[]}'
+    \\      fi;;
+    \\    session/new) sid=s1; setup s1;;
+    \\    session/load)
+    \\      sid=$(field sessionId)
+    \\      chunk user_message_chunk "old question" u0
+    \\      chunk agent_message_chunk "old answer" m0
+    \\      setup;;
+    \\    session/resume) sid=$(field sessionId); setup;;
+    \\    session/set_config_option)
+    \\      v=$(field value)
+    \\      case "$(field configId)" in model) model=$v;; effort) effort=$v;; mode) mode=$v;; esac
+    \\      reply '{"configOptions":'"$(opts)"'}';;
+    \\    session/set_mode) mode=$(field modeId); reply '{}';;
+    \\    session/set_title|session/delete|session/close) reply '{}';;
+    \\    _vendor/echo) reply '{"echo":true}';;
+    \\    session/prompt)
+    \\      turn=$((turn+1))
+    \\      w=$(printf '%s' "$l" | sed -n 's/.*"prompt":\[{"type":"text","text":"\([a-z]*\).*/\1/p')
+    \\      case "$w" in
+    \\        say) begin; chunk agent_message_chunk "hi" "m$turn"; chunk agent_message_chunk " there" "m$turn"; finish end_turn;;
+    \\        think) begin; chunk agent_thought_chunk "hmm" "t$turn"; chunk agent_message_chunk "done" "m$turn"; finish end_turn;;
+    \\        tool)
+    \\          begin
+    \\          tool '"toolCallId":"c1","title":"Edit a.txt","kind":"edit","status":"in_progress","locations":[{"path":"/w/a.txt"}],"rawInput":{"path":"/w/a.txt"}'
+    \\          if [ $g = 1 ]; then d='{"type":"diff","path":"/w/a.txt","oldText":"a\n","newText":"b\n"}'
+    \\          else d='{"type":"diff","changes":[{"operation":"modify","path":"/w/a.txt"}],"patch":{"format":"git_patch","text":"--- a/w/a.txt"}}'; fi
+    \\          up '{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed","content":['"$d"'],"rawOutput":{"ok":true}}'
+    \\          finish end_turn;;
+    \\        plan)
+    \\          begin
+    \\          e='"entries":[{"content":"read","priority":"high","status":"completed"},{"content":"write","priority":"low","status":"in_progress"}]'
+    \\          if [ $g = 1 ]; then up '{"sessionUpdate":"plan",'"$e"'}'; else up '{"sessionUpdate":"plan_update","plan":{"type":"items","planId":"p1",'"$e"'}}'; fi
+    \\          finish end_turn;;
+    \\        usage) begin; up '{"sessionUpdate":"usage_update","used":1200,"size":200000,"cost":{"amount":0.5,"currency":"USD"}}'; finish end_turn;;
+    \\        mode)
+    \\          begin; mode=code; model=smart
+    \\          [ $g = 1 ] && up '{"sessionUpdate":"current_mode_update","currentModeId":"code"}'
+    \\          up '{"sessionUpdate":"config_option_update","configOptions":'"$(opts)"'}'
+    \\          finish end_turn;;
+    \\        ext)
+    \\          begin
+    \\          up '{"sessionUpdate":"_vendor_thing","x":1}'
+    \\          say '{"jsonrpc":"2.0","method":"_vendor/ping","params":{"n":1}}'
+    \\          say '{"jsonrpc":"2.0","id":"q1","method":"_vendor/ask","params":{}}'
+    \\          finish end_turn;;
+    \\        fail)
+    \\          if [ $g = 1 ]; then fail -32603 "model crashed"
+    \\          else begin; up '{"sessionUpdate":"state_update","state":"idle","stopReason":"error","error":{"code":-32603,"message":"model crashed"}}'; fi;;
+    \\        auth) fail -32000 "sign in first";;
+    \\        *) begin; finish end_turn;;
+    \\      esac;;
+    \\    *) fail -32601 "Method not found";;
+    \\  esac
+    \\done
+;
+
+/// Logs its arguments without the first, which it drops, then runs the
+/// rest.
+const wrapper =
+    \\#!/bin/sh
+    \\printf 'wrapped %s\n' "$*" >> "$(dirname "$0")/argv.log"
+    \\shift
+    \\exec "$@"
+;
+
+pub const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } };
+
+/// The generations every session test runs under.
+pub const generations = [_]Generation{ .v1, .v2 };
+pub const Generation = enum { v1, v2 };
+
+pub const Fixture = struct {
+    tmp: std.testing.TmpDir,
+    arena: std.heap.ArenaAllocator,
+    env: agent.Env,
+    path: []const u8,
+    wrapper_path: []const u8,
+    dir: []const u8,
+
+    pub fn init() !Fixture {
+        const io = std.testing.io;
+        var fixture: Fixture = .{
+            .tmp = std.testing.tmpDir(.{}),
+            .arena = .init(std.testing.allocator),
+            .env = .{ .io = io, .gpa = std.testing.allocator, .environ = std.testing.environ },
+            .path = "",
+            .wrapper_path = "",
+            .dir = "",
+        };
+        errdefer fixture.deinit();
+        const a = fixture.arena.allocator();
+        try fixture.tmp.dir.writeFile(io, .{ .sub_path = "agent.sh", .data = script, .flags = .{ .permissions = .executable_file } });
+        try fixture.tmp.dir.writeFile(io, .{ .sub_path = "wrap.sh", .data = wrapper, .flags = .{ .permissions = .executable_file } });
+        fixture.path = try fixture.tmp.dir.realPathFileAlloc(io, "agent.sh", a);
+        fixture.wrapper_path = try fixture.tmp.dir.realPathFileAlloc(io, "wrap.sh", a);
+        fixture.dir = std.fs.path.dirname(fixture.path).?;
+        return fixture;
+    }
+
+    pub fn deinit(fixture: *Fixture) void {
+        fixture.arena.deinit();
+        fixture.tmp.cleanup();
+    }
+
+    /// Provider options that run the fake as agent `kind` (v1, v2, dual,
+    /// or odd), asking for `max_version`.
+    pub fn optionsFor(fixture: *Fixture, kind: []const u8, max_version: u16) acp_options.Options {
+        const command = fixture.arena.allocator().dupe([]const u8, &.{ fixture.path, kind }) catch @panic("out of memory");
+        return .{ .command = command, .max_protocol_version = max_version };
+    }
+
+    /// Provider options for generation `gen`.
+    pub fn options(fixture: *Fixture, gen: Generation) acp_options.Options {
+        return switch (gen) {
+            .v1 => fixture.optionsFor("v1", 0),
+            .v2 => fixture.optionsFor("v2", 2),
+        };
+    }
+
+    /// Creates an empty file in the script's directory.
+    pub fn touch(fixture: *Fixture, name: []const u8) !void {
+        try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = "" });
+    }
+
+    /// The lines the script logged to `name`.
+    pub fn log(fixture: *Fixture, name: []const u8) ![]const u8 {
+        return fixture.tmp.dir.readFileAlloc(std.testing.io, name, fixture.arena.allocator(), .limited(1 << 20));
+    }
+
+    /// The logged lines holding `needle`.
+    pub fn linesWith(fixture: *Fixture, name: []const u8, needle: []const u8) ![]const []const u8 {
+        const a = fixture.arena.allocator();
+        var out: std.ArrayList([]const u8) = .empty;
+        var lines = std.mem.splitScalar(u8, fixture.log(name) catch "", '\n');
+        while (lines.next()) |line| if (std.mem.indexOf(u8, line, needle) != null) try out.append(a, line);
+        return out.items;
+    }
+
+    /// Waits up to the test timeout until a logged line holds `needle`.
+    pub fn waitForLine(fixture: *Fixture, name: []const u8, needle: []const u8) ![]const u8 {
+        for (0..200) |_| {
+            const lines = try fixture.linesWith(name, needle);
+            if (lines.len > 0) return lines[0];
+            std.testing.io.sleep(.fromMilliseconds(50), .awake) catch {};
+        }
+        return error.TestExpectedLine;
+    }
+
+    /// Reads the session's events until a `turn_completed`, copied into the
+    /// fixture's arena.
+    pub fn turnEvents(fixture: *Fixture, session: *agent.Session) ![]const types.Event {
+        const a = fixture.arena.allocator();
+        var out: std.ArrayList(types.Event) = .empty;
+        while (true) {
+            const owned = try session.nextEvent(timeout);
+            defer owned.destroy();
+            try out.append(a, try agent.providerkit.clone(types.Event, a, owned.event));
+            if (owned.event.kind() == .turn_completed) return out.items;
+        }
+    }
+
+    /// Reads the session's events that are already queued.
+    pub fn queuedEvents(fixture: *Fixture, session: *agent.Session) ![]const types.Event {
+        const a = fixture.arena.allocator();
+        var out: std.ArrayList(types.Event) = .empty;
+        const short: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } };
+        while (session.nextEvent(short)) |owned| {
+            defer owned.destroy();
+            try out.append(a, try agent.providerkit.clone(types.Event, a, owned.event));
+        } else |_| {}
+        return out.items;
+    }
+};
+
+/// The first event of kind `tag` whose item has ID `item_id` (any when
+/// empty), or null.
+pub fn find(events: []const types.Event, tag: std.meta.Tag(types.Event.Payload), item_id: []const u8) ?types.Event {
+    for (events) |ev| {
+        if (ev.kind() != tag) continue;
+        if (item_id.len == 0) return ev;
+        const item = switch (ev.payload) {
+            .item_started => |c| c.item,
+            .item_updated => |c| c.item,
+            .item_completed => |c| c.item,
+            else => return ev,
+        };
+        if (std.mem.eql(u8, item.id, item_id)) return ev;
+    }
+    return null;
+}
+
+/// How many events are of kind `tag`.
+pub fn count(events: []const types.Event, tag: std.meta.Tag(types.Event.Payload)) usize {
+    var n: usize = 0;
+    for (events) |ev| {
+        if (ev.kind() == tag) n += 1;
+    }
+    return n;
+}
