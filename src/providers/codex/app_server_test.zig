@@ -580,6 +580,7 @@ test "an interrupt waits once for Codex, not once more per subagent turn" {
     const waited = std.Io.Clock.awake.now(io).toMilliseconds() - began;
     try std.testing.expect(waited < agent.providerkit.interrupt_ack_timeout_ms + 1000);
     const interrupts = try fixture.linesWith("wire.log", "\"turn/interrupt\"");
+    errdefer std.debug.print("waited {d} ms; wire.log:\n{s}\n", .{ waited, fixture.log("wire.log") catch "" });
     try std.testing.expectEqual(@as(usize, 2), interrupts.len);
 }
 
