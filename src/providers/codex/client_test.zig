@@ -1,7 +1,8 @@
 //! Behavior tests of the app-server connection itself, against a small
 //! scripted app-server: the bytes it writes, call errors and their texts,
-//! calls cancelled by owner, the requests it answers on its own, a thread
-//! registered after the app-server exited, and the bounds on notifications
+//! calls cancelled by owner, the requests it answers on its own (also one
+//! sent before initialize), sessions ended by an exit error, and the bounds
+//! on notifications
 //! held for unregistered threads. The script logs every line it reads to
 //! wire.log.
 const std = @import("std");
@@ -11,7 +12,9 @@ const CodexSession = @import("session.zig").CodexSession;
 const provider = @import("provider.zig");
 const types = agent.types;
 
-/// Answers initialize (unless the file "mute" exists) and every other
+/// When the file "early" exists, first sends the server request
+/// currentTime/read (q1) before reading anything. Answers initialize
+/// (unless the file "mute" exists) and every other
 /// request with {}, except: "test/hold" is never answered, "test/exit"
 /// exits with status 0 and "test/crash" with status 3 without answering,
 /// "test/fail" fails with a codexErrorInfo, "test/ask" first sends the
@@ -22,6 +25,7 @@ const script =
     \\#!/bin/sh
     \\dir=$(dirname "$0")
     \\say() { printf '%s\n' "$1"; }
+    \\[ -e "$dir/early" ] && say '{"id":"q1","method":"currentTime/read"}'
     \\while IFS= read -r l; do
     \\  printf '%s\n' "$l" >> "$dir/wire.log"
     \\  id=$(printf '%s' "$l" | sed -n 's/^{"id":\([0-9]*\),.*/\1/p')
@@ -214,6 +218,22 @@ test "requests for no thread: currentTime/read is answered and others are refuse
     try std.testing.expectEqualStrings(refused, lines[lines.len - 1]);
 }
 
+test "a request the app-server sends before initialize is answered, and start completes" {
+    if (comptime skip_windows) return error.SkipZigTest;
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "early", .data = "" });
+    const before = fixture.env.nowMs();
+    const client = try fixture.start();
+    defer client.release();
+    try std.testing.expectEqualStrings("0.163.0", client.version());
+    const time = try fixture.waitForLine("{\"id\":\"q1\"");
+    const prefix = "{\"id\":\"q1\",\"result\":{\"currentTimeAt\":";
+    try std.testing.expect(std.mem.startsWith(u8, time, prefix) and std.mem.endsWith(u8, time, "}}"));
+    const now = try std.fmt.parseInt(i64, time[prefix.len .. time.len - 2], 10);
+    try std.testing.expect(now >= before and now <= fixture.env.nowMs());
+}
+
 test "a call error carries the JSON-RPC code, message, data, and the codexErrorInfo as its code" {
     if (comptime skip_windows) return error.SkipZigTest;
     var fixture: Fixture = try .init();
@@ -230,12 +250,16 @@ test "a call error carries the JSON-RPC code, message, data, and the codexErrorI
     try std.testing.expectEqualStrings("{\"codexErrorInfo\":{\"usageLimitExceeded\":{\"resetsAt\":1}}}", info.data.?.bytes);
 }
 
-test "a thread registered after the app-server exited ends at once with the exit error" {
+test "an exit error ends registered sessions and threads registered later with the connection's error" {
     if (comptime skip_windows) return error.SkipZigTest;
     var fixture: Fixture = try .init();
     defer fixture.deinit();
+    const a = fixture.arena.allocator();
     const client = try fixture.start();
     defer client.release();
+    const registered = try fixture.session();
+    defer registered.discard();
+    client.register(registered, "th1");
     var diag: agent.Diagnostics = .{};
     try std.testing.expectError(error.Exit, client.call(fixture.arena.allocator(), "test/crash", null, .{}, &diag));
     const message = try fixture.arena.allocator().dupe(u8, diag.info.?.message);
@@ -245,6 +269,14 @@ test "a thread registered after the app-server exited ends at once with the exit
         std.testing.io.sleep(.fromMilliseconds(20), .awake) catch {};
     }
     try std.testing.expect(client.hasEnded());
+    const core = client.rpc.endError().?;
+    try std.testing.expectEqual(types.ErrorKind.exit, core.kind);
+    try std.testing.expectEqualStrings(message, core.message);
+    try std.testing.expect(registered.rt().isFinished());
+    const ended = registered.rt().endError(a).?;
+    try std.testing.expectEqual(core.kind, ended.kind);
+    try std.testing.expectEqualStrings(core.message, ended.message);
+    try std.testing.expectEqualStrings(core.stderr, ended.stderr);
 
     const codex = try fixture.session();
     defer codex.discard();

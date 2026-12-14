@@ -26,7 +26,9 @@ const acp_options = @import("options.zig");
 /// (answering the state in auth_state, default authenticated), loop_cursor
 /// makes session/list repeat its second page cursor, busy_on_set makes
 /// session/set_config_option report running and idle before its answer, and
-/// login_hold leaves authenticate and auth/login unanswered.
+/// login_hold leaves authenticate and auth/login unanswered, and
+/// early_request makes its first line the request _x/early (ID "early"),
+/// sent before it reads initialize.
 /// session/list has three sessions on two pages.
 ///
 /// Turns that wait for the client send their request with ID `r<turn>`:
@@ -53,6 +55,7 @@ const script =
     \\sid=s1
     \\turn=0
     \\model=fast; effort=low; mode=ask
+    \\[ -e "$dir/early_request" ] && printf '%s\n' '{"jsonrpc":"2.0","id":"early","method":"_x/early","params":{}}'
     \\say() { printf '%s\n' "$1"; }
     \\reply() { say '{"jsonrpc":"2.0","id":'"$id"',"result":'"$1"'}'; }
     \\fail() { say '{"jsonrpc":"2.0","id":'"$id"',"error":{"code":'"$1"',"message":"'"$2"'"}}'; }

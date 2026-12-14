@@ -48,6 +48,20 @@ test "check reports the agent's version, and a missing executable in error" {
     try testing.expectEqualStrings(types.error_code.executable_not_found, status.@"error".?.code);
 }
 
+test "a request the agent sends before initialize is answered by the short-lived agent's refusal" {
+    try skipOnWindows();
+    var f: Fixture = try .init();
+    defer f.deinit();
+    try f.touch("early_request");
+    const provider = try root.create(f.env, f.options(.v1));
+    defer provider.deinit();
+    try testing.expect((try provider.check(f.arena.allocator(), null)).installed);
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":\"early\",\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}",
+        try f.waitForLine("wire.log", "\"id\":\"early\""),
+    );
+}
+
 test "listModels reads session/options, or a throwaway session it deletes" {
     try skipOnWindows();
     for (test_agent.generations) |gen| {

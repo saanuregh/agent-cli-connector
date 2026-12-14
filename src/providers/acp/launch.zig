@@ -103,15 +103,19 @@ fn open(acp: *AcpSession, diag: ?*Diagnostics) Error!void {
     const cfg = &acp.cfg;
 
     const proc = try processOptions(provider, a, cfg.*);
-    acp.conn = try Connection.start(acp.rt().env, proc, .{}, .{
+    // Stored before it runs, so the handlers can answer the first line;
+    // closing the session stops and frees it.
+    const conn = try Connection.create(acp.rt().env, name, .{}, .{
         .context = acp,
         .request = AcpSession.onRequest,
         .notification = AcpSession.onNotification,
         .exit = AcpSession.onExit,
         .tap = if (cfg.wire_tap) AcpSession.onTap else null,
-    }, diag);
+    });
+    acp.conn = conn;
+    try conn.run(proc, diag);
 
-    acp.agent = try initialize(provider, acp.conn.?, a, ca, diag);
+    acp.agent = try initialize(provider, conn, a, ca, diag);
     acp.translator.gen = acp.agent.generation;
     if (acp.agent.warning.len > 0) acp.rt().emitPayload(.{ .notice = .{ .level = .warning, .message = try std.fmt.allocPrint(a, "acp: {s}", .{acp.agent.warning}) } }, null);
 

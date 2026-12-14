@@ -39,9 +39,9 @@ pub const Config = struct {
 
 /// Receives what the agent sends on its own. Every function runs on the
 /// reader task and must not block on the agent: a call made there waits
-/// for an answer only the reader task can read. The reader starts inside
-/// `start`, so a function can run before `start` has returned the
-/// connection to its caller.
+/// for an answer only the reader task can read. The reader starts in
+/// `Connection.run`, so a function can use the connection the caller
+/// stored between `create` and `run`.
 pub const Handler = struct {
     context: *anyopaque,
     /// A request to answer with `reply` or `replyError`; `id` is its JSON
@@ -118,7 +118,8 @@ pub const Connection = struct {
     provider: []const u8,
     config: Config,
     handler: Handler,
-    proc: *Process = undefined,
+    /// Set by `run`; null before it and after it failed.
+    proc: ?*Process = null,
     next_id: std.atomic.Value(i64) = .init(0),
 
     mutex: Io.Mutex = .init,
@@ -133,33 +134,43 @@ pub const Connection = struct {
     /// Scratch for the line the reader handles; reset after each line.
     line_arena: std.heap.ArenaAllocator,
 
-    /// Starts the process. `opts.tap` is replaced by the handler's tap.
-    pub fn start(env: Env, opts: process.Options, config: Config, handler: Handler, diag: ?*Diagnostics) Error!*Connection {
-        const gpa = env.gpa;
-        const c = try gpa.create(Connection);
-        c.* = .{ .env = env, .provider = opts.provider, .config = config, .handler = handler, .end_arena = .init(gpa), .line_arena = .init(gpa) };
-        errdefer {
-            c.end_arena.deinit();
-            c.line_arena.deinit();
-            gpa.destroy(c);
-        }
-        var proc_opts = opts;
-        proc_opts.tap = if (handler.tap != null) .{ .context = c, .line = onTap } else null;
-        c.proc = try Process.start(env, proc_opts, .{ .context = c, .on_line = onLine, .on_exit = onExit }, diag);
+    /// Creates a connection without a process. Store it where the handler
+    /// finds it, then call `run`.
+    pub fn create(env: Env, provider: []const u8, config: Config, handler: Handler) Allocator.Error!*Connection {
+        const c = try env.gpa.create(Connection);
+        c.* = .{ .env = env, .provider = provider, .config = config, .handler = handler, .end_arena = .init(env.gpa), .line_arena = .init(env.gpa) };
         return c;
+    }
+
+    /// Starts the process and its reader. `opts.provider` and `opts.tap`
+    /// are replaced by the connection's. After a failure, only `stop` and
+    /// `destroy` remain to call.
+    pub fn run(c: *Connection, opts: process.Options, diag: ?*Diagnostics) Error!void {
+        var proc_opts = opts;
+        proc_opts.provider = c.provider;
+        proc_opts.tap = if (c.handler.tap != null) .{ .context = c, .line = onTap } else null;
+        const proc = try Process.spawn(c.env, proc_opts, .{ .context = c, .on_line = onLine, .on_exit = onExit }, diag);
+        c.proc = proc;
+        proc.run(diag) catch |e| {
+            // `run` stopped every task it started, so no handler still runs.
+            c.proc = null;
+            proc.destroy();
+            return e;
+        };
     }
 
     /// Stops the process: closes its input, waits up to `grace_ms`, then
     /// terminates it. Returns after the exit handler ran. Idempotent.
     pub fn stop(c: *Connection, grace_ms: i64) void {
         c.stopping.store(true, .release);
-        c.proc.stop(grace_ms);
+        if (c.proc) |proc| proc.stop(grace_ms);
     }
 
-    /// Frees the connection. Call after `stop`.
+    /// Frees the connection. Call after `stop`, unless `run` failed or was
+    /// never called.
     pub fn destroy(c: *Connection) void {
         const gpa = c.env.gpa;
-        c.proc.destroy();
+        if (c.proc) |proc| proc.destroy();
         for (c.calls.values()) |slot| slot.destroy(gpa);
         c.calls.deinit(gpa);
         c.cancelled_owners.deinit(gpa);
@@ -169,12 +180,20 @@ pub const Connection = struct {
     }
 
     pub fn hasExited(c: *Connection) bool {
-        return c.proc.hasExited();
+        return c.proc.?.hasExited();
     }
 
     /// How the process ended, copied into `a`; for start-up failures.
     pub fn exitInfo(c: *Connection, a: Allocator) Allocator.Error!types.ErrorInfo {
-        return c.proc.exitInfo(a);
+        return c.proc.?.exitInfo(a);
+    }
+
+    /// The exit error that calls fail with; null while the process runs,
+    /// after a clean exit, and after `stop`. Valid until `destroy`.
+    pub fn endError(c: *Connection) ?types.ErrorInfo {
+        c.mutex.lockUncancelable(c.env.io);
+        defer c.mutex.unlock(c.env.io);
+        return c.end_error;
     }
 
     // ------------------------------------------------------------ outgoing
@@ -191,7 +210,7 @@ pub const Connection = struct {
         const id = c.nextId();
         const line = try requestLine(a, c.config.dialect, id, method, params);
         try c.register(id, slot, diag);
-        c.proc.writeLine(line, diag) catch |e| {
+        c.proc.?.writeLine(line, diag) catch |e| {
             // A failed write can race the exit task, which may already hold
             // the slot; it must be done with it before the slot is freed.
             if (!c.forget(id)) slot.done.waitUncancelable(io);
@@ -221,14 +240,14 @@ pub const Connection = struct {
         defer arena.deinit();
         const id = c.nextId();
         const line = try requestLine(arena.allocator(), c.config.dialect, id, method, params);
-        if (on_answer == null) return c.proc.writeLine(line, diag);
+        if (on_answer == null) return c.proc.?.writeLine(line, diag);
         const slot = try gpa.create(Call);
         slot.* = .{ .on_answer = on_answer, .detached = true };
         c.register(id, slot, diag) catch |e| {
             slot.destroy(gpa);
             return e;
         };
-        c.proc.writeLine(line, diag) catch |e| {
+        c.proc.?.writeLine(line, diag) catch |e| {
             if (c.forget(id)) slot.destroy(gpa);
             return e;
         };
@@ -237,20 +256,20 @@ pub const Connection = struct {
     pub fn notify(c: *Connection, method: []const u8, params: ?RawJson, diag: ?*Diagnostics) Error!void {
         var arena: std.heap.ArenaAllocator = .init(c.env.gpa);
         defer arena.deinit();
-        return c.proc.writeLine(try notificationLine(arena.allocator(), c.config.dialect, method, params), diag);
+        return c.proc.?.writeLine(try notificationLine(arena.allocator(), c.config.dialect, method, params), diag);
     }
 
     /// Answers the process's request `id` with `result`.
     pub fn reply(c: *Connection, id: RawJson, result: RawJson, diag: ?*Diagnostics) Error!void {
         var arena: std.heap.ArenaAllocator = .init(c.env.gpa);
         defer arena.deinit();
-        return c.proc.writeLine(try resultLine(arena.allocator(), c.config.dialect, id, result), diag);
+        return c.proc.?.writeLine(try resultLine(arena.allocator(), c.config.dialect, id, result), diag);
     }
 
     pub fn replyError(c: *Connection, id: RawJson, code: i64, message: []const u8, diag: ?*Diagnostics) Error!void {
         var arena: std.heap.ArenaAllocator = .init(c.env.gpa);
         defer arena.deinit();
-        return c.proc.writeLine(try errorLine(arena.allocator(), c.config.dialect, id, code, message), diag);
+        return c.proc.?.writeLine(try errorLine(arena.allocator(), c.config.dialect, id, code, message), diag);
     }
 
     /// Fails the calls `owner` is waiting for, and those it makes until

@@ -82,6 +82,17 @@ pub const Process = struct {
 
     /// Starts the harness. `handler` starts receiving lines at once.
     pub fn start(env: Env, opts: Options, handler: Handler, diag: ?*Diagnostics) errors.Error!*Process {
+        const p = try spawn(env, opts, handler, diag);
+        p.run(diag) catch |e| {
+            p.destroy();
+            return e;
+        };
+        return p;
+    }
+
+    /// Starts the harness without reading its output: `handler` receives
+    /// nothing until `run`. Call `run` next, or `destroy` after a failed one.
+    pub fn spawn(env: Env, opts: Options, handler: Handler, diag: ?*Diagnostics) errors.Error!*Process {
         const gpa = env.gpa;
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
@@ -127,20 +138,36 @@ pub const Process = struct {
         p.child.stdout = null;
         p.child.stderr = null;
         p.stdin_writer = p.stdin.?.writerStreaming(env.io, &p.stdin_buf);
-
-        // Cancelable tasks rather than plain threads: a read blocked on a pipe
-        // that a descendant holds open can be stopped, so the readers are
-        // known to be done before the exit handler runs.
-        p.stdout_reader = env.io.concurrent(readStdout, .{p}) catch return p.startFailed(diag);
-        p.stderr_reader = env.io.concurrent(readStderr, .{p}) catch return p.startFailed(diag);
-        p.waiter = env.io.concurrent(waitExit, .{p}) catch return p.startFailed(diag);
         return p;
     }
 
-    /// Kills the harness. The process is leaked: a reader task may already
-    /// be running on it.
-    fn startFailed(p: *Process, diag: ?*Diagnostics) errors.Error {
+    /// Starts reading the output of a spawned harness and waiting for its
+    /// exit. On failure the harness is killed and reaped and no task runs
+    /// any more; only `destroy` remains to call.
+    pub fn run(p: *Process, diag: ?*Diagnostics) errors.Error!void {
+        const io = p.env.io;
+        // Cancelable tasks rather than plain threads: a read blocked on a pipe
+        // that a descendant holds open can be stopped, so the readers are
+        // known to be done before the exit handler runs.
+        p.stdout_reader = io.concurrent(readStdout, .{p}) catch return p.runFailed(.none, diag);
+        p.stderr_reader = io.concurrent(readStderr, .{p}) catch return p.runFailed(.stdout, diag);
+        p.waiter = io.concurrent(waitExit, .{p}) catch return p.runFailed(.readers, diag);
+    }
+
+    /// Stops the readers that started, then kills and reaps the harness.
+    fn runFailed(p: *Process, started: enum { none, stdout, readers }, diag: ?*Diagnostics) errors.Error {
+        const io = p.env.io;
+        switch (started) {
+            .none => {},
+            .stdout => p.stdout_reader.cancel(io),
+            .readers => {
+                p.stdout_reader.cancel(io);
+                p.stderr_reader.cancel(io);
+            },
+        }
         p.kill(.kill);
+        p.term = p.child.wait(io) catch null;
+        p.closeStdin();
         return errors.fail(diag, .internal, "{s}: cannot start reader tasks", .{p.provider});
     }
 
@@ -187,7 +214,7 @@ pub const Process = struct {
         p.waiter.await(p.env.io);
     }
 
-    /// Frees the process. Call after `stop`.
+    /// Frees the process. Call after `stop`, or after a failed `run`.
     pub fn destroy(p: *Process) void {
         p.stdout.close(p.env.io);
         p.stderr.close(p.env.io);
@@ -523,4 +550,25 @@ test "stop ends a harness that ignores its closed input" {
     p.destroy();
     // Grace, then terminate (ignored), then kill: well under the sleep.
     try std.testing.expect(started.untilNow(env.io, .awake).toMilliseconds() < 10_000);
+}
+
+test "a start whose reader tasks cannot all start kills the harness and leaks nothing" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest; // needs a POSIX shell
+    const gpa = std.testing.allocator;
+    const Ctx = struct {
+        fn line(_: *anyopaque, _: []const u8) void {}
+        fn exited(_: *anyopaque, _: ?types.ErrorInfo) void {}
+    };
+    var dummy: u8 = 0;
+    // Each limit stops a later task; the harness would run for a minute.
+    for (0..3) |limit| {
+        var threaded: Io.Threaded = .init(gpa, .{ .environ = std.testing.environ, .concurrent_limit = .limited(limit) });
+        defer threaded.deinit();
+        const env: Env = .{ .io = threaded.io(), .gpa = gpa, .environ = std.testing.environ };
+        const started = Io.Clock.awake.now(env.io);
+        var diag: Diagnostics = .{};
+        try std.testing.expectError(error.Internal, Process.start(env, .{ .provider = "sh", .argv = &.{ "sh", "-c", "echo out; echo err >&2; sleep 60" } }, .{ .context = &dummy, .on_line = Ctx.line, .on_exit = Ctx.exited }, &diag));
+        try std.testing.expectEqualStrings("sh: cannot start reader tasks", diag.info.?.message);
+        try std.testing.expect(started.untilNow(env.io, .awake).toMilliseconds() < 10_000);
+    }
 }

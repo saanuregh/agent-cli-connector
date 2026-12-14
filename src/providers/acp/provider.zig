@@ -127,7 +127,7 @@ pub const Scratch = struct {
     /// Absolute: the given directory or the temporary one.
     cwd: []const u8 = "",
     temp_dir: []const u8 = "",
-    /// Guards `conn` while starting and `updates`.
+    /// Guards `updates`.
     mutex: Io.Mutex = .init,
     updates: ?Updates = null,
 
@@ -150,15 +150,16 @@ pub const Scratch = struct {
             s.temp_dir = try kit.tempDir(provider.env, a, "agent-acp", diag);
             s.cwd = s.temp_dir;
         }
-        const conn = try Connection.start(provider.env, try launch.processOptions(provider, a, .{ .cwd = s.cwd }), .{}, .{
+        const conn = try Connection.create(provider.env, name, .{}, .{
             .context = s,
             .request = onRequest,
             .notification = onNotification,
             .exit = onExit,
-        }, diag);
-        s.mutex.lockUncancelable(provider.env.io);
+        });
+        // Stored before it runs, so `onRequest` can answer the first line;
+        // `deinit` stops and frees it.
         s.conn = conn;
-        s.mutex.unlock(provider.env.io);
+        try conn.run(try launch.processOptions(provider, a, .{ .cwd = s.cwd }), diag);
         s.agent = try launch.initialize(provider, conn, a, a, diag);
         return s;
     }
@@ -200,12 +201,8 @@ pub const Scratch = struct {
 
     fn onRequest(context: *anyopaque, _: Allocator, id: RawJson, method: []const u8, _: JsonView, _: []const u8) void {
         const s: *Scratch = @ptrCast(@alignCast(context));
-        s.mutex.lockUncancelable(s.provider.env.io);
-        const conn = s.conn;
-        s.mutex.unlock(s.provider.env.io);
         var diag: Diagnostics = .{};
-        const c = conn orelse return;
-        c.replyError(id, -32601, "Method not found", &diag) catch |e|
+        s.conn.?.replyError(id, -32601, "Method not found", &diag) catch |e|
             log.warn("acp: refusing {s} failed: {s}", .{ method, Diagnostics.of(&diag, e).message });
     }
 

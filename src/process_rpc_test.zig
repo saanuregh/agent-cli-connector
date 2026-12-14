@@ -9,6 +9,7 @@ const process_rpc = @import("process_rpc.zig");
 const Connection = process_rpc.Connection;
 const Dialect = process_rpc.Dialect;
 const Answer = process_rpc.Answer;
+const waitEvent = @import("providerkit.zig").waitEvent;
 const RawJson = json.RawJson;
 const JsonView = json.JsonView;
 
@@ -49,13 +50,19 @@ const Peer = struct {
     conn: *Connection = undefined,
 
     fn start(peer: *Peer, provider: []const u8, config: process_rpc.Config, exit_status: []const u8) !*Connection {
-        peer.conn = try Connection.start(.{ .io = io, .gpa = std.testing.allocator, .environ = std.testing.environ }, .{ .provider = provider, .argv = &.{ "/bin/sh", "-c", peer_script, "peer", exit_status } }, config, .{
+        return peer.startScript(provider, config, peer_script, exit_status);
+    }
+
+    fn startScript(peer: *Peer, provider: []const u8, config: process_rpc.Config, script: []const u8, arg: []const u8) !*Connection {
+        peer.conn = try Connection.create(.{ .io = io, .gpa = std.testing.allocator, .environ = std.testing.environ }, provider, config, .{
             .context = peer,
             .request = request,
             .notification = notification,
             .exit = exit,
             .tap = tap,
-        }, null);
+        });
+        errdefer peer.conn.destroy();
+        try peer.conn.run(.{ .provider = provider, .argv = &.{ "/bin/sh", "-c", script, "peer", arg } }, null);
         return peer.conn;
     }
 
@@ -70,7 +77,11 @@ const Peer = struct {
         _ = peer.answers.fetchAdd(1, .acq_rel);
     }
 
-    fn request(_: *anyopaque, _: Allocator, _: RawJson, _: []const u8, _: JsonView, _: []const u8) void {}
+    /// Answers `ping` through the stored connection.
+    fn request(context: *anyopaque, _: Allocator, id: RawJson, method: []const u8, _: JsonView, _: []const u8) void {
+        const peer: *Peer = @ptrCast(@alignCast(context));
+        if (std.mem.eql(u8, method, "ping")) peer.conn.reply(id, .of("{\"pong\":true}"), null) catch |e| std.debug.print("reply failed: {t}\n", .{e});
+    }
 
     fn notification(context: *anyopaque, _: Allocator, method: []const u8, _: JsonView, _: []const u8) void {
         const peer: *Peer = @ptrCast(@alignCast(context));
@@ -263,4 +274,44 @@ test "a request's on_answer gets closed on exit, and later calls fail with the e
     try std.testing.expectError(error.Exit, c.call("echo", null, .{}, arena.allocator(), &diag));
     try std.testing.expectEqual(types.ErrorKind.exit, diag.info.?.kind);
     try std.testing.expect(std.mem.indexOf(u8, diag.info.?.message, "exit status 3") != null);
+}
+
+test "a handler can answer through the stored connection from the first line the process writes" {
+    if (comptime skip) return error.SkipZigTest;
+    // Sends ping before reading anything, then reports the answer it read.
+    const script =
+        \\printf '{"jsonrpc":"2.0","id":"q1","method":"ping"}\n'
+        \\IFS= read -r l
+        \\case "$l" in
+        \\  '{"jsonrpc":"2.0","id":"q1","result":{"pong":true}}') printf '{"jsonrpc":"2.0","method":"released"}\n';;
+        \\esac
+        \\read -r l
+    ;
+    var peer: Peer = .{};
+    _ = try peer.startScript("test", .{}, script, "");
+    defer peer.close();
+    try std.testing.expect(waitEvent(io, &peer.released, 5000));
+}
+
+test "a connection whose run failed is freed by destroy, whether the process started or not" {
+    if (comptime skip) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var peer: Peer = .{};
+    const handler: process_rpc.Handler = .{ .context = &peer, .request = Peer.request, .notification = Peer.notification, .exit = Peer.exit };
+    {
+        const c = try Connection.create(.{ .io = io, .gpa = gpa, .environ = std.testing.environ }, "test", .{}, handler);
+        defer c.destroy();
+        try std.testing.expectError(error.NotFound, c.run(.{ .provider = "test", .argv = &.{"agent-that-does-not-exist"} }, null));
+        c.stop(0);
+    }
+    // Two tasks may start, so the waiter cannot: run stops the readers
+    // that started and reaps the process.
+    for (0..3) |limit| {
+        var threaded: Io.Threaded = .init(gpa, .{ .environ = std.testing.environ, .concurrent_limit = .limited(limit) });
+        defer threaded.deinit();
+        const c = try Connection.create(.{ .io = threaded.io(), .gpa = gpa, .environ = std.testing.environ }, "test", .{}, handler);
+        defer c.destroy();
+        try std.testing.expectError(error.Internal, c.run(.{ .provider = "test", .argv = &.{ "/bin/sh", "-c", "echo '{}'; echo err >&2; sleep 60" } }, null));
+        c.stop(0);
+    }
 }

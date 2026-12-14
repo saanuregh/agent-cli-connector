@@ -105,7 +105,7 @@ pub const Client = struct {
     orphans: IdMap(std.ArrayList([]u8)) = .empty,
     /// The app-server exited; a session registered later ends at once.
     ended: bool = false,
-    end_arena: std.heap.ArenaAllocator,
+    /// The connection's exit error, unless the client was closing.
     end_error: ?types.ErrorInfo = null,
     done: Io.Event = .unset,
     /// Held by the reader while it hands a message to a session, so a
@@ -116,7 +116,7 @@ pub const Client = struct {
     pub fn start(env: agent.Env, opts: Options, config: StartConfig, diag: ?*Diagnostics) errors.Error!*Client {
         const gpa = env.gpa;
         const client = try gpa.create(Client);
-        client.* = .{ .env = env, .arena = .init(gpa), .opts = undefined, .tap = config.tap, .listener = config.listener, .end_arena = .init(gpa) };
+        client.* = .{ .env = env, .arena = .init(gpa), .opts = undefined, .tap = config.tap, .listener = config.listener };
         errdefer client.free();
         client.opts = try agent.providerkit.clone(Options, client.arena.allocator(), opts);
 
@@ -134,18 +134,19 @@ pub const Client = struct {
         try unset.appendSlice(a, opts.unset_env);
         try unset.appendSlice(a, config.unset_env);
 
-        client.rpc = try process_rpc.Connection.start(env, .{
+        client.rpc = try process_rpc.Connection.create(env, name, rpc_config, .{ .context = client, .request = onRequest, .notification = onNotification, .exit = onExit, .tap = tapLine });
+        errdefer {
+            client.rpc.stop(0);
+            client.rpc.destroy();
+        }
+        try client.rpc.run(.{
             .provider = name,
             .argv = try appServerArgs(a, opts),
             .command_prefix = if (config.command_prefix.len > 0) config.command_prefix else opts.command_prefix,
             .cwd = config.cwd,
             .env = proc_env,
             .unset_env = unset.items,
-        }, rpc_config, .{ .context = client, .request = onRequest, .notification = onNotification, .exit = onExit, .tap = tapLine }, diag);
-        errdefer {
-            client.rpc.stop(0);
-            client.rpc.destroy();
-        }
+        }, diag);
 
         var initialize_diag: Diagnostics = .{};
         const result = client.initialize(a, &initialize_diag) catch |e| {
@@ -233,7 +234,6 @@ pub const Client = struct {
         client.orphans.deinit(gpa);
         client.threads.deinit(gpa);
         client.children.deinit(gpa);
-        client.end_arena.deinit();
         client.arena.deinit();
         gpa.destroy(client);
     }
@@ -506,10 +506,8 @@ pub const Client = struct {
         gop.value_ptr.append(gpa, copy) catch gpa.free(copy);
     }
 
-    /// Runs after the connection failed every call. Keeps its own copy of
-    /// the error rather than asking the connection: the process can exit
-    /// before `start` has stored `rpc`.
-    fn onExit(context: *anyopaque, err: ?types.ErrorInfo) void {
+    /// Runs after the connection failed every call.
+    fn onExit(context: *anyopaque, _: ?types.ErrorInfo) void {
         const client: *Client = @ptrCast(@alignCast(context));
         const io = client.env.io;
         const gpa = client.env.gpa;
@@ -517,9 +515,7 @@ pub const Client = struct {
         defer client.dispatch.unlock(io);
         client.mutex.lockUncancelable(io);
         client.ended = true;
-        if (!client.closing.load(.acquire)) if (err) |info| {
-            client.end_error = agent.providerkit.clone(types.ErrorInfo, client.end_arena.allocator(), info) catch .{ .kind = .exit };
-        };
+        if (!client.closing.load(.acquire)) client.end_error = client.rpc.endError();
         var sessions: std.ArrayList(*CodexSession) = .empty;
         defer sessions.deinit(gpa);
         // Without memory for a copy the routes are taken instead. No route
