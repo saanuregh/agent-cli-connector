@@ -39,7 +39,9 @@ pub const Config = struct {
 
 /// Receives what the agent sends on its own. Every function runs on the
 /// reader task and must not block on the agent: a call made there waits
-/// for an answer only the reader task can read.
+/// for an answer only the reader task can read. The reader starts inside
+/// `start`, so a function can run before `start` has returned the
+/// connection to its caller.
 pub const Handler = struct {
     context: *anyopaque,
     /// A request to answer with `reply` or `replyError`; `id` is its JSON
@@ -175,14 +177,6 @@ pub const Connection = struct {
         return c.proc.exitInfo(a);
     }
 
-    /// The stored exit error; null after a clean exit or `stop`. Valid
-    /// until `destroy`.
-    pub fn endError(c: *Connection) ?types.ErrorInfo {
-        c.mutex.lockUncancelable(c.env.io);
-        defer c.mutex.unlock(c.env.io);
-        return c.end_error;
-    }
-
     // ------------------------------------------------------------ outgoing
 
     /// Sends a request and returns its raw result, allocated in `a`. An
@@ -198,7 +192,9 @@ pub const Connection = struct {
         const line = try requestLine(a, c.config.dialect, id, method, params);
         try c.register(id, slot, diag);
         c.proc.writeLine(line, diag) catch |e| {
-            _ = c.forget(id);
+            // A failed write can race the exit task, which may already hold
+            // the slot; it must be done with it before the slot is freed.
+            if (!c.forget(id)) slot.done.waitUncancelable(io);
             return e;
         };
         if (opts.timeout_ms > 0 and !waitEvent(io, &slot.done, opts.timeout_ms) and c.forget(id))

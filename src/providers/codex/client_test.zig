@@ -239,6 +239,11 @@ test "a thread registered after the app-server exited ends at once with the exit
     var diag: agent.Diagnostics = .{};
     try std.testing.expectError(error.Exit, client.call(fixture.arena.allocator(), "test/crash", null, .{}, &diag));
     const message = try fixture.arena.allocator().dupe(u8, diag.info.?.message);
+    // The call is woken before the client's exit handler finishes.
+    for (0..100) |_| {
+        if (client.hasEnded()) break;
+        std.testing.io.sleep(.fromMilliseconds(20), .awake) catch {};
+    }
     try std.testing.expect(client.hasEnded());
 
     const codex = try fixture.session();

@@ -43,6 +43,9 @@ const Peer = struct {
     /// `on_answer` runs, and the last answer's kind.
     answers: std.atomic.Value(u32) = .init(0),
     last: std.meta.Tag(Answer) = .closed,
+    /// `on_answer` sleeps first, so a caller woken before it finished
+    /// would see no answer counted.
+    slow: bool = false,
     conn: *Connection = undefined,
 
     fn start(peer: *Peer, provider: []const u8, config: process_rpc.Config, exit_status: []const u8) !*Connection {
@@ -62,6 +65,7 @@ const Peer = struct {
 
     fn runAnswer(context: *anyopaque, _: Allocator, answer: Answer) void {
         const peer: *Peer = @ptrCast(@alignCast(context));
+        if (peer.slow) io.sleep(.fromMilliseconds(100), .awake) catch {};
         peer.last = answer;
         _ = peer.answers.fetchAdd(1, .acq_rel);
     }
@@ -145,7 +149,7 @@ test "a call that runs out of memory before it is sent leaves no call behind, in
 
 test "on_answer runs for an answered call before the caller wakes" {
     if (comptime skip) return error.SkipZigTest;
-    var peer: Peer = .{};
+    var peer: Peer = .{ .slow = true };
     const c = try peer.start("test", .{}, "0");
     defer peer.close();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -232,7 +236,12 @@ test "a call pending at a clean exit fails with the configured text and skips on
     try std.testing.expectEqualStrings("codex: the app-server was closed", held.diag.info.?.message);
     peer.exited.waitUncancelable(io);
     try std.testing.expectEqual(0, peer.answers.load(.acquire));
-    try std.testing.expect(c.endError() == null);
+    // A clean exit stores no error: later calls fail with the configured text.
+    var after_arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer after_arena.deinit();
+    var after: Diagnostics = .{};
+    try std.testing.expectError(error.Closed, c.call("echo", null, .{}, after_arena.allocator(), &after));
+    try std.testing.expectEqualStrings("codex: the app-server was closed", after.info.?.message);
 }
 
 test "a request's on_answer gets closed on exit, and later calls fail with the exit error" {
@@ -250,9 +259,8 @@ test "a request's on_answer gets closed on exit, and later calls fail with the e
     try std.testing.expectEqual(1, peer.answers.load(.acquire));
     try std.testing.expectEqual(.closed, peer.last);
 
-    const end = c.endError().?;
-    try std.testing.expectEqual(types.ErrorKind.exit, end.kind);
     var diag: Diagnostics = .{};
     try std.testing.expectError(error.Exit, c.call("echo", null, .{}, arena.allocator(), &diag));
-    try std.testing.expectEqualStrings(end.message, diag.info.?.message);
+    try std.testing.expectEqual(types.ErrorKind.exit, diag.info.?.kind);
+    try std.testing.expect(std.mem.indexOf(u8, diag.info.?.message, "exit status 3") != null);
 }
