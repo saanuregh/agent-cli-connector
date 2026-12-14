@@ -22,7 +22,7 @@ const encode = @import("encode.zig");
 const config = @import("config.zig");
 const history = @import("history.zig");
 const login = @import("login.zig");
-const Connection = @import("connection.zig").Connection;
+const Connection = kit.process_rpc.Connection;
 
 const name = @import("root.zig").name;
 
@@ -150,7 +150,7 @@ pub const Scratch = struct {
             s.temp_dir = try kit.tempDir(provider.env, a, "agent-acp", diag);
             s.cwd = s.temp_dir;
         }
-        const conn = try Connection.start(provider.env, try launch.processOptions(provider, a, .{ .cwd = s.cwd }), .{
+        const conn = try Connection.start(provider.env, try launch.processOptions(provider, a, .{ .cwd = s.cwd }), .{}, .{
             .context = s,
             .request = onRequest,
             .notification = onNotification,

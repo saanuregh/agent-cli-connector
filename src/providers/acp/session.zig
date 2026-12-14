@@ -24,10 +24,10 @@ const config = @import("config.zig");
 const turn_end = @import("turn_end.zig");
 const translate = @import("translate.zig");
 const options = @import("options.zig");
-const connection = @import("connection.zig");
+const process_rpc = kit.process_rpc;
 const requests = @import("requests.zig");
 const client_terminals = @import("client_terminals.zig");
-const Connection = connection.Connection;
+const Connection = process_rpc.Connection;
 const Provider = @import("provider.zig").Provider;
 
 const name = @import("root.zig").name;
@@ -252,7 +252,7 @@ pub const AcpSession = struct {
         return out;
     }
 
-    fn onPromptAnswer(context: *anyopaque, a: Allocator, answer: connection.Answer) void {
+    fn onPromptAnswer(context: *anyopaque, a: Allocator, answer: process_rpc.Answer) void {
         const acp: *AcpSession = @ptrCast(@alignCast(context));
         acp.lock();
         defer acp.unlock();

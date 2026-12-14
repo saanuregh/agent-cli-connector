@@ -21,7 +21,7 @@ const negotiate = @import("negotiate.zig");
 const translate = @import("translate.zig");
 const options = @import("options.zig");
 const client_fs = @import("client_fs.zig");
-const Connection = @import("connection.zig").Connection;
+const Connection = kit.process_rpc.Connection;
 const AcpSession = @import("session.zig").AcpSession;
 const provider_module = @import("provider.zig");
 const Provider = provider_module.Provider;
@@ -103,7 +103,7 @@ fn open(acp: *AcpSession, diag: ?*Diagnostics) Error!void {
     const cfg = &acp.cfg;
 
     const proc = try processOptions(provider, a, cfg.*);
-    acp.conn = try Connection.start(acp.rt().env, proc, .{
+    acp.conn = try Connection.start(acp.rt().env, proc, .{}, .{
         .context = acp,
         .request = AcpSession.onRequest,
         .notification = AcpSession.onNotification,
@@ -179,7 +179,7 @@ pub fn processOptions(provider: *const Provider, a: Allocator, cfg: types.Config
 /// code `auth_required`.
 pub fn rpc(conn: *Connection, method: []const u8, params: ?agent.json.RawJson, timeout_ms: i64, a: Allocator, diag: ?*Diagnostics) Error!agent.json.RawJson {
     var call_diag: Diagnostics = .{};
-    return conn.call(method, params, timeout_ms, a, &call_diag) catch |e| {
+    return conn.call(method, params, .{ .timeout_ms = timeout_ms }, a, &call_diag) catch |e| {
         var info = Diagnostics.of(&call_diag, e);
         if (info.kind == .protocol) {
             const err: model.RpcError = .{ .code = info.rpc_code, .message = info.message, .data = info.data };

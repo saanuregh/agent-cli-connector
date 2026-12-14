@@ -46,6 +46,7 @@ test {
     _ = runtime;
     _ = @import("runtime_state.zig");
     _ = @import("process.zig");
+    _ = @import("process_rpc_test.zig");
     _ = @import("provider_events.zig");
     _ = providerkit;
     _ = fake;

@@ -12,6 +12,8 @@ const session = @import("session.zig");
 const Env = @import("runtime.zig").Env;
 pub const errors = @import("errors.zig");
 pub const process = @import("process.zig");
+/// A JSON-RPC client for a child process.
+pub const process_rpc = @import("process_rpc.zig");
 pub const runtime = @import("runtime.zig");
 /// Deep-copies a library value into an allocator.
 pub const clone = @import("clone.zig").clone;
