@@ -286,7 +286,7 @@ pub const Fixture = struct {
     /// Provider options for generation `gen`.
     pub fn options(fixture: *Fixture, gen: Generation) acp_options.Options {
         return switch (gen) {
-            .v1 => fixture.optionsFor("v1", 0),
+            .v1 => fixture.optionsFor("v1", 1),
             .v2 => fixture.optionsFor("v2", 2),
         };
     }

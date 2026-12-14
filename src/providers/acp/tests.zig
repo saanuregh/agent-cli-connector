@@ -381,6 +381,24 @@ test "an agent that reports version 2 in the version 1 shape runs version 1 with
     try testing.expect(find(events, .item_completed, "agent:1") != null);
 }
 
+test "by default version 2 is asked for, and a version 1 agent runs version 1" {
+    try skipOnWindows();
+    // Which version ran shows in the item ID: v2 messages carry the agent's ID.
+    for ([_]struct { []const u8, []const u8 }{ .{ "v1", "agent:1" }, .{ "v2", "agent:m1" } }) |case| {
+        errdefer std.debug.print("agent {s}\n", .{case[0]});
+        var f: Fixture = try .init();
+        defer f.deinit();
+        const provider = try root.create(f.env, f.optionsFor(case[0], 0));
+        defer provider.deinit();
+        const session = try provider.start(.{}, null);
+        defer session.deinit();
+        const events = try runTurn(&f, session, .{ .text = "say" });
+        try testing.expectEqualStrings("hi there", result(events).text);
+        try testing.expect(find(events, .item_completed, case[1]) != null);
+        _ = try f.waitForLine("wire.log", "\"protocolVersion\":2");
+    }
+}
+
 test "extra session and prompt params are merged, and v2 MCP commands are found on PATH" {
     try skipOnWindows();
     for (test_agent.generations) |gen| {

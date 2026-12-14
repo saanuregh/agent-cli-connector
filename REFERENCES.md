@@ -24,7 +24,7 @@ The `acp` provider follows the ACP schemas below, read from the spec repository
 | Protocol version | Schema release | Status |
 | --- | --- | --- |
 | 1 | `schema-v1.38.0` (`schema/v1/schema.json`), including the unstable `session/options` and legacy `session/set_model` | Stable. |
-| 2 | `schema-v2.0.0-beta.7` (`schema/v2/schema.json`) | Preview, not frozen; opt-in with `max_protocol_version: 2`. |
+| 2 | `schema-v2.0.0-beta.7` (`schema/v2/schema.json`) | Preview, not frozen; requested by default, with version 1 as the fallback (`max_protocol_version: 1` opts out). |
 
 Live tests (2026-12-14) against `@agentclientprotocol/claude-agent-acp` 0.117.1 with model `haiku` passed on both
 versions: a turn, an interrupt, and a history replay. The agent negotiated version 1 in the v1 shape when asked for 1,

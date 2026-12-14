@@ -402,7 +402,7 @@ full. The points a host most often needs:
   ```ts
   await using client = await Client.open({ providers: {
     "acp:gemini": { command: ["gemini", "--acp"], env: { NO_BROWSER: "true" } },
-    "acp:claude": { command: ["npx", "-y", "@agentclientprotocol/claude-agent-acp@<version>"], max_protocol_version: 2 },
+    "acp:claude": { command: ["npx", "-y", "@agentclientprotocol/claude-agent-acp@<version>"] },
   }});
   ```
 
@@ -416,9 +416,10 @@ full. The points a host most often needs:
   | Codex | `["npx", "-y", "@zed-industries/codex-acp@<version>"]` |
 
   These are examples, not presets: check each agent's documentation for its current flags, and pin `npx` versions.
-- `max_protocol_version` is 1 by default; 2 uses version 2 where the agent has it and version 1 otherwise. Version 2
-  is an ACP Preview and may still change. `provider.call("initialize")` returns the agent's handshake (capabilities,
-  sign-in methods, agent info) without a session.
+- `max_protocol_version` is 2 by default: version 2 where the agent has it, version 1 otherwise. Version 2 is an ACP
+  Preview and may still change; set 1 to keep an agent on version 1. Turning on `client_fs` or `client_terminal`
+  requests version 1. `provider.call("initialize")` returns the agent's handshake (capabilities, sign-in methods,
+  agent info) without a session.
 - Permission modes are the agent's own mode IDs, such as `acceptEdits`; the session's `capabilities.permission_modes`
   lists them. `setModel`, `setEffort`, and `setPermissionMode` set the agent's config options of category `model`,
   `thought_level`, and `mode`; any other option goes through `session.call("session/set_config_option", ...)`.
@@ -613,7 +614,7 @@ scratch directory.
 CLAUDE_LIVE=1 zig build test-claude -Dproviders=claude --summary all
 CODEX_LIVE=1 CODEX_PATH=/path/to/codex zig build test-codex -Dproviders=codex --summary all
 PI_LIVE=1 PI_PATH=/path/to/pi zig build test-pi -Dproviders=pi --summary all
-ACP_LIVE=1 ACP_COMMAND='["gemini","--acp"]' ACP_PROTOCOL=1 zig build test-acp -Dproviders=acp --summary all
+ACP_LIVE=1 ACP_COMMAND='["gemini","--acp"]' zig build test-acp -Dproviders=acp --summary all
 ```
 
 ## License

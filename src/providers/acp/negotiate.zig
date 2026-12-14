@@ -21,19 +21,12 @@ const config = @import("config.zig");
 
 pub const Error = errors.Error;
 
-/// The version to ask for: version 1 whenever client fs or terminal is on,
-/// because version 2 removed both.
-pub fn requestedVersion(opts: Options) u16 {
-    if (opts.client_fs or opts.client_terminal) return 1;
-    return opts.protocolVersion();
-}
-
 /// The initialize params. Asking for version 2 sends the v2 members and
 /// the v1 members together, so a v1-only agent still reads real client
 /// capabilities. `extra_client_capabilities` goes into both capability
 /// objects.
 pub fn initializeParams(a: Allocator, opts: Options, diag: ?*Diagnostics) Error!RawJson {
-    const version = requestedVersion(opts);
+    const version = opts.protocolVersion();
     var info: ObjectBuilder = .init(a);
     try info.str("name", kit.firstOf(&.{ opts.client_name, "agent-cli-connector" }));
     try info.strIf("title", opts.client_title);
@@ -230,7 +223,7 @@ test "initialize params per requested version" {
     ;
     const cases = [_]struct { []const u8, Options, []const u8 }{
         .{
-            "default asks for 1", .{ .command = &.{"x"} },
+            "1 asks for 1 only", .{ .command = &.{"x"}, .max_protocol_version = 1 },
             "{\"protocolVersion\":1," ++ common_v1 ++
                 \\,"clientInfo":{"name":"agent-cli-connector","version":"
             ++ agent.rpc.library_version ++ "\"}}",
@@ -248,9 +241,6 @@ test "initialize params per requested version" {
         errdefer std.debug.print("case: {s}\n", .{c[0]});
         try std.testing.expectEqualStrings(c[2], (try initializeParams(a, c[1], null)).bytes);
     }
-    try std.testing.expectEqual(@as(u16, 1), requestedVersion(.{ .command = &.{"x"}, .client_fs = true }));
-    try std.testing.expectEqual(@as(u16, 2), requestedVersion(.{ .command = &.{"x"}, .max_protocol_version = 2 }));
-    try std.testing.expectEqual(@as(u16, 1), requestedVersion(.{ .command = &.{"x"} }));
     try std.testing.expectError(error.InvalidParams, initializeParams(a, .{ .command = &.{"x"}, .extra_client_capabilities = .of("true") }, null));
 }
 

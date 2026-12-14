@@ -5,14 +5,15 @@
 //! agent process, started from `Options.command` without a shell.
 //!
 //! Protocol versions. `Options.max_protocol_version` is the highest
-//! version requested: 1 by default, because version 2 is a Preview, or 2
-//! for "version 2 where the agent has it, else version 1". One initialize
-//! carries the version 1 fields, plus the version 2 fields when 2 is
-//! requested, and the result's shape (an `info` object) decides which
-//! version the connection speaks, since some agents report 2 with a
-//! version 1 result. The agent is never restarted to renegotiate. The
-//! client file system and terminals exist only in version 1, so turning
-//! them on with version 2 requested fails with `invalid_params`.
+//! version requested: 2 by default, meaning "version 2 where the agent has
+//! it, else version 1", or 1 to keep an agent on version 1 (version 2 is
+//! an ACP Preview). One initialize carries the version 1 fields, plus the
+//! version 2 fields when 2 is requested, and the result's shape (an `info`
+//! object) decides which version the connection speaks, since some agents
+//! report 2 with a version 1 result. The agent is never restarted to
+//! renegotiate. The client file system and terminals exist only in version
+//! 1: turning either on requests version 1, and asking for version 2
+//! explicitly with them fails with `invalid_params`.
 //!
 //! Where the versions differ:
 //!

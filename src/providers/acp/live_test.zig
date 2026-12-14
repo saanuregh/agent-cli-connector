@@ -1,8 +1,8 @@
 //! Hand checks against a real ACP agent, skipped unless ACP_LIVE=1. They
 //! run small turns and print one "PASS", "FAIL", "OBSERVED", or "SKIP"
 //! line per check. ACP_COMMAND is the agent's command line as a JSON
-//! array, and ACP_PROTOCOL is the highest protocol version to request (1
-//! when unset); run with
+//! array, and ACP_PROTOCOL is the highest protocol version to request (the
+//! library default when unset); run with
 //! `ACP_LIVE=1 ACP_COMMAND='["npx","-y","@agentclientprotocol/claude-agent-acp@0.117.1"]' ACP_PROTOCOL=2 zig build test-acp -Dproviders=acp --summary all`.
 //! ACP_MODEL sets the session's model option.
 const std = @import("std");
@@ -108,7 +108,7 @@ test "live acp checks" {
     defer std.Io.Dir.cwd().deleteTree(env.io, check_dir) catch {};
 
     const command = try std.json.parseFromSliceLeaky([]const []const u8, a, command_json, .{});
-    const protocol = try std.fmt.parseInt(u16, std.testing.environ.getPosix("ACP_PROTOCOL") orelse "1", 10);
+    const protocol = try std.fmt.parseInt(u16, std.testing.environ.getPosix("ACP_PROTOCOL") orelse "0", 10);
     const provider = try acp.create(env, .{ .command = command, .max_protocol_version = protocol });
     defer provider.deinit();
     var c: Ctx = .{ .a = a, .provider = provider };

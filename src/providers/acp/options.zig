@@ -8,9 +8,10 @@ const StringMap = agent.types.StringMap;
 const errors = agent.providerkit.errors;
 const Diagnostics = agent.Diagnostics;
 
-/// The protocol version requested when `max_protocol_version` is zero.
-/// Version 2 is a Preview, so it stays opt-in until it is frozen.
-pub const default_protocol_version: u16 = 1;
+/// The protocol version requested when `max_protocol_version` is zero: 2,
+/// which a version 1 agent answers with 1. Version 2 is an ACP Preview;
+/// `max_protocol_version: 1` keeps an agent on version 1.
+pub const default_protocol_version: u16 = 2;
 /// The newest protocol version this library speaks.
 pub const latest_protocol_version: u16 = 2;
 
@@ -37,7 +38,8 @@ pub const Options = struct {
     client_version: []const u8 = "",
     /// The highest ACP protocol version to request: 1, or 2 for "version 2
     /// where the agent has it, else version 1". Zero means
-    /// `default_protocol_version`.
+    /// `default_protocol_version`, or 1 when `client_fs` or
+    /// `client_terminal` is on.
     max_protocol_version: u16 = 0,
     /// Answers the agent's fs/read_text_file and fs/write_text_file inside
     /// the session's directories. Protocol version 1 only.
@@ -48,8 +50,10 @@ pub const Options = struct {
     /// {"_meta": {...}}.
     extra_client_capabilities: ?RawJson = null,
 
-    /// The protocol version to request.
+    /// The protocol version to request. The client file system and
+    /// terminals exist only in version 1, so they cap it there.
     pub fn protocolVersion(o: Options) u16 {
+        if (o.client_fs or o.client_terminal) return 1;
         return if (o.max_protocol_version == 0) default_protocol_version else o.max_protocol_version;
     }
 
@@ -59,10 +63,9 @@ pub const Options = struct {
     pub fn validate(o: Options, provider: []const u8, diag: ?*Diagnostics) errors.Error!void {
         if (o.command.len == 0 or o.command[0].len == 0)
             return errors.fail(diag, .invalid_params, "{s}: options.command is required, such as [\"gemini\", \"--acp\"]", .{provider});
-        const version = o.protocolVersion();
-        if (version > latest_protocol_version)
-            return errors.fail(diag, .invalid_params, "{s}: max_protocol_version {d} is not supported; use 1 or 2", .{ provider, version });
-        if (version > 1 and (o.client_fs or o.client_terminal))
+        if (o.max_protocol_version > latest_protocol_version)
+            return errors.fail(diag, .invalid_params, "{s}: max_protocol_version {d} is not supported; use 1 or 2", .{ provider, o.max_protocol_version });
+        if (o.max_protocol_version > 1 and (o.client_fs or o.client_terminal))
             return errors.fail(diag, .invalid_params, "{s}: client_fs and client_terminal exist only in protocol version 1; set max_protocol_version to 1", .{provider});
     }
 };
@@ -86,6 +89,13 @@ test "validate requires a command and a known version" {
     try (Options{ .command = &.{"agent"} }).validate("acp", null);
     try (Options{ .command = &.{"agent"}, .max_protocol_version = 2 }).validate("acp", null);
     try std.testing.expectError(error.InvalidParams, (Options{ .command = &.{"agent"}, .max_protocol_version = 3 }).validate("acp", null));
+}
+
+test "version 2 is the default, and client fs and terminal cap it at 1" {
+    try std.testing.expectEqual(@as(u16, 2), (Options{ .command = &.{"agent"} }).protocolVersion());
+    try std.testing.expectEqual(@as(u16, 1), (Options{ .command = &.{"agent"}, .max_protocol_version = 1 }).protocolVersion());
+    try std.testing.expectEqual(@as(u16, 1), (Options{ .command = &.{"agent"}, .client_fs = true }).protocolVersion());
+    try std.testing.expectEqual(@as(u16, 1), (Options{ .command = &.{"agent"}, .client_terminal = true }).protocolVersion());
 }
 
 test "client fs and terminal need protocol version 1" {

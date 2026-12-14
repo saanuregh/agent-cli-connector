@@ -194,7 +194,7 @@ pub fn rpc(conn: *Connection, method: []const u8, params: ?agent.json.RawJson, t
 /// allocated in `ca`.
 pub fn initialize(provider: *const Provider, conn: *Connection, a: Allocator, ca: Allocator, diag: ?*Diagnostics) Error!model.Agent {
     const opts = provider.options;
-    const requested = negotiate.requestedVersion(opts);
+    const requested = opts.protocolVersion();
     const params = try negotiate.initializeParams(a, opts, diag);
     var call_diag: Diagnostics = .{};
     const raw = rpc(conn, "initialize", params, provider.startupTimeoutMs(), a, &call_diag) catch |e| {
