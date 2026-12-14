@@ -103,16 +103,7 @@ pub const AcpSession = struct {
     /// code `auth_required`.
     pub fn rpc(acp: *AcpSession, method: []const u8, params: ?RawJson, timeout_ms: i64, a: Allocator, diag: ?*Diagnostics) Error!RawJson {
         const conn = acp.conn orelse return errors.fail(diag, .closed, "acp: no agent process", .{});
-        var call_diag: Diagnostics = .{};
-        return conn.call(method, params, timeout_ms, a, &call_diag) catch |e| {
-            var info = Diagnostics.of(&call_diag, e);
-            if (info.kind == .protocol) {
-                const err: model.RpcError = .{ .code = info.rpc_code, .message = info.message, .data = info.data };
-                info = err.info(.protocol);
-                info.message = try std.fmt.allocPrint(a, "acp: {s}: {s}", .{ method, err.message });
-            }
-            return errors.failWith(diag, info);
-        };
+        return @import("launch.zig").rpc(conn, method, params, timeout_ms, a, diag);
     }
 
     /// `{"sessionId": ...}` and the fields of `extra`.

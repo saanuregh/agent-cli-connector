@@ -3,26 +3,17 @@
 //! elicitations, extension requests, `$/cancel_request`, and interrupts
 //! that end the turn or time out.
 const std = @import("std");
-const builtin = @import("builtin");
 const agent = @import("agent");
 const types = agent.types;
 const testing = std.testing;
-const root = @import("root.zig");
 const test_agent = @import("test_agent.zig");
 const Fixture = test_agent.Fixture;
 const timeout = test_agent.timeout;
 const find = test_agent.find;
 
-fn skipOnWindows() !void {
-    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
-}
+const skipOnWindows = test_agent.skipOnWindows;
 
-fn startSession(f: *Fixture, gen: test_agent.Generation, opts: agent.StartOptions) !struct { agent.Provider, *agent.Session } {
-    const provider = try root.create(f.env, f.options(gen));
-    errdefer provider.deinit();
-    const session = try provider.start(opts, null);
-    return .{ provider, session };
-}
+const startSession = test_agent.startSession;
 
 /// The events read so far, kept in the fixture's arena.
 const Events = struct {
@@ -69,12 +60,7 @@ fn cancels(f: *Fixture) !usize {
     return (try f.linesWith("wire.log", "\"method\":\"session/cancel\"")).len;
 }
 
-fn contains(haystack: []const u8, needle: []const u8) !void {
-    if (std.mem.indexOf(u8, haystack, needle) == null) {
-        std.debug.print("\"{s}\" not in \"{s}\"\n", .{ needle, haystack });
-        return error.TestExpectedSubstring;
-    }
-}
+const contains = test_agent.expectContains;
 
 fn resolved(events: []const types.Event, id: []const u8) ?types.RequestOutcome {
     for (events) |ev| if (ev.kind() == .request_resolved and std.mem.eql(u8, ev.payload.request_resolved.request_id, id))

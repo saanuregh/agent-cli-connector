@@ -2,7 +2,6 @@
 //! streaming, tool calls, plans, usage, config updates, extensions, turn
 //! failures, resume, setters, `call`, and start-up options.
 const std = @import("std");
-const builtin = @import("builtin");
 const agent = @import("agent");
 const types = agent.types;
 const testing = std.testing;
@@ -12,17 +11,9 @@ const Fixture = test_agent.Fixture;
 const timeout = test_agent.timeout;
 const find = test_agent.find;
 
-fn skipOnWindows() !void {
-    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
-}
+const skipOnWindows = test_agent.skipOnWindows;
 
-/// A session of the fake agent for `gen`, with `cfg`.
-fn startSession(f: *Fixture, gen: test_agent.Generation, cfg: types.Config) !struct { agent.Provider, *agent.Session } {
-    const provider = try root.create(f.env, f.options(gen));
-    errdefer provider.deinit();
-    const session = try provider.start(.{ .config = cfg }, null);
-    return .{ provider, session };
-}
+const startSession = test_agent.startSession;
 
 /// Runs `text` as a turn and returns the session events up to its end.
 fn runTurn(f: *Fixture, session: *agent.Session, in: types.Input) ![]const types.Event {
@@ -254,7 +245,7 @@ test "resume sends cwd and MCP servers, and a v1 load replay stays out of the st
         var f: Fixture = try .init();
         defer f.deinit();
         const a = f.arena.allocator();
-        const provider, const session = try startSession(&f, gen, .{ .resume_id = "old1", .cwd = f.dir });
+        const provider, const session = try startSession(&f, gen, .{ .config = .{ .resume_id = "old1", .cwd = f.dir } });
         defer provider.deinit();
         defer session.deinit();
         const method = if (gen == .v1) "\"method\":\"session/load\"" else "\"method\":\"session/resume\"";
@@ -312,7 +303,7 @@ test "setters set the config options by category, and start applies them" {
         var f: Fixture = try .init();
         defer f.deinit();
         const a = f.arena.allocator();
-        const provider, const session = try startSession(&f, gen, .{ .model = "smart", .permission_mode = "code" });
+        const provider, const session = try startSession(&f, gen, .{ .config = .{ .model = "smart", .permission_mode = "code" } });
         defer provider.deinit();
         defer session.deinit();
         var info = try session.info(a);
@@ -383,10 +374,10 @@ test "extra session and prompt params are merged, and v2 MCP commands are found 
         defer f.deinit();
         var servers: std.json.ArrayHashMap(types.McpServer) = .{};
         try servers.map.put(f.arena.allocator(), "files", .{ .command = "sh", .args = &.{"-c"} });
-        const provider, const session = try startSession(&f, gen, .{
+        const provider, const session = try startSession(&f, gen, .{ .config = .{
             .mcp_servers = servers,
             .provider_options = .of("{\"extra_session_params\":{\"_meta\":{\"k\":1}}}"),
-        });
+        } });
         defer provider.deinit();
         defer session.deinit();
         _ = try runTurn(&f, session, .{ .text = "say", .provider_options = .of("{\"extra_prompt_params\":{\"_meta\":{\"t\":2}}}") });

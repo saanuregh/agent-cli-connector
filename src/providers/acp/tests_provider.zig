@@ -1,7 +1,6 @@
 //! Provider calls against the fake agent, on protocol version 1 and 2:
 //! check, models, stored sessions, history, `call`, and sign-in.
 const std = @import("std");
-const builtin = @import("builtin");
 const agent = @import("agent");
 const types = agent.types;
 const testing = std.testing;
@@ -10,9 +9,7 @@ const test_agent = @import("test_agent.zig");
 const Fixture = test_agent.Fixture;
 const timeout = test_agent.timeout;
 
-fn skipOnWindows() !void {
-    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
-}
+const skipOnWindows = test_agent.skipOnWindows;
 
 fn contains(haystack: []const u8, needle: []const u8) bool {
     return std.mem.indexOf(u8, haystack, needle) != null;

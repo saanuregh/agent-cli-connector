@@ -371,3 +371,23 @@ pub fn count(events: []const types.Event, tag: std.meta.Tag(types.Event.Payload)
     }
     return n;
 }
+
+pub fn skipOnWindows() !void {
+    if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
+}
+
+/// A session of the fake agent for `gen`, started with `opts`.
+pub fn startSession(f: *Fixture, gen: Generation, opts: agent.StartOptions) !struct { agent.Provider, *agent.Session } {
+    const provider = try @import("root.zig").create(f.env, f.options(gen));
+    errdefer provider.deinit();
+    const session = try provider.start(opts, null);
+    return .{ provider, session };
+}
+
+/// Fails, printing both, when `haystack` lacks `needle`.
+pub fn expectContains(haystack: []const u8, needle: []const u8) !void {
+    if (std.mem.indexOf(u8, haystack, needle) == null) {
+        std.debug.print("\"{s}\" not in \"{s}\"\n", .{ needle, haystack });
+        return error.TestExpectedSubstring;
+    }
+}

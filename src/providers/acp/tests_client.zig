@@ -5,7 +5,6 @@
 //! `invalid_params` (options.zig, "client fs and terminal need protocol
 //! version 1").
 const std = @import("std");
-const builtin = @import("builtin");
 const agent = @import("agent");
 const types = agent.types;
 const testing = std.testing;
@@ -15,16 +14,9 @@ const test_agent = @import("test_agent.zig");
 const Fixture = test_agent.Fixture;
 const find = test_agent.find;
 
-fn skipOnWindows() !void {
-    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
-}
+const skipOnWindows = test_agent.skipOnWindows;
 
-fn contains(haystack: []const u8, needle: []const u8) !void {
-    if (std.mem.indexOf(u8, haystack, needle) == null) {
-        std.debug.print("\"{s}\" not in \"{s}\"\n", .{ needle, haystack });
-        return error.TestExpectedSubstring;
-    }
-}
+const contains = test_agent.expectContains;
 
 /// A v1 session in `<fixture>/work`, with `<fixture>/extra` as an
 /// additional directory.
@@ -226,7 +218,7 @@ test "terminal output streams onto the tool call that shows it" {
 }
 
 test "closing the session kills its running terminals" {
-    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    try skipOnWindows();
     var f: Fixture = try .init();
     defer f.deinit();
     var c: Client = try .start(&f, false, true, &.{});
