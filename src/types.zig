@@ -23,7 +23,9 @@ pub const effort = struct {
 
 /// How tool calls are approved. The named modes map to each harness's closest
 /// native setting; any other string passes unchanged to Claude (a native mode)
-/// and Codex (a native approval policy), and Pi refuses it.
+/// and Codex (a native approval policy), and Pi refuses it. ACP agents define
+/// their own modes: only the agent's mode IDs work there, unmapped, as the
+/// session's `Capabilities.permission_modes` lists them.
 pub const PermissionMode = []const u8;
 pub const permission_mode = struct {
     /// Asks before risky actions.

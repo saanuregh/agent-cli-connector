@@ -15,6 +15,20 @@ versions have not run yet; they are pending a run by the maintainer.
 | Pi | 1.9.1 (minimum 0.99.0) | RPC mode docs shipped with Pi (`docs/rpc.md`, `rpc-commands.md`, `json.md`, `extensions.md`, `mcp.md`, `session-format.md`) |
 | @tintinweb/pi-subagents (Pi extension) | 0.26.3 | `subagents:*` event bus and `subagents:rpc:*`, used by the Pi subagent live test |
 
+## Agent Client Protocol
+
+The `acp` provider follows the ACP schemas below, read from the spec repository
+([agentclientprotocol/agent-client-protocol](https://github.com/agentclientprotocol/agent-client-protocol)) at commit
+`6cfd016a` (2026-12-11).
+
+| Protocol version | Schema release | Status |
+| --- | --- | --- |
+| 1 | `schema-v1.38.0` (`schema/v1/schema.json`), including the unstable `session/options` and legacy `session/set_model` | Stable. Tested only against the scripted fake agent. |
+| 2 | `schema-v2.0.0-beta.7` (`schema/v2/schema.json`) | Preview, not frozen; opt-in with `max_protocol_version: 2`. Tested only against the scripted fake agent. |
+
+No ACP agent has run against this provider yet: the live test (`ACP_LIVE`) is pending a run by the maintainer.
+Candidates that serve both versions: `@agentclientprotocol/claude-agent-acp` and `@zed-industries/codex-acp`.
+
 Zig toolchain: 0.17.1 (minimum 0.17.0). Bindings: Go 1.26 (the `go.mod` directive; tested with Go 1.27.4), Rust
 1.99.1, Node 24.
 
@@ -25,7 +39,9 @@ Hand-check models: Claude `haiku`, the Codex account default at low effort, and 
 | Project | Version | What was compared |
 | --- | --- | --- |
 | [t3code](https://github.com/pingdotgg/t3code) | `main` at commit `d93ad270` (2026-12-11) | Claude, Codex, and Pi adapters and provider services; host-backend gaps (background work, continuation, sign-in, reconnect, rewind) |
+| [t3code](https://github.com/pingdotgg/t3code) | `main` at commit `8d445f54` (2026-12-14) | ACP client (`packages/effect-acp`): combined v1/v2 initialize, version detection by result shape, permission option choice, cancel timing |
 | [paseo](https://github.com/getpaseo/paseo) | `main` at commit `7467476a` (2026-12-11) | Claude, Codex, and Pi providers; host-backend gaps |
+| [paseo](https://github.com/getpaseo/paseo) | `main` at commit `a0e1cfce` (2026-12-14) | ACP agents through `@agentclientprotocol/sdk` 0.17.1 (v1): resume and replay, MCP transport filtering, interrupt |
 | [claude-agent-sdk-typescript](https://github.com/anthropics/claude-agent-sdk-typescript) | 0.3.341 (bundles Claude Code 2.1.341) | Every option, `Query` method, control request, and message type; `forkSession` ported offline and tested against the SDK's own output |
 
 The projects above pin their own SDK versions, which were read for wire details: t3code uses

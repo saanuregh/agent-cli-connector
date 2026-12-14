@@ -1,8 +1,9 @@
 # agent-cli-connector
 
 One API for coding-agent CLIs: [Claude Code](https://github.com/anthropics/claude-agent-sdk-typescript),
-[Codex](https://github.com/openai/codex), and [Pi](https://github.com/earendil-works/pi). Use it to build chat apps,
-daemons, and orchestrators without learning three protocols. The library is written in Zig and runs inside your
+[Codex](https://github.com/openai/codex), [Pi](https://github.com/earendil-works/pi), and any agent that speaks the
+[Agent Client Protocol](https://agentclientprotocol.com) (ACP), such as Gemini CLI, Copilot, Cursor, or Goose. Use it to
+build chat apps, daemons, and orchestrators without learning each protocol. The library is written in Zig and runs inside your
 program: from Zig directly, and from Go, Rust, and TypeScript through bindings over its C ABI.
 
 ```zig
@@ -50,12 +51,12 @@ for await (const ev of (await session.send("Add a test for parseConfig")).events
 }
 ```
 
-Swap `"claude"` for `"codex"` or `"pi"` and nothing else changes.
+Swap `"claude"` for `"codex"`, `"pi"`, or an ACP agent such as `"acp:gemini"` and nothing else changes.
 
 ## Build
 
 Zig (the minimum is `minimum_zig_version` in `build.zig.zon`), on Linux, macOS, or Windows (Windows is tested under
-Wine). The harness CLIs must be installed (`claude`, `codex`, `pi`); [REFERENCES.md](REFERENCES.md) lists the versions
+Wine). The harness CLIs must be installed (`claude`, `codex`, `pi`, or the ACP agent you configure); [REFERENCES.md](REFERENCES.md) lists the versions
 this library was verified against.
 
 With Nix, `nix develop` gives a shell with Zig, Go, Rust, and Node at the versions CI uses, plus their language
@@ -125,7 +126,7 @@ Releasing the Go binding at version `X.Y.Z`:
 
 | Concept | Zig | Purpose |
 | --- | --- | --- |
-| Harness | `Session.harness()`, `SessionInfo.harness` | The CLI behind a provider: `claude`, `codex`, or `pi`. |
+| Harness | `Session.harness()`, `SessionInfo.harness` | The CLI behind a provider: `claude`, `codex`, `pi`, or `acp` (any ACP agent). |
 | Provider | `agent.Provider` | One configured instance of a harness. Starts sessions and works without one: `check`, `listModels`, `listSessions`, `readHistory`, `deleteSession`, `archiveSession`, `unarchiveSession`, `listSubagents`, `call`, `rateLimits`, `login`, `finishLogin`, `cancelLogin`, `logout`, and its own event stream (`nextEvent`). |
 | Session | `*agent.Session` | One live conversation: `send`, `run`, `wait`, `interrupt`, `setModel`, `setEffort`, `setPermissionMode`, `setTitle`, `setGoal`, `compact`, `rewind`, `fork`, `stopTask`, `rateLimits`, `call`, `state`, `respond`, `close`. |
 | Input | `types.Input` | Text and parts (images, files, skills, mentions), an optional `turn_id`, `delivery`, `continuation`, and per-turn `model`, `effort`, `service_tier`, `output_schema`. |
@@ -318,35 +319,35 @@ than its provider's, such as Pi without its bridge extension. An unsupported cal
 
 ## Provider matrix
 
-| Feature | Claude | Codex | Pi |
-| --- | --- | --- | --- |
-| Streaming text / reasoning | ✓ | ✓ | ✓ |
-| Steer / queue / interrupt | ✓ native priorities | ✓ `turn/steer`, library queue | ✓ `steer`, library queue |
-| Continue a stopped turn (`Input.continuation`) | ✓ restarts at the stop point | ✓ empty `turn/start` | – |
-| Permission prompts | ✓ `can_use_tool` | ✓ command, file, grant approvals | ✓ via bridge gate |
-| Permission modes | default, accept_edits, plan, read_only, bypass, dont_ask, auto | all, mapped to approval policy + sandbox | via bridge |
-| Questions to the user | ✓ AskUserQuestion | ✓ `requestUserInput` | ✓ extension dialogs |
-| MCP elicitation | ✓ | ✓ | – |
-| Host tools | ✓ in-process MCP | ✓ dynamic tools | ✓ bridge |
-| MCP servers | ✓ | ✓ | ✓ via bridge |
-| Output schema (session / per turn) | session-wide only | ✓ both | ✓ both, emulated with a schema-validated tool |
-| Service tier (`Config.service_tier`, `Input.service_tier`) | – | ✓ | ✓ via bridge |
-| Cost reporting | ✓ | – (tokens only) | ✓ |
-| Resume / fork / fork at turn | ✓ | ✓ | ✓ |
-| Rewind conversation / files | ✓ / ✓ with `enable_file_checkpointing` | ✓ `thread/revert`; legacy threads fork / – | ✓ forks into a new session file (new ID) / – |
-| List models / sessions / history, delete sessions | ✓ | ✓ | ✓ |
-| Archive sessions | ✓ SDK mark file | ✓ `thread/archive` | – |
-| Subagents | ✓ tasks + nested items | ✓ child threads as tasks + nested items | ✓ from the `subagent` tool or pi-subagents |
-| Background work as tasks | subagents, shells, crons, wakeups | subagent threads, background terminals | pi-subagents agents and workflows |
-| Plan / todo list | ✓ | ✓ plus `plan_delta` | ✓ with a todo extension |
-| Rate limits / hooks / goals | ✓ / ✓ / goal events | ✓ / ✓ / ✓ `setGoal` | – |
-| Set title / compact / stop task | ✓ / ✓ / ✓ | ✓ / ✓ (no instructions) / ✓ (subagent threads, terminals) | ✓ / ✓ / ✓ with pi-subagents |
-| Native requests (`native_request`) | dialogs, host hooks | every app-server request without a typed form | – |
-| Calls without a session (`Provider.call`) | ✓ short-lived process | ✓ app-server methods | ✓ short-lived offline process |
-| Sign-in (`login`) | ✓ `claude auth login` | ✓ `account/login/*` | – |
-| Check (install, version, auth) | ✓ | ✓ | ✓ (auth = has a usable model) |
-| Launch wrapper (`Config.command_prefix`) | ✓ | ✓ (`Options.command_prefix` for the shared server) | ✓ |
-| Context window before the first turn | ✓ `get_context_usage` | only a configured `model_context_window` | ✓ from the model list |
+| Feature | Claude | Codex | Pi | ACP |
+| --- | --- | --- | --- | --- |
+| Streaming text / reasoning | ✓ | ✓ | ✓ | ✓ |
+| Steer / queue / interrupt | ✓ native priorities | ✓ `turn/steer`, library queue | ✓ `steer`, library queue | – / library queue / ✓ `session/cancel` |
+| Continue a stopped turn (`Input.continuation`) | ✓ restarts at the stop point | ✓ empty `turn/start` | – | – |
+| Permission prompts | ✓ `can_use_tool` | ✓ command, file, grant approvals | ✓ via bridge gate | ✓ `session/request_permission` |
+| Permission modes | default, accept_edits, plan, read_only, bypass, dont_ask, auto | all, mapped to approval policy + sandbox | via bridge | the agent's own mode IDs, unmapped |
+| Questions to the user | ✓ AskUserQuestion | ✓ `requestUserInput` | ✓ extension dialogs | – |
+| MCP elicitation | ✓ | ✓ | – | ✓ `elicitation/create` |
+| Host tools | ✓ in-process MCP | ✓ dynamic tools | ✓ bridge | – |
+| MCP servers | ✓ | ✓ | ✓ via bridge | ✓ on the transports the agent advertises |
+| Output schema (session / per turn) | session-wide only | ✓ both | ✓ both, emulated with a schema-validated tool | – |
+| Service tier (`Config.service_tier`, `Input.service_tier`) | – | ✓ | ✓ via bridge | – |
+| Cost reporting | ✓ | – (tokens only) | ✓ | – (context size and cost in `usage_updated` when the agent sends them) |
+| Resume / fork / fork at turn | ✓ | ✓ | ✓ | ✓ / – / – |
+| Rewind conversation / files | ✓ / ✓ with `enable_file_checkpointing` | ✓ `thread/revert`; legacy threads fork / – | ✓ forks into a new session file (new ID) / – | – |
+| List models / sessions / history, delete sessions | ✓ | ✓ | ✓ | ✓ when the agent offers them |
+| Archive sessions | ✓ SDK mark file | ✓ `thread/archive` | – | – |
+| Subagents | ✓ tasks + nested items | ✓ child threads as tasks + nested items | ✓ from the `subagent` tool or pi-subagents | – |
+| Background work as tasks | subagents, shells, crons, wakeups | subagent threads, background terminals | pi-subagents agents and workflows | – |
+| Plan / todo list | ✓ | ✓ plus `plan_delta` | ✓ with a todo extension | ✓ |
+| Rate limits / hooks / goals | ✓ / ✓ / goal events | ✓ / ✓ / ✓ `setGoal` | – | – |
+| Set title / compact / stop task | ✓ / ✓ / ✓ | ✓ / ✓ (no instructions) / ✓ (subagent threads, terminals) | ✓ / ✓ / ✓ with pi-subagents | ✓ when offered / – / – |
+| Native requests (`native_request`) | dialogs, host hooks | every app-server request without a typed form | – | every agent request without a typed form |
+| Calls without a session (`Provider.call`) | ✓ short-lived process | ✓ app-server methods | ✓ short-lived offline process | ✓ short-lived process |
+| Sign-in (`login`) | ✓ `claude auth login` | ✓ `account/login/*` | – | ✓ `authenticate` / `auth/login`, methods the agent runs itself |
+| Check (install, version, auth) | ✓ | ✓ | ✓ (auth = has a usable model) | ✓ (auth from `auth/status` when offered) |
+| Launch wrapper (`Config.command_prefix`) | ✓ | ✓ (`Options.command_prefix` for the shared server) | ✓ | ✓ |
+| Context window before the first turn | ✓ `get_context_usage` | only a configured `model_context_window` | ✓ from the model list | – |
 
 ### Provider notes
 
@@ -394,6 +395,40 @@ full. The points a host most often needs:
 - `Provider.call` and `listModels` run a short-lived `pi --mode rpc --offline --no-session` without the bridge.
 - `stopTask` stops a pi-subagents agent when pi-subagents answered at session start (`Capabilities.stop_task`).
 
+**ACP**
+
+- One generic harness for any ACP agent. Name an instance per agent and give its command line, run without a shell:
+
+  ```ts
+  await using client = await Client.open({ providers: {
+    "acp:gemini": { command: ["gemini", "--acp"], env: { NO_BROWSER: "true" } },
+    "acp:claude": { command: ["npx", "-y", "@agentclientprotocol/claude-agent-acp@<version>"], max_protocol_version: 2 },
+  }});
+  ```
+
+  | Agent | Command |
+  | --- | --- |
+  | Gemini CLI | `["gemini", "--acp"]` (`NO_BROWSER=true` keeps it from opening a sign-in page) |
+  | GitHub Copilot | `["copilot", "--acp"]` |
+  | Cursor | `["cursor-agent", "acp"]` |
+  | Goose | `["goose", "acp"]` |
+  | Claude Code | `["npx", "-y", "@agentclientprotocol/claude-agent-acp@<version>"]` |
+  | Codex | `["npx", "-y", "@zed-industries/codex-acp@<version>"]` |
+
+  These are examples, not presets: check each agent's documentation for its current flags, and pin `npx` versions.
+- `max_protocol_version` is 1 by default; 2 uses version 2 where the agent has it and version 1 otherwise. Version 2
+  is an ACP Preview and may still change. `provider.call("initialize")` returns the agent's handshake (capabilities,
+  sign-in methods, agent info) without a session.
+- Permission modes are the agent's own mode IDs, such as `acceptEdits`; the session's `capabilities.permission_modes`
+  lists them. `setModel`, `setEffort`, and `setPermissionMode` set the agent's config options of category `model`,
+  `thought_level`, and `mode`; any other option goes through `session.call("session/set_config_option", ...)`.
+- Interrupt sends `session/cancel` and never kills the agent. There is no steer: steered input waits for the running
+  turn.
+- `client_fs` and `client_terminal` (protocol version 1 only, off by default) let the library answer the agent's file
+  and terminal requests inside the session's `cwd` and `additional_directories`; off, they arrive as `native_request`.
+- Provider calls start a short-lived agent process each; an agent started through `npx` takes a few seconds.
+- `src/providers/acp/root.zig` lists how each `Config` field maps and where versions 1 and 2 differ.
+
 ## Escape hatches
 
 Everything a harness can do is reachable, including features newer than this library:
@@ -403,17 +438,18 @@ Everything a harness can do is reachable, including features newer than this lib
 | `raw` | `Config.include_raw` keeps the native message in every event's and nested value's `raw`; `Config.wire_tap` emits every protocol line as a `wire` event | Reading fields the uniform types do not carry. |
 | `native` event | Messages without a uniform meaning, named `<harness>/<name>`, such as `codex/diff_updated` or `pi/queue_updated` | Harness-only notifications. |
 | `native_request` | Requests without a uniform form; answer with `reply` or `fail` | Claude dialogs and hooks, Codex server requests. |
-| `session.call(method, params)` | Any native request on a live session: a Claude control request subtype, a Codex app-server method, a Pi RPC command | Harness features without a typed method. |
+| `session.call(method, params)` | Any native request on a live session: a Claude control request subtype, a Codex app-server method, a Pi RPC command, an ACP method | Harness features without a typed method. |
 | `provider.call(method, params, cwd)` | The same without a session | Account and configuration reads, such as Codex `account/read`. |
-| `extra_*` options | Claude `extra_initialize`, `TurnOptions.extra_message`; Codex `extra_initialize_capabilities`, `extra_thread_params`, `extra_turn_params` (session and turn) | Adding raw fields to the native requests the library builds. |
+| `extra_*` options | Claude `extra_initialize`, `TurnOptions.extra_message`; Codex `extra_initialize_capabilities`, `extra_thread_params`, `extra_turn_params` (session and turn); ACP `extra_client_capabilities`, `extra_session_params`, `extra_prompt_params` | Adding raw fields to the native requests the library builds. |
 
 Provider options: `Config.provider_options` and `Input.provider_options` take each provider's `SessionOptions` and
 `TurnOptions` (see `src/providers/<harness>/options.zig`), and the provider-level `Options` are given to
 `registry.create` or the protocol's `initialize`. The bindings have them as types: `ClaudeOptions`,
 `ClaudeSessionOptions`, `ClaudeTurnOptions`, `CodexOptions`, `CodexSessionOptions`, `CodexTurnOptions`, `PiOptions`,
-`PiSessionOptions`. Effort and permission mode are strings, so harness-native values pass through; the bindings type
-them (`Effort`, `PermissionMode`) with constants for the named values: Go `agent.EffortHigh`, Rust `Effort::HIGH`,
-TypeScript `Effort.high`.
+`PiSessionOptions`, `AcpOptions`, `AcpSessionOptions`, `AcpTurnOptions`. Effort and permission mode are strings, so
+harness-native values pass through (on ACP, only the agent's own mode IDs work); the bindings type them (`Effort`,
+`PermissionMode`) with constants for the named values: Go `agent.EffortHigh`, Rust `Effort::HIGH`, TypeScript
+`Effort.high`.
 
 ### Native features through `session.call`
 
@@ -575,6 +611,7 @@ scratch directory.
 CLAUDE_LIVE=1 zig build test-claude -Dproviders=claude --summary all
 CODEX_LIVE=1 CODEX_PATH=/path/to/codex zig build test-codex -Dproviders=codex --summary all
 PI_LIVE=1 PI_PATH=/path/to/pi zig build test-pi -Dproviders=pi --summary all
+ACP_LIVE=1 ACP_COMMAND='["gemini","--acp"]' ACP_PROTOCOL=1 zig build test-acp -Dproviders=acp --summary all
 ```
 
 ## License
