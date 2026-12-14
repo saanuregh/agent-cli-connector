@@ -62,16 +62,16 @@ fn interruptWith(codex: *CodexSession, want: []const u8, retry_other_turn: bool,
     const Clear = struct {
         runtime: *providerkit.runtime.Runtime,
         id: Id,
-        fn run(context: *anyopaque, failed: bool) void {
+        fn run(context: *anyopaque, _: Allocator, answer: providerkit.process_rpc.Answer) void {
             const clear: *@This() = @ptrCast(@alignCast(context));
-            if (failed) clear.runtime.clearInterrupt(clear.id.slice());
+            if (answer == .rpc_error) clear.runtime.clearInterrupt(clear.id.slice());
         }
     };
     var clear: Clear = .{ .runtime = codex.rt(), .id = active };
     var result: Error!void = {};
     var stopped: Id = active;
     var call_diag: Diagnostics = .{};
-    const ack: CallOptions = .{ .owner = codex, .timeout_ms = providerkit.interrupt_ack_timeout_ms, .hook = .{ .context = &clear, .run = Clear.run } };
+    const ack: CallOptions = .{ .owner = codex, .timeout_ms = providerkit.interrupt_ack_timeout_ms, .on_answer = .{ .context = &clear, .run = Clear.run } };
     if (codex.client.call(a, "turn/interrupt", params.value(), ack, &call_diag)) |_| {} else |e| {
         // Past the timeout Codex may still act on the interrupt.
         if (e != error.Timeout) codex.rt().clearInterrupt(active.slice());

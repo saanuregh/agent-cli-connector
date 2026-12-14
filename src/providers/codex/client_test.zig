@@ -128,14 +128,10 @@ test "a call without a reply in time fails with timeout naming the method and th
         try std.testing.expectEqualStrings("codex: test/hold: no reply within 200 ms", diag.info.?.message);
     }
     // An unanswered initialize times out too, but start stops the
-    // app-server first and so reports how it exited. That failure path
-    // leaks the client's call table, so this start uses an allocator the
-    // test does not check for leaks.
+    // app-server first and so reports how it exited.
     try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "mute", .data = "" });
-    var env = fixture.env;
-    env.gpa = std.heap.page_allocator;
     var diag: agent.Diagnostics = .{};
-    try std.testing.expectError(error.Exit, Client.start(env, .{ .path = fixture.path, .startup_timeout_ms = 200 }, .{}, &diag));
+    try std.testing.expectError(error.Exit, Client.start(fixture.env, .{ .path = fixture.path, .startup_timeout_ms = 200 }, .{}, &diag));
     try std.testing.expectEqual(types.ErrorKind.exit, diag.info.?.kind);
     try std.testing.expectEqualStrings("codex: initialize: codex process exited: exit status 0", diag.info.?.message);
 }

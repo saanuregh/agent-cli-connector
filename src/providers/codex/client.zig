@@ -16,6 +16,7 @@ const Id = agent.Id;
 const Diagnostics = agent.Diagnostics;
 const ObjectBuilder = agent.json.ObjectBuilder;
 const providerkit = agent.providerkit;
+const process_rpc = providerkit.process_rpc;
 const IdMap = providerkit.IdMap;
 const Value = std.json.Value;
 const name = @import("root.zig").name;
@@ -33,12 +34,8 @@ const originator_env = "CODEX_INTERNAL_ORIGINATOR_OVERRIDE";
 /// originator of model requests.
 const daemon_client_name = "codex_app_server_daemon";
 
-/// Runs on the reader task right after a call's reply is read, before
-/// any later message is handled. It must not block.
-pub const Hook = struct {
-    context: *anyopaque,
-    run: *const fn (context: *anyopaque, failed: bool) void,
-};
+/// The app-server's wire: no "jsonrpc" member, and Codex's error texts.
+const rpc_config: process_rpc.Config = .{ .dialect = .lite, .no_answer = "no reply within", .ended = "the app-server was closed" };
 
 /// Receives, on the reader task, the notifications that name no thread,
 /// such as account/login/completed. It must not block.
@@ -47,24 +44,32 @@ pub const Listener = struct {
     run: *const fn (context: *anyopaque, a: Allocator, method: []const u8, params: JsonView) void,
 };
 
-pub const CallOptions = struct {
-    /// Zero waits until the reply arrives or the app-server exits.
-    timeout_ms: i64 = 0,
-    /// The session the call belongs to; `cancelOwner` fails its calls.
-    owner: ?*const anyopaque = null,
-    hook: ?Hook = null,
-};
+pub const CallOptions = process_rpc.CallOptions;
 
-const Call = struct {
-    done: Io.Event = .unset,
-    owner: ?*const anyopaque,
-    hook: ?Hook,
-    /// The raw result, owned by the client allocator.
-    result: ?[]u8 = null,
+/// Keeps a copy of a call's error answer, so the call's error can carry
+/// its codexErrorInfo as the code, then runs the caller's `on_answer`.
+const ErrorAnswer = struct {
+    gpa: Allocator,
+    next: ?process_rpc.Reply,
     rpc_code: i64 = 0,
-    rpc_message: ?[]u8 = null,
-    rpc_data: ?[]u8 = null,
-    closed: bool = false,
+    message: ?[]u8 = null,
+    data: ?[]u8 = null,
+
+    fn run(context: *anyopaque, a: Allocator, answer: process_rpc.Answer) void {
+        const copy: *ErrorAnswer = @ptrCast(@alignCast(context));
+        if (answer == .rpc_error) {
+            const err = answer.rpc_error;
+            copy.rpc_code = err.code;
+            copy.message = copy.gpa.dupe(u8, err.message) catch null;
+            if (err.data) |data| copy.data = copy.gpa.dupe(u8, data.bytes) catch null;
+        }
+        if (copy.next) |next| next.run(next.context, a, answer);
+    }
+
+    fn deinit(copy: *ErrorAnswer) void {
+        if (copy.message) |m| copy.gpa.free(m);
+        if (copy.data) |d| copy.gpa.free(d);
+    }
 };
 
 /// Per-process settings for `start`.
@@ -84,18 +89,16 @@ pub const Client = struct {
     /// Holds the options copy and the initialize answer.
     arena: std.heap.ArenaAllocator,
     opts: Options,
-    proc: *agent.providerkit.process.Process = undefined,
+    rpc: *process_rpc.Connection = undefined,
     user_agent: []const u8 = "",
     tap: ?*agent.providerkit.runtime.Runtime,
     listener: ?Listener,
     refs: std.atomic.Value(u32) = .init(1),
-    next_id: std.atomic.Value(i64) = .init(0),
     closing: std.atomic.Value(bool) = .init(false),
 
+    /// Guards the routes, the held notifications, and the end state; taken
+    /// before the connection's own lock, never after it.
     mutex: Io.Mutex = .init,
-    calls: std.AutoArrayHashMapUnmanaged(i64, *Call) = .empty,
-    /// Sessions whose calls fail (see `cancelOwner`).
-    cancelled_owners: std.ArrayList(*const anyopaque) = .empty,
     threads: IdMap(*CodexSession) = .empty,
     /// Subagent threads, routed to the session that spawned them.
     children: IdMap(*CodexSession) = .empty,
@@ -103,8 +106,6 @@ pub const Client = struct {
     /// The app-server exited; a session registered later ends at once.
     ended: bool = false,
     end_arena: std.heap.ArenaAllocator,
-    /// Scratch for the line the reader is handling; reset after each line.
-    line_arena: std.heap.ArenaAllocator,
     end_error: ?types.ErrorInfo = null,
     done: Io.Event = .unset,
     /// Held by the reader while it hands a message to a session, so a
@@ -115,13 +116,8 @@ pub const Client = struct {
     pub fn start(env: agent.Env, opts: Options, config: StartConfig, diag: ?*Diagnostics) errors.Error!*Client {
         const gpa = env.gpa;
         const client = try gpa.create(Client);
-        client.* = .{ .env = env, .arena = .init(gpa), .opts = undefined, .tap = config.tap, .listener = config.listener, .end_arena = .init(gpa), .line_arena = .init(gpa) };
-        errdefer {
-            client.arena.deinit();
-            client.end_arena.deinit();
-            client.line_arena.deinit();
-            gpa.destroy(client);
-        }
+        client.* = .{ .env = env, .arena = .init(gpa), .opts = undefined, .tap = config.tap, .listener = config.listener, .end_arena = .init(gpa) };
+        errdefer client.free();
         client.opts = try agent.providerkit.clone(Options, client.arena.allocator(), opts);
 
         var scratch: std.heap.ArenaAllocator = .init(gpa);
@@ -138,26 +134,25 @@ pub const Client = struct {
         try unset.appendSlice(a, opts.unset_env);
         try unset.appendSlice(a, config.unset_env);
 
-        client.proc = try agent.providerkit.process.Process.start(env, .{
+        client.rpc = try process_rpc.Connection.start(env, .{
             .provider = name,
             .argv = try appServerArgs(a, opts),
             .command_prefix = if (config.command_prefix.len > 0) config.command_prefix else opts.command_prefix,
             .cwd = config.cwd,
             .env = proc_env,
             .unset_env = unset.items,
-            .tap = .{ .context = client, .line = tapLine },
-        }, .{ .context = client, .on_line = onLine, .on_exit = onExit }, diag);
+        }, rpc_config, .{ .context = client, .request = onRequest, .notification = onNotification, .exit = onExit, .tap = tapLine }, diag);
         errdefer {
-            client.proc.stop(0);
-            client.proc.destroy();
+            client.rpc.stop(0);
+            client.rpc.destroy();
         }
 
         var initialize_diag: Diagnostics = .{};
         const result = client.initialize(a, &initialize_diag) catch |e| {
             const info = Diagnostics.of(&initialize_diag, e);
             client.close();
-            if (client.proc.hasExited()) {
-                const exit = client.proc.exitInfo(a) catch info;
+            if (client.rpc.hasExited()) {
+                const exit = client.rpc.exitInfo(a) catch info;
                 return errors.failWith(diag, .{ .kind = .exit, .message = try std.fmt.allocPrint(a, "codex: initialize: {s}", .{exit.message}), .stderr = exit.stderr });
             }
             var wrapped = info;
@@ -227,16 +222,18 @@ pub const Client = struct {
     pub fn release(client: *Client) void {
         if (client.refs.fetchSub(1, .acq_rel) != 1) return;
         client.close();
-        client.proc.destroy();
+        client.rpc.destroy();
+        client.free();
+    }
+
+    /// Frees what the client holds besides the connection, and the client.
+    fn free(client: *Client) void {
         const gpa = client.env.gpa;
         for (client.orphans.values()) |*list| freeLines(gpa, list);
         client.orphans.deinit(gpa);
         client.threads.deinit(gpa);
         client.children.deinit(gpa);
-        client.calls.deinit(gpa);
-        client.cancelled_owners.deinit(gpa);
         client.end_arena.deinit();
-        client.line_arena.deinit();
         client.arena.deinit();
         gpa.destroy(client);
     }
@@ -248,7 +245,7 @@ pub const Client = struct {
             while (!client.done.isSet()) client.done.waitUncancelable(client.env.io);
             return;
         }
-        client.proc.stop(client.shutdownGraceMs());
+        client.rpc.stop(client.shutdownGraceMs());
         while (!client.done.isSet()) client.done.waitUncancelable(client.env.io);
     }
 
@@ -278,105 +275,54 @@ pub const Client = struct {
 
     /// Sends a request whose params are already encoded.
     pub fn callRaw(client: *Client, a: Allocator, method: []const u8, params: ?[]const u8, opts: CallOptions, diag: ?*Diagnostics) errors.Error!RawJson {
-        const gpa = client.env.gpa;
-        const io = client.env.io;
-        const id = client.next_id.fetchAdd(1, .monotonic) + 1;
-        const slot = try gpa.create(Call);
-        defer destroyCall(gpa, slot);
-        slot.* = .{ .owner = opts.owner, .hook = opts.hook };
-        {
-            client.mutex.lockUncancelable(io);
-            defer client.mutex.unlock(io);
-            if (client.ended) return client.endedError(diag);
-            if (opts.owner) |owner| if (std.mem.indexOfScalar(*const anyopaque, client.cancelled_owners.items, owner) != null)
-                return client.endedError(diag);
-            try client.calls.put(gpa, id, slot);
-        }
-        client.proc.writeLine(try requestLine(a, id, method, params), diag) catch |e| {
-            _ = client.forgetCall(id);
-            return e;
-        };
-
-        if (opts.timeout_ms > 0 and !providerkit.waitEvent(io, &slot.done, opts.timeout_ms) and client.forgetCall(id))
-            return errors.fail(diag, .timeout, "codex: {s}: no reply within {d} ms", .{ method, opts.timeout_ms });
-        // Also reached when the reader took the call as the timeout fired:
-        // its reply is on the way.
-        slot.done.waitUncancelable(io);
-        if (slot.closed) {
-            client.mutex.lockUncancelable(io);
-            defer client.mutex.unlock(io);
-            return client.endedError(diag);
-        }
-        if (slot.rpc_message) |message| {
-            const data = JsonView.parseBytes(a, slot.rpc_data orelse "");
+        const encoded: ?RawJson = if (params) |bytes| RawJson.of(bytes) else null;
+        if (diag == null) return client.rpc.call(method, encoded, opts, a, null);
+        var answer: ErrorAnswer = .{ .gpa = client.env.gpa, .next = opts.on_answer };
+        defer answer.deinit();
+        var watched = opts;
+        watched.on_answer = .{ .context = &answer, .run = ErrorAnswer.run };
+        return client.rpc.call(method, encoded, watched, a, diag) catch |e| {
+            if (e != error.Protocol) return e;
+            // No copied error answer: the app-server ended with a protocol
+            // error, or the copy ran out of memory.
+            const message = answer.message orelse return e;
+            const data = JsonView.parseBytes(a, answer.data orelse "");
             return errors.failWith(diag, .{
                 .kind = .protocol,
                 .message = message,
-                .rpc_code = slot.rpc_code,
+                .rpc_code = answer.rpc_code,
                 .code = decode.errorCode(a, data.get("codexErrorInfo")),
-                .data = if (slot.rpc_data) |bytes| RawJson.of(bytes) else null,
+                .data = if (answer.data) |bytes| RawJson.of(bytes) else null,
             });
-        }
-        return .{ .bytes = try a.dupe(u8, slot.result orelse "null") };
+        };
     }
 
     /// Sends a request without waiting for its reply, which is dropped when
     /// it arrives.
     pub fn send(client: *Client, a: Allocator, method: []const u8, params: ?Value, diag: ?*Diagnostics) errors.Error!void {
-        const id = client.next_id.fetchAdd(1, .monotonic) + 1;
-        const encoded: ?[]const u8 = if (params) |value| try agent.json.encodeValue(a, value) else null;
-        return client.proc.writeLine(try requestLine(a, id, method, encoded), diag);
-    }
-
-    /// Removes a call that was not answered; false when the reader took it
-    /// meanwhile and its answer is about to be read.
-    fn forgetCall(client: *Client, id: i64) bool {
-        client.mutex.lockUncancelable(client.env.io);
-        defer client.mutex.unlock(client.env.io);
-        return client.calls.swapRemove(id);
-    }
-
-    fn endedError(client: *Client, diag: ?*Diagnostics) errors.Error {
-        if (client.end_error) |info| return errors.failWith(diag, info);
-        return errors.fail(diag, .closed, "codex: the app-server was closed", .{});
+        const encoded: ?RawJson = if (params) |value| .of(try agent.json.encodeValue(a, value)) else null;
+        return client.rpc.request(method, encoded, null, diag);
     }
 
     /// Fails the calls `owner` is waiting for, and those it makes until
     /// `unregisterSession`, so a closing session does not wait for answers.
     pub fn cancelOwner(client: *Client, owner: *const anyopaque) void {
-        client.mutex.lockUncancelable(client.env.io);
-        defer client.mutex.unlock(client.env.io);
-        if (std.mem.indexOfScalar(*const anyopaque, client.cancelled_owners.items, owner) == null) {
-            // Without the record, a later call waits until the app-server
-            // answers it.
-            client.cancelled_owners.append(client.env.gpa, owner) catch log.err("codex: out of memory: calls of a closing session are not refused", .{});
-        }
-        var i: usize = 0;
-        while (i < client.calls.count()) {
-            const slot = client.calls.values()[i];
-            if (slot.owner == owner) {
-                slot.closed = true;
-                client.calls.swapRemoveAt(i);
-                slot.done.set(client.env.io);
-            } else i += 1;
-        }
+        client.rpc.cancelOwner(owner);
     }
 
-    pub fn notifyServer(client: *Client, a: Allocator, method: []const u8, diag: ?*Diagnostics) errors.Error!void {
-        const line = try std.fmt.allocPrint(a, "{{\"method\":{s}}}", .{try agent.json.quoteString(a, method)});
-        return client.proc.writeLine(line, diag);
+    pub fn notifyServer(client: *Client, _: Allocator, method: []const u8, diag: ?*Diagnostics) errors.Error!void {
+        return client.rpc.notify(method, null, diag);
     }
 
     /// Answers server request `id` (its raw JSON) with `result`; null sends
     /// an empty object.
     pub fn reply(client: *Client, a: Allocator, id: []const u8, result: ?Value, diag: ?*Diagnostics) errors.Error!void {
         const body = if (result) |value| try agent.json.encodeValue(a, value) else "{}";
-        return client.proc.writeLine(try std.fmt.allocPrint(a, "{{\"id\":{s},\"result\":{s}}}", .{ id, body }), diag);
+        return client.rpc.reply(.of(id), .of(body), diag);
     }
 
-    pub fn replyError(client: *Client, a: Allocator, id: []const u8, code: i64, message: []const u8, diag: ?*Diagnostics) errors.Error!void {
-        const encoded = try agent.json.quoteString(a, message);
-        return client.proc.writeLine(try std.fmt.allocPrint(a, "{{\"error\":{{\"code\":{d},\"message\":{s}}},\"id\":{s}}}", .{ code, encoded, id }), diag);
+    pub fn replyError(client: *Client, _: Allocator, id: []const u8, code: i64, message: []const u8, diag: ?*Diagnostics) errors.Error!void {
+        return client.rpc.replyError(.of(id), code, message, diag);
     }
 
     // ------------------------------------------------------------ routing
@@ -439,12 +385,13 @@ pub const Client = struct {
 
     /// Removes every route to `codex`, and forgets that its calls fail.
     pub fn unregisterSession(client: *Client, codex: *CodexSession) void {
-        client.mutex.lockUncancelable(client.env.io);
-        defer client.mutex.unlock(client.env.io);
-        removeValue(&client.threads, codex);
-        removeValue(&client.children, codex);
-        const owner: *const anyopaque = codex;
-        if (std.mem.indexOfScalar(*const anyopaque, client.cancelled_owners.items, owner)) |i| _ = client.cancelled_owners.swapRemove(i);
+        {
+            client.mutex.lockUncancelable(client.env.io);
+            defer client.mutex.unlock(client.env.io);
+            removeValue(&client.threads, codex);
+            removeValue(&client.children, codex);
+        }
+        client.rpc.restoreOwner(codex);
     }
 
     /// Waits until no message is being handed to a session.
@@ -488,55 +435,11 @@ pub const Client = struct {
         if (client.tap) |rt| rt.tap(if (sent) .send else .receive, line);
     }
 
-    fn onLine(context: *anyopaque, line: []const u8) void {
+    fn onRequest(context: *anyopaque, a: Allocator, id: RawJson, method: []const u8, params: JsonView, line: []const u8) void {
         const client: *Client = @ptrCast(@alignCast(context));
-        defer _ = client.line_arena.reset(.retain_capacity);
-        const a = client.line_arena.allocator();
-        const message = JsonView.parseBytes(a, line);
-        if (message.object() == null) {
-            log.warn("codex: ignoring malformed app-server output", .{});
-            return;
-        }
-        const method = message.str("method");
-        const has_id = !message.get("id").isNull();
-        if (method.len == 0 and has_id) return client.onResponse(a, message);
         client.dispatch.lockUncancelable(client.env.io);
         defer client.dispatch.unlock(client.env.io);
-        if (method.len > 0 and has_id) return client.onRequest(a, message, line);
-        if (method.len > 0) client.onNotification(a, method, message.get("params"), line);
-    }
-
-    fn onResponse(client: *Client, a: Allocator, message: JsonView) void {
-        const io = client.env.io;
-        const gpa = client.env.gpa;
-        const id = message.get("id");
-        if (id.v.? != .integer) return;
-        client.mutex.lockUncancelable(io);
-        defer client.mutex.unlock(io);
-        const slot = (client.calls.fetchSwapRemove(id.v.?.integer) orelse return).value;
-        const err = message.get("error");
-        if (slot.hook) |hook| hook.run(hook.context, !err.isNull());
-        if (!err.isNull()) {
-            slot.rpc_code = err.int("code");
-            slot.rpc_message = gpa.dupe(u8, err.str("message")) catch null;
-            if (!err.get("data").isNull()) {
-                const data: ?RawJson = err.get("data").raw(a) catch null;
-                slot.rpc_data = gpa.dupe(u8, if (data) |raw| raw.bytes else "null") catch null;
-            }
-            if (slot.rpc_message == null) slot.closed = true;
-        } else {
-            const result: ?RawJson = message.get("result").raw(a) catch null;
-            slot.result = gpa.dupe(u8, if (result) |raw| raw.bytes else "null") catch null;
-            if (slot.result == null) slot.closed = true;
-        }
-        slot.done.set(io);
-    }
-
-    fn onRequest(client: *Client, a: Allocator, message: JsonView, line: []const u8) void {
-        const id_value = message.get("id").raw(a) catch return;
-        const id_raw = (id_value orelse return).bytes;
-        const method = message.str("method");
-        const params = message.get("params");
+        const id_raw = id.bytes;
         const thread = decode.threadOf(params);
         if (thread.len > 0) if (client.sessionFor(thread)) |codex| return @import("requests.zig").serverRequest(codex, a, id_raw, method, params, line);
         var diag: Diagnostics = .{};
@@ -558,8 +461,11 @@ pub const Client = struct {
         return client.threads.get(.of(thread)) orelse client.children.get(.of(thread));
     }
 
-    fn onNotification(client: *Client, a: Allocator, method: []const u8, params: JsonView, line: []const u8) void {
+    fn onNotification(context: *anyopaque, a: Allocator, method: []const u8, params: JsonView, line: []const u8) void {
+        const client: *Client = @ptrCast(@alignCast(context));
         const io = client.env.io;
+        client.dispatch.lockUncancelable(io);
+        defer client.dispatch.unlock(io);
         const thread = decode.threadOf(params);
         if (thread.len == 0) {
             client.mutex.lockUncancelable(io);
@@ -600,6 +506,9 @@ pub const Client = struct {
         gop.value_ptr.append(gpa, copy) catch gpa.free(copy);
     }
 
+    /// Runs after the connection failed every call. Keeps its own copy of
+    /// the error rather than asking the connection: the process can exit
+    /// before `start` has stored `rpc`.
     fn onExit(context: *anyopaque, err: ?types.ErrorInfo) void {
         const client: *Client = @ptrCast(@alignCast(context));
         const io = client.env.io;
@@ -611,11 +520,6 @@ pub const Client = struct {
         if (!client.closing.load(.acquire)) if (err) |info| {
             client.end_error = agent.providerkit.clone(types.ErrorInfo, client.end_arena.allocator(), info) catch .{ .kind = .exit };
         };
-        for (client.calls.values()) |slot| {
-            slot.closed = true;
-            slot.done.set(io);
-        }
-        client.calls.clearRetainingCapacity();
         var sessions: std.ArrayList(*CodexSession) = .empty;
         defer sessions.deinit(gpa);
         // Without memory for a copy the routes are taken instead. No route
@@ -634,12 +538,6 @@ pub const Client = struct {
     }
 };
 
-fn requestLine(a: Allocator, id: i64, method: []const u8, params: ?[]const u8) Allocator.Error![]const u8 {
-    const method_json = try agent.json.quoteString(a, method);
-    if (params) |encoded| return std.fmt.allocPrint(a, "{{\"id\":{d},\"method\":{s},\"params\":{s}}}", .{ id, method_json, encoded });
-    return std.fmt.allocPrint(a, "{{\"id\":{d},\"method\":{s}}}", .{ id, method_json });
-}
-
 fn appServerArgs(a: Allocator, opts: Options) Allocator.Error![]const []const u8 {
     var args: std.ArrayList([]const u8) = .empty;
     try args.append(a, if (opts.path.len > 0) opts.path else "codex");
@@ -654,13 +552,6 @@ fn appServerArgs(a: Allocator, opts: Options) Allocator.Error![]const []const u8
     for (opts.disable) |feature| try args.appendSlice(a, &.{ "--disable", feature });
     try args.appendSlice(a, opts.extra_args);
     return args.items;
-}
-
-fn destroyCall(gpa: Allocator, slot: *Call) void {
-    if (slot.result) |r| gpa.free(r);
-    if (slot.rpc_message) |m| gpa.free(m);
-    if (slot.rpc_data) |d| gpa.free(d);
-    gpa.destroy(slot);
 }
 
 fn freeLines(gpa: Allocator, list: *std.ArrayList([]u8)) void {
