@@ -69,7 +69,8 @@ pub const LiveItems = struct {
         l.applyOrFail(gpa, ev) catch log.err("out of memory: live items of turn {s} left behind", .{ev.turn_id});
     }
 
-    fn applyOrFail(l: *LiveItems, gpa: Allocator, ev: *const Event) Allocator.Error!void {
+    /// Folds `ev` into the items, failing when an allocation fails.
+    pub fn applyOrFail(l: *LiveItems, gpa: Allocator, ev: *const Event) Allocator.Error!void {
         switch (ev.payload) {
             .item_started => |change| try l.put(gpa, change.item),
             .item_updated => |change| try l.put(gpa, change.item),

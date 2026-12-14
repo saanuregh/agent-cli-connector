@@ -17,6 +17,8 @@ pub const runtime = @import("runtime.zig");
 pub const clone = @import("clone.zig").clone;
 pub const Runtime = runtime.Runtime;
 pub const Pending = runtime.Pending;
+/// Folds item events and deltas into items, as `Session.state` does.
+pub const LiveItems = @import("runtime_state.zig").LiveItems;
 pub const SessionVTable = session.SessionVTable;
 pub const ProviderVTable = @import("provider.zig").ProviderVTable;
 /// The event queue behind `Provider.nextEvent`.

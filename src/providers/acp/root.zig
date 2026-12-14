@@ -27,6 +27,7 @@ test {
     _ = @import("translate.zig");
     _ = @import("tests.zig");
     _ = @import("tests_requests.zig");
+    _ = @import("tests_provider.zig");
 }
 
 test "registry creates named acp instances, and acp is not a default provider" {

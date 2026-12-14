@@ -30,7 +30,7 @@ const name = @import("root.zig").name;
 /// JSON-RPC "unsupported protocol version" (ACP version 2).
 const unsupported_version_code = -32022;
 /// JSON-RPC "resource not found", which ACP uses for unknown sessions.
-const not_found_code = -32002;
+pub const not_found_code = -32002;
 
 /// Starts a session. Returns once the agent's session is open and
 /// configured, so start-up failures surface here.
@@ -80,18 +80,8 @@ fn open(acp: *AcpSession, diag: ?*Diagnostics) Error!void {
     const provider = acp.provider;
     const cfg = &acp.cfg;
 
-    var env_map: types.StringMap = .{};
-    for ([_]?types.StringMap{ provider.options.env, cfg.env }) |layer| if (layer) |m| {
-        for (m.map.keys(), m.map.values()) |key, value| try env_map.map.put(a, key, value);
-    };
-    acp.conn = try Connection.start(acp.rt().env, .{
-        .provider = name,
-        .argv = provider.options.command,
-        .command_prefix = if (cfg.command_prefix.len > 0) cfg.command_prefix else provider.options.command_prefix,
-        .cwd = cfg.cwd,
-        .env = env_map,
-        .unset_env = try std.mem.concat(a, []const u8, &.{ provider.options.unset_env, cfg.unset_env }),
-    }, .{
+    const proc = try processOptions(provider, a, cfg.*);
+    acp.conn = try Connection.start(acp.rt().env, proc, .{
         .context = acp,
         .request = AcpSession.onRequest,
         .notification = AcpSession.onNotification,
@@ -99,12 +89,12 @@ fn open(acp: *AcpSession, diag: ?*Diagnostics) Error!void {
         .tap = if (cfg.wire_tap) AcpSession.onTap else null,
     }, diag);
 
-    acp.agent = try initialize(acp, a, ca, diag);
+    acp.agent = try initialize(provider, acp.conn.?, a, ca, diag);
     acp.translator.gen = acp.agent.generation;
     if (acp.agent.warning.len > 0) acp.rt().emitPayload(.{ .notice = .{ .level = .warning, .message = try std.fmt.allocPrint(a, "acp: {s}", .{acp.agent.warning}) } }, null);
 
     var session_cfg = cfg.*;
-    if (acp.agent.generation == .v2) session_cfg.mcp_servers = try resolveCommands(acp, a, cfg.mcp_servers, env_map);
+    if (acp.agent.generation == .v2) session_cfg.mcp_servers = try resolveCommands(acp, a, cfg.mcp_servers, proc.env.?);
     const resume_id = cfg.resume_id;
     const request: encode.SessionRequest = if (resume_id.len > 0) .{ .kind = .@"resume", .session_id = resume_id } else .{};
     const setup = try encode.sessionParams(a, acp.agent, session_cfg, request, acp.opts.extra_session_params, diag);
@@ -146,16 +136,48 @@ fn open(acp: *AcpSession, diag: ?*Diagnostics) Error!void {
     acp.rt().markStarted(info, request.kind == .@"resume");
 }
 
-/// Sends initialize and reads the result into the agent, allocated in
-/// `ca`.
-fn initialize(acp: *AcpSession, a: Allocator, ca: Allocator, diag: ?*Diagnostics) Error!model.Agent {
-    const opts = acp.provider.options;
+/// The options that run the provider's agent for `cfg`: its directory,
+/// its command prefix (else the provider's), and both environments.
+pub fn processOptions(provider: *const Provider, a: Allocator, cfg: types.Config) Allocator.Error!kit.process.Options {
+    var env_map: types.StringMap = .{};
+    for ([_]?types.StringMap{ provider.options.env, cfg.env }) |layer| if (layer) |m| {
+        for (m.map.keys(), m.map.values()) |key, value| try env_map.map.put(a, key, value);
+    };
+    return .{
+        .provider = name,
+        .argv = provider.options.command,
+        .command_prefix = if (cfg.command_prefix.len > 0) cfg.command_prefix else provider.options.command_prefix,
+        .cwd = cfg.cwd,
+        .env = env_map,
+        .unset_env = try std.mem.concat(a, []const u8, &.{ provider.options.unset_env, cfg.unset_env }),
+    };
+}
+
+/// Sends request `method` on `conn` and returns its result. An error
+/// answer fails with `protocol`, named after the method; `-32000` gets the
+/// code `auth_required`.
+pub fn rpc(conn: *Connection, method: []const u8, params: ?agent.json.RawJson, timeout_ms: i64, a: Allocator, diag: ?*Diagnostics) Error!agent.json.RawJson {
+    var call_diag: Diagnostics = .{};
+    return conn.call(method, params, timeout_ms, a, &call_diag) catch |e| {
+        var info = Diagnostics.of(&call_diag, e);
+        if (info.kind == .protocol) {
+            const err: model.RpcError = .{ .code = info.rpc_code, .message = info.message, .data = info.data };
+            info = err.info(.protocol);
+            info.message = try std.fmt.allocPrint(a, "acp: {s}: {s}", .{ method, err.message });
+        }
+        return errors.failWith(diag, info);
+    };
+}
+
+/// Sends initialize on `conn` and reads the result into the agent,
+/// allocated in `ca`.
+pub fn initialize(provider: *const Provider, conn: *Connection, a: Allocator, ca: Allocator, diag: ?*Diagnostics) Error!model.Agent {
+    const opts = provider.options;
     const requested = negotiate.requestedVersion(opts);
     const params = try negotiate.initializeParams(a, opts, diag);
     var call_diag: Diagnostics = .{};
-    const raw = acp.rpc("initialize", params, acp.provider.startupTimeoutMs(), a, &call_diag) catch |e| {
+    const raw = rpc(conn, "initialize", params, provider.startupTimeoutMs(), a, &call_diag) catch |e| {
         var info = Diagnostics.of(&call_diag, e);
-        const conn = acp.conn.?;
         if (conn.hasExited()) {
             const exit = conn.exitInfo(a) catch info;
             info = .{ .kind = .exit, .message = try std.fmt.allocPrint(a, "acp: initialize: {s}", .{exit.message}), .stderr = exit.stderr };

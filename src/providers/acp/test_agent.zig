@@ -16,8 +16,15 @@ const acp_options = @import("options.zig");
 /// and `tool` creates a tool call. A prompt's first word picks the turn:
 /// say, think, tool, plan, usage, mode, ext, fail, auth, or anything else
 /// for an empty turn. Version 1 offers session/load and no session/resume,
-/// so resuming replays the history. With the file no_delete in its
-/// directory the agent offers no session/delete.
+/// so resuming replays the history: an old question, then the updates of
+/// a say turn and a tool turn. A version 2 session/resume replays the same
+/// history when asked to, ending it with replay_complete.
+///
+/// Files in its directory change what it offers: no_delete drops
+/// session/delete, options adds session/options, auth adds the sign-in
+/// methods oauth (type agent) and term (type terminal) and auth/status
+/// (answering the state in auth_state, default authenticated), and loop_cursor makes session/list repeat its second page cursor.
+/// session/list has three sessions on two pages.
 ///
 /// Turns that wait for the client send their request with ID `r<turn>`:
 /// ask (permission for command c1 with every option kind), askallow (only
@@ -77,6 +84,17 @@ const script =
     \\  else p='"title":"Edit a.txt","subject":{"type":"tool_call","toolCall":{"toolCallId":"c2","kind":"edit","locations":[{"path":"/w/a.txt"}],"content":[{"type":"diff","changes":[{"operation":"modify","path":"/w/a.txt"}],"patch":{"format":"git_patch","text":"--- a/w/a.txt"}}]}}'; fi
     \\  say '{"jsonrpc":"2.0","id":"r'"$turn"'","method":"session/request_permission","params":{"sessionId":"'"$sid"'",'"$p"',"options":'"$all"'}}'
     \\}
+    \\edits() {
+    \\  tool '"toolCallId":"c1","title":"Edit a.txt","kind":"edit","status":"in_progress","locations":[{"path":"/w/a.txt"}],"rawInput":{"path":"/w/a.txt"}'
+    \\  if [ $g = 1 ]; then d='{"type":"diff","path":"/w/a.txt","oldText":"a\n","newText":"b\n"}'
+    \\  else d='{"type":"diff","changes":[{"operation":"modify","path":"/w/a.txt"}],"patch":{"format":"git_patch","text":"--- a/w/a.txt"}}'; fi
+    \\  up '{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed","content":['"$d"'],"rawOutput":{"ok":true}}'
+    \\}
+    \\history() {
+    \\  chunk user_message_chunk "old question" u0
+    \\  chunk agent_message_chunk "hi" m1; chunk agent_message_chunk " there" m1
+    \\  edits
+    \\}
     \\withdraw() { say '{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":"r'"$turn"'"}}'; }
     \\answered() {
     \\  [ -z "$pid" ] && return
@@ -109,19 +127,34 @@ const script =
     \\      case "$kind" in v2) g=2;; dual) g=$want;; *) g=1;; esac
     \\      if [ $g = 2 ] && [ "$want" -lt 2 ]; then fail -32022 "Unsupported protocol version"; continue; fi
     \\      del='"delete":{},'; [ -e "$dir/no_delete" ] && del=
+    \\      [ -e "$dir/options" ] && del="$del"'"options":{},'
+    \\      methods='[]'; auth=
+    \\      if [ -e "$dir/auth" ]; then
+    \\        methods='[{"id":"oauth","name":"Sign in"},{"id":"term","name":"Terminal","type":"terminal","args":["login"]}]'
+    \\        auth='"auth":{"status":{},"logout":{}},'
+    \\        [ $g = 2 ] && methods=$(printf '%s' "$methods" | sed 's/"id":/"methodId":/g')
+    \\      fi
     \\      if [ $g = 1 ]; then
     \\        v=1; [ "$kind" = odd ] && v=2
-    \\        reply '{"protocolVersion":'"$v"',"agentInfo":{"name":"fake","version":"1.0"},"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true},"mcpCapabilities":{"http":true},"sessionCapabilities":{'"$del"'"close":{},"title":{}}},"authMethods":[]}'
+    \\        reply '{"protocolVersion":'"$v"',"agentInfo":{"name":"fake","version":"1.0"},"agentCapabilities":{'"$auth"'"loadSession":true,"promptCapabilities":{"image":true},"mcpCapabilities":{"http":true},"sessionCapabilities":{'"$del"'"list":{},"close":{},"title":{}}},"authMethods":'"$methods"'}'
     \\      else
-    \\        reply '{"protocolVersion":2,"info":{"name":"fake","version":"2.0"},"capabilities":{"session":{'"$del"'"prompt":{"image":{}},"mcp":{"stdio":{},"http":{}},"title":{}}},"authMethods":[]}'
+    \\        reply '{"protocolVersion":2,"info":{"name":"fake","version":"2.0"},"capabilities":{'"$auth"'"session":{'"$del"'"prompt":{"image":{}},"mcp":{"stdio":{},"http":{}},"title":{}}},"authMethods":'"$methods"'}'
     \\      fi;;
     \\    session/new) sid=s1; setup s1;;
-    \\    session/load)
+    \\    session/load) sid=$(field sessionId); history; setup;;
+    \\    session/resume)
     \\      sid=$(field sessionId)
-    \\      chunk user_message_chunk "old question" u0
-    \\      chunk agent_message_chunk "old answer" m0
+    \\      case "$l" in *'"replayFrom"'*) history; up '{"sessionUpdate":"replay_complete"}';; esac
     \\      setup;;
-    \\    session/resume) sid=$(field sessionId); setup;;
+    \\    session/options) reply '{"configOptions":'"$(opts)"'}';;
+    \\    session/list)
+    \\      case "$(field cursor)" in
+    \\        p2) next=; [ -e "$dir/loop_cursor" ] && next=',"nextCursor":"p2"'
+    \\          reply '{"sessions":[{"sessionId":"h3","cwd":"'"$dir"'","title":"Parser tests","updatedAt":"2026-01-01T00:00:00Z"}]'"$next"'}';;
+    \\        *) reply '{"sessions":[{"sessionId":"h1","cwd":"'"$dir"'","title":"Fix the parser","updatedAt":"2026-01-03T00:00:00Z"},{"sessionId":"h2","cwd":"/elsewhere","title":"Write docs"}],"nextCursor":"p2"}';;
+    \\      esac;;
+    \\    authenticate|auth/login|logout|auth/logout) reply '{}';;
+    \\    auth/status) reply '{"state":"'"$(cat "$dir/auth_state" 2>/dev/null || echo authenticated)"'"}';;
     \\    session/set_config_option)
     \\      v=$(field value)
     \\      case "$(field configId)" in model) model=$v;; effort) effort=$v;; mode) mode=$v;; esac
@@ -136,12 +169,7 @@ const script =
     \\        say) begin; chunk agent_message_chunk "hi" "m$turn"; chunk agent_message_chunk " there" "m$turn"; finish end_turn;;
     \\        think) begin; chunk agent_thought_chunk "hmm" "t$turn"; chunk agent_message_chunk "done" "m$turn"; finish end_turn;;
     \\        tool)
-    \\          begin
-    \\          tool '"toolCallId":"c1","title":"Edit a.txt","kind":"edit","status":"in_progress","locations":[{"path":"/w/a.txt"}],"rawInput":{"path":"/w/a.txt"}'
-    \\          if [ $g = 1 ]; then d='{"type":"diff","path":"/w/a.txt","oldText":"a\n","newText":"b\n"}'
-    \\          else d='{"type":"diff","changes":[{"operation":"modify","path":"/w/a.txt"}],"patch":{"format":"git_patch","text":"--- a/w/a.txt"}}'; fi
-    \\          up '{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed","content":['"$d"'],"rawOutput":{"ok":true}}'
-    \\          finish end_turn;;
+    \\          begin; edits; finish end_turn;;
     \\        plan)
     \\          begin
     \\          e='"entries":[{"content":"read","priority":"high","status":"completed"},{"content":"write","priority":"low","status":"in_progress"}]'
@@ -247,7 +275,12 @@ pub const Fixture = struct {
 
     /// Creates an empty file in the script's directory.
     pub fn touch(fixture: *Fixture, name: []const u8) !void {
-        try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = "" });
+        try fixture.write(name, "");
+    }
+
+    /// Writes `data` to the file `name` in the script's directory.
+    pub fn write(fixture: *Fixture, name: []const u8, data: []const u8) !void {
+        try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = data });
     }
 
     /// The lines the script logged to `name`.
