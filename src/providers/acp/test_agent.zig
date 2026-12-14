@@ -36,6 +36,11 @@ const acp_options = @import("options.zig");
 /// turn waits for session/cancel. session/cancel ends a waiting turn
 /// `cancelled`, leaving its tool call open; version 2 first withdraws
 /// the request with $/cancel_request.
+///
+/// The turn `client` sends the lines of client.jsonl as they are, such as
+/// fs/* and terminal/* requests, and ends when request `r<turn>` in it or
+/// in a then_f<n>.jsonl is answered (at once when there is none). An answer to a request `f<n>` sends
+/// the lines of then_f<n>.jsonl, so a request can wait for an earlier one.
 const script =
     \\#!/bin/sh
     \\dir=$(dirname "$0")
@@ -119,6 +124,10 @@ const script =
     \\  case "$l" in
     \\    *'"method":"session/cancel"'*) cancelled; continue;;
     \\    '{"jsonrpc":"2.0","id":"r'*) answered; continue;;
+    \\    '{"jsonrpc":"2.0","id":"f'*)
+    \\      n=$(printf '%s' "$l" | sed -n 's/^{"jsonrpc":"2.0","id":"\(f[0-9]*\)".*/\1/p')
+    \\      [ -f "$dir/then_$n.jsonl" ] && while IFS= read -r c; do say "$c"; done < "$dir/then_$n.jsonl"
+    \\      continue;;
     \\  esac
     \\  [ -z "$id" ] && continue
     \\  case "$method" in
@@ -202,6 +211,10 @@ const script =
     \\        elicurl)
     \\          pid=$id; pend=elicit; tc=; begin
     \\          say '{"jsonrpc":"2.0","id":"r'"$turn"'","method":"elicitation/create","params":{"sessionId":"'"$sid"'","mode":"url","message":"Sign in","elicitationId":"e1","url":"https://example.com/auth"}}';;
+    \\        client)
+    \\          pid=$id; pend=client; tc=; begin
+    \\          while IFS= read -r c; do say "$c"; done < "$dir/client.jsonl"
+    \\          cat "$dir/client.jsonl" "$dir"/then_f*.jsonl 2>/dev/null | grep -q '"id":"r'"$turn"'"' || { finish end_turn; pid=; pend=; };;
     \\        xping) pid=$id; pend=x; tc=; begin; say '{"jsonrpc":"2.0","id":"r'"$turn"'","method":"_x/ping","params":{"n":1}}';;
     \\        *) begin; finish end_turn;;
     \\      esac;;

@@ -20,6 +20,7 @@ const config = @import("config.zig");
 const negotiate = @import("negotiate.zig");
 const translate = @import("translate.zig");
 const options = @import("options.zig");
+const client_fs = @import("client_fs.zig");
 const Connection = @import("connection.zig").Connection;
 const AcpSession = @import("session.zig").AcpSession;
 const provider_module = @import("provider.zig");
@@ -55,6 +56,13 @@ pub fn start(provider: *Provider, opts: agent.StartOptions, diag: ?*Diagnostics)
         return e;
     };
     acp.cfg.cwd = kit.absDir(provider.env, ca, acp.cfg.cwd);
+    if (provider.options.client_fs or provider.options.client_terminal) {
+        acp.roots = client_fs.resolveRoots(acp.io, ca, acp.cfg.cwd, acp.cfg.additional_directories) catch |e| {
+            acp.cfg_arena.deinit();
+            gpa.destroy(acp);
+            return e;
+        };
+    }
     acp.opts = kit.options(options.SessionOptions, ca, name, acp.cfg.provider_options, diag) catch |e| {
         acp.cfg_arena.deinit();
         gpa.destroy(acp);

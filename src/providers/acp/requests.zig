@@ -1,10 +1,12 @@
 //! Requests from the agent: permissions and elicitations become uniform
-//! request events, every other request a `native_request`, and `respond`
-//! sends their answers. Requests the agent withdraws with
+//! request events, client fs and terminal requests are served when their
+//! option is on, every other request becomes a `native_request`, and
+//! `respond` sends their answers. Requests the agent withdraws with
 //! `$/cancel_request`, and those of an interrupted turn, are answered
 //! cancelled and withdrawn.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Io = std.Io;
 const agent = @import("agent");
 const types = agent.types;
 const kit = agent.providerkit;
@@ -21,6 +23,8 @@ const model = @import("model.zig");
 const decode = @import("decode.zig");
 const encode = @import("encode.zig");
 const translate_tools = @import("translate_tools.zig");
+const client_fs = @import("client_fs.zig");
+const client_terminals = @import("client_terminals.zig");
 const AcpSession = @import("session.zig").AcpSession;
 
 /// The requests with a uniform meaning. Others become `native_request`
@@ -76,17 +80,93 @@ fn handleInner(acp: *AcpSession, a: Allocator, id: RawJson, method: []const u8, 
     }
 }
 
+/// The requests the client serves itself when its option is on.
+const ClientMethod = union(enum) {
+    fs: client_fs.Method,
+    terminal: client_terminals.Method,
+
+    fn of(method: []const u8) ?ClientMethod {
+        if (std.meta.stringToEnum(client_fs.Method, method)) |m| return .{ .fs = m };
+        if (std.meta.stringToEnum(client_terminals.Method, method)) |m| return .{ .terminal = m };
+        return null;
+    }
+};
+
 /// Answers the requests the client serves itself (client fs and
-/// terminals) and returns true, or returns false to pass the request on as
-/// a `native_request`. Nothing is served yet.
+/// terminals), on a session task so slow work never holds up the reader,
+/// and returns true; returns false to pass the request on as a
+/// `native_request`.
 fn clientRequest(acp: *AcpSession, a: Allocator, id: RawJson, method: []const u8, params: JsonView) !bool {
-    _ = acp;
     _ = a;
-    _ = id;
-    _ = method;
-    _ = params;
-    return false;
+    const known = ClientMethod.of(method) orelse return false;
+    const opts = acp.provider.options;
+    const on = switch (known) {
+        .fs => opts.client_fs,
+        .terminal => opts.client_terminal,
+    };
+    if (!on or acp.agent.generation != .v1) return false;
+    const job = try ClientJob.create(acp.gpa, id, known, params);
+    acp.rt().spawn(ClientJob.run, .{ job, acp }) catch |e| {
+        job.destroy();
+        return e;
+    };
+    return true;
 }
+
+/// A client request, owned by its session task.
+const ClientJob = struct {
+    arena: std.heap.ArenaAllocator,
+    id: RawJson,
+    method: ClientMethod,
+    params: JsonView,
+
+    fn create(gpa: Allocator, id: RawJson, method: ClientMethod, params: JsonView) Allocator.Error!*ClientJob {
+        const job = try gpa.create(ClientJob);
+        job.* = .{ .arena = .init(gpa), .id = undefined, .method = method, .params = undefined };
+        errdefer job.destroy();
+        const a = job.arena.allocator();
+        job.id = .of(try a.dupe(u8, id.bytes));
+        job.params = JsonView.parseBytes(a, if (try params.raw(a)) |raw| raw.bytes else "null");
+        return job;
+    }
+
+    fn destroy(job: *ClientJob) void {
+        const gpa = job.arena.child_allocator;
+        job.arena.deinit();
+        gpa.destroy(job);
+    }
+
+    fn run(job: *ClientJob, acp: *AcpSession) Io.Cancelable!void {
+        defer job.destroy();
+        const a = job.arena.allocator();
+        const outcome = job.serve(acp, a) catch |e| switch (e) {
+            // The session closed while the request waited.
+            error.Canceled => return error.Canceled,
+            error.OutOfMemory => client_fs.Outcome{ .failure = .{ .code = -32603, .message = "acp: out of memory" } },
+        };
+        const conn = acp.conn orelse return;
+        var diag: Diagnostics = .{};
+        switch (outcome) {
+            .result => |result| conn.reply(job.id, result, &diag) catch |e|
+                log.warn("acp: answering {t} failed: {s}", .{ job.method, Diagnostics.of(&diag, e).message }),
+            .failure => |f| {
+                if (f.denied) acp.rt().emitPayload(.{ .notice = .{ .level = .warning, .code = types.notice_code.permission_denied, .message = f.message } }, null);
+                conn.replyError(job.id, f.code, f.message, &diag) catch |e|
+                    log.warn("acp: refusing {t} failed: {s}", .{ job.method, Diagnostics.of(&diag, e).message });
+            },
+        }
+    }
+
+    fn serve(job: *ClientJob, acp: *AcpSession, a: Allocator) (Allocator.Error || Io.Cancelable)!client_fs.Outcome {
+        const session_id = job.params.str("sessionId");
+        if (!std.mem.eql(u8, session_id, acp.session_id))
+            return .{ .failure = .{ .code = client_fs.invalid_params, .message = try std.fmt.allocPrint(a, "acp: unknown session \"{s}\"", .{session_id}) } };
+        return switch (job.method) {
+            .fs => |m| client_fs.serve(acp.io, a, acp.roots, m, job.params),
+            .terminal => |m| client_terminals.serve(acp, a, m, job.params),
+        };
+    }
+};
 
 fn nativeRequest(acp: *AcpSession, a: Allocator, key: []const u8, method: []const u8, params: JsonView, raw: RawJson, native: []const u8) !void {
     acp.rt().request(.{ .native_request = .{ .id = key, .method = method, .params = try params.raw(a) } }, raw, native);

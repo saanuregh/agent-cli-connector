@@ -28,6 +28,8 @@ test {
     _ = @import("tests.zig");
     _ = @import("tests_requests.zig");
     _ = @import("tests_provider.zig");
+    _ = @import("client_fs.zig");
+    _ = @import("tests_client.zig");
 }
 
 test "registry creates named acp instances, and acp is not a default provider" {

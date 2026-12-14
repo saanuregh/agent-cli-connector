@@ -26,6 +26,7 @@ const translate = @import("translate.zig");
 const options = @import("options.zig");
 const connection = @import("connection.zig");
 const requests = @import("requests.zig");
+const client_terminals = @import("client_terminals.zig");
 const Connection = connection.Connection;
 const Provider = @import("provider.zig").Provider;
 
@@ -63,6 +64,10 @@ pub const AcpSession = struct {
     /// callers both change.
     mutex: Io.Mutex = .init,
     translator: translate.TranslateState,
+    /// The real paths client fs and terminals stay inside, resolved at
+    /// start when either is on.
+    roots: []const []const u8 = &.{},
+    terminals: client_terminals.Terminals = .{},
     turn: ?Turn = null,
 
     pub const vtable: kit.SessionVTable = .{
@@ -468,11 +473,12 @@ fn call(session: *Session, method: []const u8, params: ?RawJson, a: Allocator, d
     return result;
 }
 
-/// Cancels a running turn and closes the agent's session, both without
-/// waiting, then stops the process.
+/// Kills the client terminals, cancels a running turn and closes the
+/// agent's session, both without waiting, then stops the process.
 fn close(session: *Session) void {
     const acp = AcpSession.of(session);
     if (acp.closing.swap(true, .acq_rel)) return;
+    client_terminals.closeAll(acp);
     if (acp.conn) |conn| {
         acp.lock();
         const running = acp.turn != null;
