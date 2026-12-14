@@ -263,9 +263,14 @@ pub const AcpSession = struct {
             .closed => return,
             .rpc_error => |e| .{ .prompt_error = .{ .code = e.code, .message = e.message, .data = e.data } },
             .result => |result| blk: {
-                const prompt = decode.promptResult(a, gen, result) catch return acp.lost("the prompt result");
+                // Without the result the turn could never end, so it fails.
+                const prompt = decode.promptResult(a, gen, result) catch {
+                    acp.lost("the prompt result");
+                    return acp.endTurnLocked(a, .{ .status = .failed, .@"error" = .{ .kind = .internal, .message = "acp: out of memory reading the prompt result" } });
+                };
+                // The ID only links the user message to the turn; the turn goes on without it.
                 if (prompt.message_id.len > 0) acp.translator.setPrompt(prompt.message_id, turn.client_id.slice()) catch
-                    return acp.lost("the prompt's message ID");
+                    acp.lost("the prompt's message ID");
                 break :blk .{ .prompt_result = prompt.stop };
             },
         };

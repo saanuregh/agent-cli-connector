@@ -264,6 +264,20 @@ test "login reports auth_updated, refuses terminal methods, and logout signs out
         try testing.expect(!out.event.payload.auth_updated.auth.?.authenticated);
         _ = try f.waitForLine("wire.log", if (gen == .v1) "\"method\":\"logout\"" else "\"method\":\"auth/logout\"");
 
+        // A sign-in the agent has not answered yet can be cancelled: one
+        // auth_updated reports it, and the stopped agent adds none.
+        try f.touch("login_hold");
+        const held = try provider.login(a, .{}, null);
+        _ = try f.waitForLineCount("wire.log", method, 2);
+        try provider.cancelLogin(held.login_id, null);
+        const cancelled = try provider.nextEvent(timeout);
+        defer cancelled.destroy();
+        try testing.expectEqualStrings(held.login_id, cancelled.event.payload.auth_updated.login_id);
+        try testing.expectEqualStrings("cancelled", cancelled.event.payload.auth_updated.@"error");
+        try testing.expectError(error.NotFound, provider.cancelLogin(held.login_id, null));
+        const quiet: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(300), .clock = .awake } };
+        try testing.expectError(error.Timeout, provider.nextEvent(quiet));
+
         // Running out of memory for the returned ID starts no sign-in.
         var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
         try testing.expectError(error.OutOfMemory, provider.login(failing.allocator(), .{}, null));

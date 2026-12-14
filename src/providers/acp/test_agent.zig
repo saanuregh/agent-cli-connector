@@ -24,8 +24,9 @@ const acp_options = @import("options.zig");
 /// session/delete, options adds session/options, auth adds the sign-in
 /// methods oauth (type agent) and term (type terminal) and auth/status
 /// (answering the state in auth_state, default authenticated), loop_cursor
-/// makes session/list repeat its second page cursor, and busy_on_set makes
-/// session/set_config_option report running and idle before its answer.
+/// makes session/list repeat its second page cursor, busy_on_set makes
+/// session/set_config_option report running and idle before its answer, and
+/// login_hold leaves authenticate and auth/login unanswered.
 /// session/list has three sessions on two pages.
 ///
 /// Turns that wait for the client send their request with ID `r<turn>`:
@@ -164,7 +165,8 @@ const script =
     \\          reply '{"sessions":[{"sessionId":"h3","cwd":"'"$dir"'","title":"Parser tests","updatedAt":"2026-01-01T00:00:00Z"}]'"$next"'}';;
     \\        *) reply '{"sessions":[{"sessionId":"h1","cwd":"'"$dir"'","title":"Fix the parser","updatedAt":"2026-01-03T00:00:00Z"},{"sessionId":"h2","cwd":"/elsewhere","title":"Write docs"}],"nextCursor":"p2"}';;
     \\      esac;;
-    \\    authenticate|auth/login|logout|auth/logout) reply '{}';;
+    \\    authenticate|auth/login) [ -e "$dir/login_hold" ] && continue; reply '{}';;
+    \\    logout|auth/logout) reply '{}';;
     \\    auth/status) reply '{"state":"'"$(cat "$dir/auth_state" 2>/dev/null || echo authenticated)"'"}';;
     \\    session/set_config_option)
     \\      v=$(field value)
@@ -315,9 +317,14 @@ pub const Fixture = struct {
 
     /// Waits up to the test timeout until a logged line holds `needle`.
     pub fn waitForLine(fixture: *Fixture, name: []const u8, needle: []const u8) ![]const u8 {
+        return fixture.waitForLineCount(name, needle, 1);
+    }
+
+    /// Waits until `times` logged lines hold `needle`; returns the last of them.
+    pub fn waitForLineCount(fixture: *Fixture, name: []const u8, needle: []const u8, times: usize) ![]const u8 {
         for (0..200) |_| {
             const lines = try fixture.linesWith(name, needle);
-            if (lines.len > 0) return lines[0];
+            if (lines.len >= times) return lines[times - 1];
             std.testing.io.sleep(.fromMilliseconds(50), .awake) catch {};
         }
         return error.TestExpectedLine;
