@@ -18,6 +18,17 @@ const acp_options = @import("options.zig");
 /// for an empty turn. Version 1 offers session/load and no session/resume,
 /// so resuming replays the history. With the file no_delete in its
 /// directory the agent offers no session/delete.
+///
+/// Turns that wait for the client send their request with ID `r<turn>`:
+/// ask (permission for command c1 with every option kind), askallow (only
+/// allow options), askedit (permission for an edit with a diff), stuck
+/// (like ask, but ignores answers and session/cancel), withdraw (like ask,
+/// then withdraws it with $/cancel_request), elicit and elicurl (a form
+/// and a URL elicitation), and xping (the extension request _x/ping). An
+/// answer ends the turn, except a `cancelled` outcome, after which the
+/// turn waits for session/cancel. session/cancel ends a waiting turn
+/// `cancelled`, leaving its tool call open; version 2 first withdraws
+/// the request with $/cancel_request.
 const script =
     \\#!/bin/sh
     \\dir=$(dirname "$0")
@@ -48,10 +59,49 @@ const script =
     \\  reply "{$r}"
     \\}
     \\field() { printf '%s' "$l" | sed -n 's/.*"'"$1"'":"\([^"]*\)".*/\1/p'; }
+    \\all='[{"optionId":"o1","name":"Allow","kind":"allow_once"},{"optionId":"o2","name":"Always","kind":"allow_always"},{"optionId":"o3","name":"Reject","kind":"reject_once"},{"optionId":"o4","name":"Never","kind":"reject_always"}]'
+    \\allow='[{"optionId":"o1","name":"Allow","kind":"allow_once"},{"optionId":"o2","name":"Always","kind":"allow_always"}]'
+    \\pid=; pend=; tc=
+    \\ask() {
+    \\  pid=$id; pend=$2; tc=c1
+    \\  begin
+    \\  tool '"toolCallId":"c1","title":"Run ls","kind":"execute","status":"pending","rawInput":{"command":"ls -la","cwd":"/w"}'
+    \\  if [ $g = 1 ]; then p='"toolCall":{"toolCallId":"c1","title":"Run ls","kind":"execute","rawInput":{"command":"ls -la","cwd":"/w"}}'
+    \\  else p='"title":"Run ls","subject":{"type":"command","command":"ls -la","cwd":"/w","toolCallId":"c1"}'; fi
+    \\  say '{"jsonrpc":"2.0","id":"r'"$turn"'","method":"session/request_permission","params":{"sessionId":"'"$sid"'",'"$p"',"options":'"$1"'}}'
+    \\}
+    \\askedit() {
+    \\  pid=$id; pend=ask; tc=
+    \\  begin
+    \\  if [ $g = 1 ]; then p='"toolCall":{"toolCallId":"c2","title":"Edit a.txt","kind":"edit","locations":[{"path":"/w/a.txt"}],"content":[{"type":"diff","path":"/w/a.txt","oldText":"a\n","newText":"b\n"}]}'
+    \\  else p='"title":"Edit a.txt","subject":{"type":"tool_call","toolCall":{"toolCallId":"c2","kind":"edit","locations":[{"path":"/w/a.txt"}],"content":[{"type":"diff","changes":[{"operation":"modify","path":"/w/a.txt"}],"patch":{"format":"git_patch","text":"--- a/w/a.txt"}}]}}'; fi
+    \\  say '{"jsonrpc":"2.0","id":"r'"$turn"'","method":"session/request_permission","params":{"sessionId":"'"$sid"'",'"$p"',"options":'"$all"'}}'
+    \\}
+    \\withdraw() { say '{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":"r'"$turn"'"}}'; }
+    \\answered() {
+    \\  [ -z "$pid" ] && return
+    \\  case "$pend" in
+    \\    stuck) return;;
+    \\    withdraw) ;;
+    \\    *) case "$l" in *'"outcome":"cancelled"'*) return;; esac;;
+    \\  esac
+    \\  [ -n "$tc" ] && up '{"sessionUpdate":"tool_call_update","toolCallId":"'"$tc"'","status":"completed"}'
+    \\  id=$pid; finish end_turn; pid=; pend=
+    \\}
+    \\cancelled() {
+    \\  [ -z "$pid" ] && return
+    \\  [ "$pend" = stuck ] && return
+    \\  [ $g = 2 ] && withdraw
+    \\  id=$pid; finish cancelled; pid=; pend=
+    \\}
     \\while IFS= read -r l; do
     \\  printf '%s\n' "$l" >> "$dir/wire.log"
     \\  id=$(printf '%s' "$l" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\),"method".*/\1/p')
     \\  method=$(printf '%s' "$l" | sed -n 's/^{"jsonrpc":"2.0","id":[0-9]*,"method":"\([^"]*\)".*/\1/p')
+    \\  case "$l" in
+    \\    *'"method":"session/cancel"'*) cancelled; continue;;
+    \\    '{"jsonrpc":"2.0","id":"r'*) answered; continue;;
+    \\  esac
     \\  [ -z "$id" ] && continue
     \\  case "$method" in
     \\    initialize)
@@ -113,6 +163,18 @@ const script =
     \\          if [ $g = 1 ]; then fail -32603 "model crashed"
     \\          else begin; up '{"sessionUpdate":"state_update","state":"idle","stopReason":"error","error":{"code":-32603,"message":"model crashed"}}'; fi;;
     \\        auth) fail -32000 "sign in first";;
+    \\        ask) ask "$all" ask;;
+    \\        askallow) ask "$allow" ask;;
+    \\        askedit) askedit;;
+    \\        stuck) ask "$all" stuck;;
+    \\        withdraw) ask "$all" withdraw; withdraw;;
+    \\        elicit)
+    \\          pid=$id; pend=elicit; tc=; begin
+    \\          say '{"jsonrpc":"2.0","id":"r'"$turn"'","method":"elicitation/create","params":{"sessionId":"'"$sid"'","mode":"form","message":"Your name?","requestedSchema":{"type":"object","title":"Profile","properties":{"name":{"type":"string"}},"required":["name"]}}}';;
+    \\        elicurl)
+    \\          pid=$id; pend=elicit; tc=; begin
+    \\          say '{"jsonrpc":"2.0","id":"r'"$turn"'","method":"elicitation/create","params":{"sessionId":"'"$sid"'","mode":"url","message":"Sign in","elicitationId":"e1","url":"https://example.com/auth"}}';;
+    \\        xping) pid=$id; pend=x; tc=; begin; say '{"jsonrpc":"2.0","id":"r'"$turn"'","method":"_x/ping","params":{"n":1}}';;
     \\        *) begin; finish end_turn;;
     \\      esac;;
     \\    *) fail -32601 "Method not found";;

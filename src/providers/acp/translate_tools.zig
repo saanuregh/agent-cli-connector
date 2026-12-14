@@ -146,7 +146,7 @@ fn addContent(st: *TranslateState, t: *Tool, c: model.ToolContent, out: ?*std.Ar
 
 /// v1 has the old and new text, rendered as a diff; v2 has the
 /// operation and, for the whole diff, a patch.
-fn fileChange(a: Allocator, change: model.DiffChange, patch: []const u8) Allocator.Error!types.FileChange {
+pub fn fileChange(a: Allocator, change: model.DiffChange, patch: []const u8) Allocator.Error!types.FileChange {
     var out: types.FileChange = .{ .path = try a.dupe(u8, change.path) };
     switch (change.operation) {
         .add => out.kind = .add,

@@ -25,6 +25,7 @@ const turn_end = @import("turn_end.zig");
 const translate = @import("translate.zig");
 const options = @import("options.zig");
 const connection = @import("connection.zig");
+const requests = @import("requests.zig");
 const Connection = connection.Connection;
 const Provider = @import("provider.zig").Provider;
 
@@ -67,7 +68,7 @@ pub const AcpSession = struct {
     pub const vtable: kit.SessionVTable = .{
         .send = send,
         .interrupt = interrupt,
-        .respond = respond,
+        .respond = requests.respond,
         .close = close,
         .destroy = destroy,
         .set_model = setModel,
@@ -116,6 +117,19 @@ pub const AcpSession = struct {
         const fields = try agent.json.toValue(a, extra);
         if (fields == .object) try params.putAll(fields.object);
         return params.toRaw();
+    }
+
+    /// Records an interrupt of the running turn when it is `want` (any
+    /// when empty) and tells the agent: session/cancel, unless the prompt
+    /// is still being written (`startTurn` sends it then), and the pending
+    /// permissions and elicitations answered cancelled. Returns the turn,
+    /// empty when none runs.
+    pub fn beginInterrupt(acp: *AcpSession, want: []const u8) Id {
+        const active, const starting = acp.rt().requestInterrupt(want);
+        if (active.isEmpty()) return active;
+        if (!starting) acp.sendCancel();
+        requests.cancelPending(acp);
+        return active;
     }
 
     /// Tells the agent to stop the running turn.
@@ -311,6 +325,7 @@ pub const AcpSession = struct {
 
     pub fn onNotification(context: *anyopaque, a: Allocator, method: []const u8, params: JsonView, line: []const u8) void {
         const acp: *AcpSession = @ptrCast(@alignCast(context));
+        if (std.mem.eql(u8, method, "$/cancel_request")) return requests.cancelRequested(acp, a, params);
         if (!std.mem.eql(u8, method, "session/update")) return acp.native(a, method, params);
         const sid = params.str("sessionId");
         if (acp.session_id.len > 0 and sid.len > 0 and !std.mem.eql(u8, sid, acp.session_id)) return acp.native(a, method, params);
@@ -339,17 +354,8 @@ pub const AcpSession = struct {
         acp.rt().emit(.{ .payload = .{ .native = .{ .name = method, .data = data } } });
     }
 
-    /// Answers a request from the agent. None has a typed form yet, so
-    /// every one is refused as not found.
     pub fn onRequest(context: *anyopaque, a: Allocator, id: RawJson, method: []const u8, params: JsonView, line: []const u8) void {
-        const acp: *AcpSession = @ptrCast(@alignCast(context));
-        _ = params;
-        _ = line;
-        const conn = acp.conn orelse return;
-        var diag: Diagnostics = .{};
-        const message = std.fmt.allocPrint(a, "method not found: {s}", .{method}) catch "method not found";
-        conn.replyError(id, -32601, message, &diag) catch |e|
-            log.err("acp: refusing request {s} failed: {s}", .{ method, Diagnostics.of(&diag, e).message });
+        requests.handle(@ptrCast(@alignCast(context)), a, id, method, params, line);
     }
 
     pub fn onExit(context: *anyopaque, err: ?types.ErrorInfo) void {
@@ -416,18 +422,26 @@ pub fn startQueued(context: *anyopaque, id: []const u8, in: types.Input, diag: ?
     };
 }
 
+/// Interrupts the running turn when it is `want` (any when empty); no
+/// running turn is not an error. Waits up to
+/// `providerkit.interrupt_ack_timeout_ms` for the turn to end, then fails
+/// with `timeout`; the agent keeps running and the interrupt stays
+/// recorded, so a late end still counts as interrupted.
 fn interruptTurn(acp: *AcpSession, want: []const u8, diag: ?*Diagnostics) Error!void {
-    _ = acp;
-    _ = want;
-    return errors.unsupported(diag, name, "interrupt");
+    const active = acp.beginInterrupt(want);
+    if (active.isEmpty()) return;
+    var arena: std.heap.ArenaAllocator = .init(acp.gpa);
+    defer arena.deinit();
+    var wait_diag: Diagnostics = .{};
+    const wait: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(kit.interrupt_ack_timeout_ms), .clock = .awake } };
+    _ = acp.rt().waitTurn(active.slice(), arena.allocator(), wait, &wait_diag) catch |e| {
+        if (e == error.Timeout) return errors.fail(diag, .timeout, "acp: turn {s} did not end within {d} ms of session/cancel", .{ active.slice(), kit.interrupt_ack_timeout_ms });
+        return errors.failWith(diag, Diagnostics.of(&wait_diag, e));
+    };
 }
 
 fn interrupt(session: *Session, turn_id: []const u8, diag: ?*Diagnostics) Error!void {
     return interruptTurn(AcpSession.of(session), turn_id, diag);
-}
-
-fn respond(_: *Session, p: *const kit.Pending, _: types.Response, diag: ?*Diagnostics) Error!void {
-    return errors.fail(diag, .request_done, "acp: request {s} cannot be answered", .{p.id.slice()});
 }
 
 fn setModel(session: *Session, value: []const u8, diag: ?*Diagnostics) Error!void {

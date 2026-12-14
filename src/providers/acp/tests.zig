@@ -199,7 +199,7 @@ test "mode and config option updates change the session info and keep the v1 mod
     }
 }
 
-test "unknown updates and notifications become native events, and agent requests are refused for now" {
+test "unknown updates, notifications, and requests become native events" {
     try skipOnWindows();
     for (test_agent.generations) |gen| {
         errdefer std.debug.print("generation {t}\n", .{gen});
@@ -220,7 +220,9 @@ test "unknown updates and notifications become native events, and agent requests
             }
         }
         try testing.expectEqual(types.TurnStatus.completed, result(events).status);
-        _ = try f.waitForLine("wire.log", "\"id\":\"q1\",\"error\":{\"code\":-32601");
+        const request = find(events, .native_request, "").?.payload.native_request;
+        try testing.expectEqualStrings("q1", request.id);
+        try testing.expectEqualStrings("_vendor/ask", request.method);
     }
 }
 
