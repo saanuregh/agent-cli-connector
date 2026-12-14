@@ -23,11 +23,13 @@ The `acp` provider follows the ACP schemas below, read from the spec repository
 
 | Protocol version | Schema release | Status |
 | --- | --- | --- |
-| 1 | `schema-v1.38.0` (`schema/v1/schema.json`), including the unstable `session/options` and legacy `session/set_model` | Stable. Tested only against the scripted fake agent. |
-| 2 | `schema-v2.0.0-beta.7` (`schema/v2/schema.json`) | Preview, not frozen; opt-in with `max_protocol_version: 2`. Tested only against the scripted fake agent. |
+| 1 | `schema-v1.38.0` (`schema/v1/schema.json`), including the unstable `session/options` and legacy `session/set_model` | Stable. |
+| 2 | `schema-v2.0.0-beta.7` (`schema/v2/schema.json`) | Preview, not frozen; opt-in with `max_protocol_version: 2`. |
 
-No ACP agent has run against this provider yet: the live test (`ACP_LIVE`) is pending a run by the maintainer.
-Candidates that serve both versions: `@agentclientprotocol/claude-agent-acp` and `@zed-industries/codex-acp`.
+Live tests (2026-12-14) against `@agentclientprotocol/claude-agent-acp` 0.117.1 with model `haiku` passed on both
+versions: a turn, an interrupt, and a history replay. The agent negotiated version 1 in the v1 shape when asked for 1,
+and version 2 in the v2 shape when asked for 2. Other agents (Gemini CLI, Copilot, Cursor, Goose, codex-acp) have not
+been run.
 
 Zig toolchain: 0.17.1 (minimum 0.17.0). Bindings: Go 1.26 (the `go.mod` directive; tested with Go 1.27.4), Rust
 1.99.1, Node 24.

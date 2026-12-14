@@ -3,7 +3,7 @@
 //! line per check. ACP_COMMAND is the agent's command line as a JSON
 //! array, and ACP_PROTOCOL is the highest protocol version to request (1
 //! when unset); run with
-//! `ACP_LIVE=1 ACP_COMMAND='["npx","-y","@agentclientprotocol/claude-agent-acp@<version>"]' ACP_PROTOCOL=2 zig build test-acp -Dproviders=acp --summary all`.
+//! `ACP_LIVE=1 ACP_COMMAND='["npx","-y","@agentclientprotocol/claude-agent-acp@0.117.1"]' ACP_PROTOCOL=2 zig build test-acp -Dproviders=acp --summary all`.
 //! ACP_MODEL sets the session's model option.
 const std = @import("std");
 const agent = @import("agent");
