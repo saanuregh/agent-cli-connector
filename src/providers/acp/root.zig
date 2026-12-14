@@ -17,6 +17,12 @@ pub const create = provider.create;
 test {
     _ = options;
     _ = provider;
+    _ = @import("model.zig");
+    _ = @import("negotiate.zig");
+    _ = @import("decode.zig");
+    _ = @import("encode.zig");
+    _ = @import("config.zig");
+    _ = @import("turn_end.zig");
 }
 
 test "registry creates named acp instances, and acp is not a default provider" {
