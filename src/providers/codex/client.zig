@@ -194,7 +194,7 @@ pub const Client = struct {
         try params.put("capabilities", capabilities.value());
         const timeout = providerkit.orDefault(opts.startup_timeout_ms, providerkit.default_startup_timeout_ms);
         const result = try client.callJson(a, "initialize", params.value(), .{ .timeout_ms = timeout }, diag);
-        try client.notifyServer(a, "initialized", diag);
+        try client.notifyServer("initialized", diag);
         return result;
     }
 
@@ -310,7 +310,7 @@ pub const Client = struct {
         client.rpc.cancelOwner(owner);
     }
 
-    pub fn notifyServer(client: *Client, _: Allocator, method: []const u8, diag: ?*Diagnostics) errors.Error!void {
+    pub fn notifyServer(client: *Client, method: []const u8, diag: ?*Diagnostics) errors.Error!void {
         return client.rpc.notify(method, null, diag);
     }
 
