@@ -545,7 +545,7 @@ fn appendDiffLines(a: Allocator, b: *std.ArrayList(u8), mark: u8, s: []const u8)
 }
 
 /// A plan as Markdown task-list text ("- [x] done", "- [-] doing",
-/// "- [ ] todo"), the text of a plan item.
+/// "- [ ] todo", "- [~] cancelled"), the text of a plan item.
 pub fn planText(a: Allocator, steps: []const types.PlanStep) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (steps, 0..) |step, i| {
@@ -553,6 +553,7 @@ pub fn planText(a: Allocator, steps: []const types.PlanStep) Allocator.Error![]c
             .completed => 'x',
             .in_progress => '-',
             .pending => ' ',
+            .cancelled => '~',
         };
         if (i > 0) try out.append(a, '\n');
         try out.print(a, "- [{c}] {s}", .{ mark, step.text });
@@ -569,9 +570,9 @@ test utf8CompleteLen {
 
 test planText {
     const a = std.testing.allocator;
-    const text = try planText(a, &.{ .{ .text = "a", .status = .completed }, .{ .text = "b", .status = .in_progress }, .{ .text = "c" } });
+    const text = try planText(a, &.{ .{ .text = "a", .status = .completed }, .{ .text = "b", .status = .in_progress }, .{ .text = "c" }, .{ .text = "d", .status = .cancelled } });
     defer a.free(text);
-    try std.testing.expectEqualStrings("- [x] a\n- [-] b\n- [ ] c", text);
+    try std.testing.expectEqualStrings("- [x] a\n- [-] b\n- [ ] c\n- [~] d", text);
 }
 
 test {

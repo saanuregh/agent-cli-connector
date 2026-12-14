@@ -289,8 +289,8 @@ pub const Plan = struct {
     steps: []const types.PlanStep = &.{},
     /// Set for a Markdown plan.
     markdown: []const u8 = "",
-    /// The update as received. A v2 `cancelled` step reads as `pending`,
-    /// because `PlanStep` has no such status; the raw keeps it.
+    /// The update as received; it keeps statuses `PlanStep` has no value
+    /// for, which read as `pending`.
     raw: ?RawJson = null,
 };
 

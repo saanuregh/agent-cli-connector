@@ -119,7 +119,7 @@ const update_cases = [_]UpdateCase{
     \\{"sessionUpdate":"plan_update","plan":{"type":"items","planId":"p1","entries":[{"content":"a","priority":"high","status":"cancelled"},{"content":"b","priority":"high","status":"_blocked"}]}}
     , .want = .{ .plan = .{
         .plan_id = "p1",
-        .steps = &.{ .{ .text = "a" }, .{ .text = "b" } },
+        .steps = &.{ .{ .text = "a", .status = .cancelled }, .{ .text = "b" } },
         .raw = .of("{\"sessionUpdate\":\"plan_update\",\"plan\":{\"type\":\"items\",\"planId\":\"p1\",\"entries\":[{\"content\":\"a\",\"priority\":\"high\",\"status\":\"cancelled\"},{\"content\":\"b\",\"priority\":\"high\",\"status\":\"_blocked\"}]}}"),
     } } },
     .{ .gen = .v1, .json =

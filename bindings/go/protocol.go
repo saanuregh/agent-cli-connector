@@ -1405,6 +1405,7 @@ const (
 	PlanStepStatusPending    PlanStepStatus = "pending"
 	PlanStepStatusInProgress PlanStepStatus = "in_progress"
 	PlanStepStatusCompleted  PlanStepStatus = "completed"
+	PlanStepStatusCancelled  PlanStepStatus = "cancelled"
 )
 
 type PlanDelta Delta

@@ -359,8 +359,7 @@ fn planUpdate(a: Allocator, u: JsonView, diag: ?*Diagnostics) Error!model.Update
     } };
 }
 
-/// v2 `cancelled` and unknown statuses read as `pending`; the plan's raw
-/// keeps them.
+/// Unknown statuses read as `pending`; the plan's raw keeps them.
 fn planSteps(a: Allocator, entries: JsonView) Allocator.Error![]const types.PlanStep {
     const all = entries.items();
     const out = try a.alloc(types.PlanStep, all.len);
@@ -369,7 +368,14 @@ fn planSteps(a: Allocator, entries: JsonView) Allocator.Error![]const types.Plan
         const status = entry.str("status");
         step.* = .{
             .text = entry.str("content"),
-            .status = if (kit.eql(status, "in_progress")) .in_progress else if (kit.eql(status, "completed")) .completed else .pending,
+            .status = if (kit.eql(status, "in_progress"))
+                .in_progress
+            else if (kit.eql(status, "completed"))
+                .completed
+            else if (kit.eql(status, "cancelled"))
+                .cancelled
+            else
+                .pending,
         };
     }
     return out;

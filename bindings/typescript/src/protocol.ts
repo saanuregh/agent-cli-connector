@@ -833,7 +833,7 @@ export interface PlanStep {
   status: PlanStepStatus;
 }
 
-export type PlanStepStatus = "pending" | "in_progress" | "completed";
+export type PlanStepStatus = "pending" | "in_progress" | "completed" | "cancelled";
 
 export type PlanDelta = Delta;
 

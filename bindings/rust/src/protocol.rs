@@ -1446,6 +1446,7 @@ pub enum PlanStepStatus {
     Pending,
     InProgress,
     Completed,
+    Cancelled,
 }
 
 pub type PlanDelta = Delta;

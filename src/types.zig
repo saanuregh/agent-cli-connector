@@ -438,7 +438,8 @@ pub const FileChange = struct {
 pub const PlanStep = struct {
     id: []const u8 = "",
     text: []const u8 = "",
-    status: enum { pending, in_progress, completed } = .pending,
+    /// `cancelled`: dropped before it was done (ACP version 2 plans).
+    status: enum { pending, in_progress, completed, cancelled } = .pending,
 };
 
 pub const TaskStatus = enum { running, completed, failed, stopped };
