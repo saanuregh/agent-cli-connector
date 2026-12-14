@@ -350,10 +350,13 @@ test "rpc: provider/call, session/rewind, and session/state" {
     t.send(
         \\{{"jsonrpc":"2.0","id":5,"method":"session/send","params":{{"session":"r","turn_id":"t-1","input":{{"text":"hello"}}}}}}
     , .{});
+    // session/wait runs at once, unlike session/send: sent before the send
+    // was answered, it can find no turn t-1 yet.
+    _ = try t.reply(5);
     t.send(
         \\{{"jsonrpc":"2.0","id":6,"method":"session/wait","params":{{"session":"r","turn_id":"t-1"}}}}
     , .{});
-    _ = try t.reply(6);
+    try std.testing.expectEqualStrings("completed", (try t.reply(6)).get("result").str("status"));
     t.send(
         \\{{"jsonrpc":"2.0","id":7,"method":"session/rewind","params":{{"session":"r","turn_id":"t-1"}}}}
     , .{});
@@ -374,10 +377,11 @@ test "rpc: provider/call, session/rewind, and session/state" {
     t.send(
         \\{{"jsonrpc":"2.0","id":20,"method":"session/send","params":{{"session":"r","turn_id":"t-2","input":{{"text":"again"}}}}}}
     , .{});
+    _ = try t.reply(20);
     t.send(
         \\{{"jsonrpc":"2.0","id":21,"method":"session/wait","params":{{"session":"r","turn_id":"t-2"}}}}
     , .{});
-    _ = try t.reply(21);
+    try std.testing.expectEqualStrings("completed", (try t.reply(21)).get("result").str("status"));
     t.send(
         \\{{"jsonrpc":"2.0","id":22,"method":"session/rewind","params":{{"session":"r","turn_id":"t-2","what":"files"}}}}
     , .{});
