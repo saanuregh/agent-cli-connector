@@ -77,7 +77,8 @@
 //!   - Stop reasons other than end_turn and cancelled (max_tokens,
 //!     max_turn_requests, refusal) complete the turn with
 //!     `TurnResult.stop_reason` set. JSON-RPC -32000 becomes code
-//!     "auth_required". `TurnResult.usage` stays empty: ACP reports the
+//!     "auth_required"; a session/prompt answered -32800 (request
+//!     cancelled) ends the turn interrupted. `TurnResult.usage` stays empty: ACP reports the
 //!     context size, not each turn's tokens.
 //!   - There is no steer: steered input waits in the queue for the running
 //!     turn to end.
@@ -99,6 +100,8 @@
 //!     "permission_denied" notice). `Options.client_terminal` runs
 //!     terminal/* commands as `command_prefix` + command + args without a
 //!     shell, in their own process group; closing the session kills them.
+//!     The prefix is found on the launch PATH, and with a prefix a request
+//!     env naming `LD_*` or `DYLD_*` is refused like a path outside.
 //!     The library asks no permission of its own: the agent already asked.
 //!     Off, these requests arrive as `native_request`.
 //!   - Agent-specific events (unknown updates, extension notifications)

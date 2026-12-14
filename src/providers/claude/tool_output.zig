@@ -214,7 +214,7 @@ fn readAndEmit(claude: *ClaudeSession, job: *Job, path: []const u8, start: u64, 
     offset.* = start + got;
     carry.appendSlice(gpa, buf[0..got]) catch return;
     const data = carry.items;
-    const cut = completeUtf8(data);
+    const cut = kit.utf8CompleteLen(data);
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const text = std.mem.concat(arena.allocator(), u8, &.{ prefix, data[0..cut] }) catch return;
@@ -255,18 +255,4 @@ fn poll(claude: *ClaudeSession, job: *Job) void {
         }
         if (!wait(claude, job.tail)) return;
     }
-}
-
-/// The length of the longest prefix of `b` that does not end inside a
-/// multi-byte character.
-fn completeUtf8(bytes: []const u8) usize {
-    var i = bytes.len;
-    while (i > 0 and bytes.len - i < 4) {
-        i -= 1;
-        if (bytes[i] & 0xC0 != 0x80) {
-            const need = std.unicode.utf8ByteSequenceLength(bytes[i]) catch return bytes.len;
-            return if (bytes.len - i >= need) bytes.len else i;
-        }
-    }
-    return bytes.len;
 }

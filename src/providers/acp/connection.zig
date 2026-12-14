@@ -64,6 +64,8 @@ const Call = struct {
     rpc_message: ?[]u8 = null,
     rpc_data: ?[]u8 = null,
     closed: bool = false,
+    /// The answer arrived but could not be copied.
+    out_of_memory: bool = false,
 
     fn destroy(slot: *Call, gpa: Allocator) void {
         if (slot.result) |r| gpa.free(r);
@@ -145,8 +147,10 @@ pub const Connection = struct {
         const slot = try gpa.create(Call);
         defer slot.destroy(gpa);
         slot.* = .{};
-        const id = try c.register(slot, diag);
-        c.proc.writeLine(try requestLine(a, id, method, params), diag) catch |e| {
+        const id = c.nextId();
+        const line = try requestLine(a, id, method, params);
+        try c.register(id, slot, diag);
+        c.proc.writeLine(line, diag) catch |e| {
             _ = c.forget(id);
             return e;
         };
@@ -155,6 +159,7 @@ pub const Connection = struct {
         // Also reached when the reader took the call as the timeout fired:
         // its answer is on the way.
         slot.done.waitUncancelable(io);
+        if (slot.out_of_memory) return error.OutOfMemory;
         if (slot.closed) return c.endedError(diag);
         if (slot.rpc_message) |message| return errors.failWith(diag, .{
             .kind = .protocol,
@@ -171,17 +176,16 @@ pub const Connection = struct {
         const gpa = c.env.gpa;
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
-        if (on_answer == null) {
-            const id = c.next_id.fetchAdd(1, .monotonic) + 1;
-            return c.proc.writeLine(try requestLine(arena.allocator(), id, method, params), diag);
-        }
+        const id = c.nextId();
+        const line = try requestLine(arena.allocator(), id, method, params);
+        if (on_answer == null) return c.proc.writeLine(line, diag);
         const slot = try gpa.create(Call);
         slot.* = .{ .reply = on_answer };
-        const id = c.register(slot, diag) catch |e| {
+        c.register(id, slot, diag) catch |e| {
             slot.destroy(gpa);
             return e;
         };
-        c.proc.writeLine(try requestLine(arena.allocator(), id, method, params), diag) catch |e| {
+        c.proc.writeLine(line, diag) catch |e| {
             if (c.forget(id)) slot.destroy(gpa);
             return e;
         };
@@ -214,13 +218,15 @@ pub const Connection = struct {
         return c.proc.writeLine(line, diag);
     }
 
-    fn register(c: *Connection, slot: *Call, diag: ?*Diagnostics) Error!i64 {
-        const id = c.next_id.fetchAdd(1, .monotonic) + 1;
+    fn nextId(c: *Connection) i64 {
+        return c.next_id.fetchAdd(1, .monotonic) + 1;
+    }
+
+    fn register(c: *Connection, id: i64, slot: *Call, diag: ?*Diagnostics) Error!void {
         c.mutex.lockUncancelable(c.env.io);
         defer c.mutex.unlock(c.env.io);
         if (c.ended) return c.endedErrorLocked(diag);
         try c.calls.put(c.env.gpa, id, slot);
-        return id;
     }
 
     /// Removes an unanswered call; false when the reader took it meanwhile.
@@ -290,20 +296,27 @@ pub const Connection = struct {
             } } else .{ .result = message.get("result") };
             return r.run(r.context, a, answer);
         }
+        copyAnswer(gpa, a, slot, message) catch {
+            log.err("{s}: out of memory: the answer to request {d} was lost", .{ c.provider, id.v.?.integer });
+            slot.out_of_memory = true;
+        };
+        slot.done.set(io);
+    }
+
+    /// Copies the answer into `slot`, whose `destroy` frees it.
+    fn copyAnswer(gpa: Allocator, a: Allocator, slot: *Call, message: JsonView) Allocator.Error!void {
+        const err = message.get("error");
         if (!err.isNull()) {
             slot.rpc_code = err.int("code");
-            slot.rpc_message = gpa.dupe(u8, err.str("message")) catch null;
+            slot.rpc_message = try gpa.dupe(u8, err.str("message"));
             if (!err.get("data").isNull()) {
-                const data: ?RawJson = err.get("data").raw(a) catch null;
-                slot.rpc_data = gpa.dupe(u8, if (data) |raw| raw.bytes else "null") catch null;
+                const data = try err.get("data").raw(a);
+                slot.rpc_data = try gpa.dupe(u8, if (data) |raw| raw.bytes else "null");
             }
-            if (slot.rpc_message == null) slot.closed = true;
         } else {
-            const result: ?RawJson = message.get("result").raw(a) catch null;
-            slot.result = gpa.dupe(u8, if (result) |raw| raw.bytes else "null") catch null;
-            if (slot.result == null) slot.closed = true;
+            const result = try message.get("result").raw(a);
+            slot.result = try gpa.dupe(u8, if (result) |raw| raw.bytes else "null");
         }
-        slot.done.set(io);
     }
 
     fn onExit(context: *anyopaque, err: ?types.ErrorInfo) void {
@@ -313,32 +326,27 @@ pub const Connection = struct {
         c.mutex.lockUncancelable(io);
         c.ended = true;
         if (!c.stopping.load(.acquire)) if (err) |info| {
-            c.end_error = kit.clone(types.ErrorInfo, c.end_arena.allocator(), info) catch .{ .kind = .exit, .message = "the agent process exited" };
+            c.end_error = kit.clone(types.ErrorInfo, c.end_arena.allocator(), info) catch .{
+                .kind = info.kind,
+                .rpc_code = info.rpc_code,
+                .http_status = info.http_status,
+                .retryable = info.retryable,
+                .message = "the agent process exited (out of memory copying how)",
+            };
         };
-        var replies: std.ArrayList(*Call) = .empty;
-        defer replies.deinit(gpa);
-        var i: usize = 0;
-        while (i < c.calls.count()) {
-            const slot = c.calls.values()[i];
-            if (slot.reply != null) {
-                // Without room in the list the answer is never delivered,
-                // but the slot is freed with the connection.
-                replies.append(gpa, slot) catch {
-                    i += 1;
-                    continue;
-                };
-                c.calls.swapRemoveAt(i);
+        // Taken whole, so failing every call needs no memory.
+        var calls = c.calls;
+        c.calls = .empty;
+        c.mutex.unlock(io);
+        defer calls.deinit(gpa);
+        for (calls.values()) |slot| {
+            if (slot.reply) |r| {
+                r.run(r.context, c.line_arena.allocator(), .closed);
+                slot.destroy(gpa);
             } else {
                 slot.closed = true;
                 slot.done.set(io);
-                c.calls.swapRemoveAt(i);
             }
-        }
-        c.mutex.unlock(io);
-        for (replies.items) |slot| {
-            const r = slot.reply.?;
-            r.run(r.context, c.line_arena.allocator(), .closed);
-            slot.destroy(gpa);
         }
         _ = c.line_arena.reset(.retain_capacity);
         c.handler.exit(c.handler.context, if (c.stopping.load(.acquire)) null else err);
@@ -357,4 +365,27 @@ test "request lines carry jsonrpc 2.0 first" {
     const a = arena.allocator();
     try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/new\",\"params\":{\"cwd\":\"/w\"}}", try requestLine(a, 3, "session/new", .of("{\"cwd\":\"/w\"}")));
     try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"x\"}", try requestLine(a, 4, "x", null));
+}
+
+const TestHandler = struct {
+    fn request(_: *anyopaque, _: Allocator, _: RawJson, _: []const u8, _: JsonView, _: []const u8) void {}
+    fn notification(_: *anyopaque, _: Allocator, _: []const u8, _: JsonView, _: []const u8) void {}
+    fn exit(_: *anyopaque, _: ?types.ErrorInfo) void {}
+};
+
+test "a call that runs out of memory before it is sent leaves no call behind" {
+    if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const env: agent.Env = .{ .io = std.testing.io, .gpa = std.testing.allocator, .environ = std.testing.environ };
+    var context: u8 = 0;
+    const c = try Connection.start(env, .{ .provider = "test", .argv = &.{ "/bin/sh", "-c", "cat >/dev/null" } }, .{
+        .context = &context,
+        .request = TestHandler.request,
+        .notification = TestHandler.notification,
+        .exit = TestHandler.exit,
+    }, null);
+    defer c.destroy();
+    defer c.stop(1000);
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, c.call("x", null, 0, failing.allocator(), null));
+    try std.testing.expectEqual(@as(usize, 0), c.calls.count());
 }

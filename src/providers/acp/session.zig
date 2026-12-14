@@ -298,14 +298,17 @@ pub const AcpSession = struct {
     }
 
     /// A v2 state update: starts a turn the agent began on its own, and
-    /// feeds the turn end.
+    /// feeds the turn end. While a host turn starts, before its prompt is
+    /// written, the agent's states are ignored: that turn ends by its own
+    /// prompt.
     fn stateLocked(acp: *AcpSession, a: Allocator, state: model.State, stop: ?model.Stop) void {
         const gen = acp.agent.generation;
         if (gen == .v1) return;
         const active = state == .running or state == .requires_action;
         if (acp.turn == null) {
             if (!active) return;
-            const id, _ = acp.rt().runStarted("");
+            const id, const starting = acp.rt().runStarted("");
+            if (starting) return;
             // No prompt: the next idle after this activity ends the turn.
             acp.turn = .{ .id = id, .state = .{ .written = true, .result_arrived = true } };
             translate.beginTurn(&acp.translator);
@@ -464,8 +467,9 @@ fn call(session: *Session, method: []const u8, params: ?RawJson, a: Allocator, d
     return result;
 }
 
-/// Kills the client terminals, cancels a running turn and closes the
-/// agent's session, both without waiting, then stops the process.
+/// Kills the client terminals, cancels a running turn (answering its
+/// pending requests cancelled first) and closes the agent's session, both
+/// without waiting, then stops the process.
 fn close(session: *Session) void {
     const acp = AcpSession.of(session);
     if (acp.closing.swap(true, .acq_rel)) return;
@@ -474,7 +478,11 @@ fn close(session: *Session) void {
         acp.lock();
         const running = acp.turn != null;
         acp.unlock();
-        if (running) acp.sendCancel();
+        // As for an interrupt, v1 wants pending requests answered first.
+        if (running) {
+            requests.cancelPending(acp);
+            acp.sendCancel();
+        }
         if (acp.started and acp.agent.caps.close_session) {
             var arena: std.heap.ArenaAllocator = .init(acp.gpa);
             defer arena.deinit();

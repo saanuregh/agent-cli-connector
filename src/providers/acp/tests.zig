@@ -328,6 +328,21 @@ test "setters set the config options by category, and start applies them" {
     }
 }
 
+test "agent activity while a host turn starts neither adopts nor ends that turn" {
+    try skipOnWindows();
+    var f: Fixture = try .init();
+    defer f.deinit();
+    try f.touch("busy_on_set");
+    const provider, const session = try startSession(&f, .v2, .{});
+    defer provider.deinit();
+    defer session.deinit();
+    const events = try runTurn(&f, session, .{ .text = "say", .model = "smart" });
+    try testing.expectEqual(@as(usize, 1), test_agent.count(events, .turn_started));
+    const res = result(events);
+    try testing.expectEqual(types.TurnStatus.completed, res.status);
+    try testing.expectEqualStrings("hi there", res.text);
+}
+
 test "call sends any request and keeps the options a result reports" {
     try skipOnWindows();
     for (test_agent.generations) |gen| {

@@ -34,9 +34,6 @@ const Method = enum {
     @"elicitation/create",
 };
 
-/// The JSON-RPC error code of a request answered as cancelled.
-const request_cancelled = -32800;
-
 /// Turns a request from the agent into a request event, or answers it.
 /// Runs on the reader task. A request that cannot be handled is answered
 /// with `-32603`.
@@ -51,7 +48,7 @@ pub fn handle(acp: *AcpSession, a: Allocator, id: RawJson, method: []const u8, p
 }
 
 fn handleInner(acp: *AcpSession, a: Allocator, id: RawJson, method: []const u8, params: JsonView, line: []const u8) !void {
-    if (try clientRequest(acp, a, id, method, params)) return;
+    if (try clientRequest(acp, id, method, params)) return;
     const key = try requestKey(a, id);
     const native = try nativeData(a, id, method, params);
     const raw: RawJson = .of(line);
@@ -96,8 +93,7 @@ const ClientMethod = union(enum) {
 /// terminals), on a session task so slow work never holds up the reader,
 /// and returns true; returns false to pass the request on as a
 /// `native_request`.
-fn clientRequest(acp: *AcpSession, a: Allocator, id: RawJson, method: []const u8, params: JsonView) !bool {
-    _ = a;
+fn clientRequest(acp: *AcpSession, id: RawJson, method: []const u8, params: JsonView) !bool {
     const known = ClientMethod.of(method) orelse return false;
     const opts = acp.provider.options;
     const on = switch (known) {
@@ -389,7 +385,7 @@ fn answerCancelled(acp: *AcpSession, pending: *const kit.Pending, diag: ?*Diagno
     return switch (pending.kind) {
         .permission => conn.reply(id, .of("{\"outcome\":{\"outcome\":\"cancelled\"}}"), diag),
         .elicitation => conn.reply(id, .of("{\"action\":\"cancel\"}"), diag),
-        .native, .user_input => conn.replyError(id, request_cancelled, "Request cancelled", diag),
+        .native, .user_input => conn.replyError(id, model.RpcError.request_cancelled_code, "Request cancelled", diag),
     };
 }
 

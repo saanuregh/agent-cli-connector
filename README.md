@@ -426,6 +426,8 @@ full. The points a host most often needs:
   turn.
 - `client_fs` and `client_terminal` (protocol version 1 only, off by default) let the library answer the agent's file
   and terminal requests inside the session's `cwd` and `additional_directories`; off, they arrive as `native_request`.
+  With a `command_prefix`, a terminal's wrapper is found on the library's own `PATH`, and a request that sets `LD_*`
+  or `DYLD_*` variables is refused, so the agent cannot run around the wrapper.
 - Provider calls start a short-lived agent process each; an agent started through `npx` takes a few seconds.
 - `src/providers/acp/root.zig` lists how each `Config` field maps and where versions 1 and 2 differ.
 

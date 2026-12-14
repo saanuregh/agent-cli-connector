@@ -343,6 +343,21 @@ pub fn utf8Prefix(s: []const u8, max_bytes: usize) []const u8 {
     return s[0..end];
 }
 
+/// The length of the longest prefix of `bytes` that does not end inside a
+/// UTF-8 sequence, for output read in pieces.
+pub fn utf8CompleteLen(bytes: []const u8) usize {
+    var start = bytes.len;
+    // A sequence is at most 4 bytes: look back at most 3 for its lead.
+    while (start > 0 and bytes.len - start < 4) {
+        start -= 1;
+        const b = bytes[start];
+        if (b & 0xC0 == 0x80) continue;
+        const want = std.unicode.utf8ByteSequenceLength(b) catch return bytes.len;
+        return if (bytes.len - start < want) start else bytes.len;
+    }
+    return bytes.len;
+}
+
 /// The first `max_chars` characters of `s`.
 pub fn truncateChars(s: []const u8, max_chars: usize) []const u8 {
     var chars: usize = 0;
@@ -543,6 +558,13 @@ pub fn planText(a: Allocator, steps: []const types.PlanStep) Allocator.Error![]c
         try out.print(a, "- [{c}] {s}", .{ mark, step.text });
     }
     return out.toOwnedSlice(a);
+}
+
+test utf8CompleteLen {
+    try std.testing.expectEqual(@as(usize, 1), utf8CompleteLen("a\xc3"));
+    try std.testing.expectEqual(@as(usize, 3), utf8CompleteLen("a\xc3\xa9"));
+    try std.testing.expectEqual(@as(usize, 1), utf8CompleteLen("a\xe2\x82"));
+    try std.testing.expectEqual(@as(usize, 2), utf8CompleteLen("a\xff"));
 }
 
 test planText {

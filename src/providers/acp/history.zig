@@ -110,9 +110,7 @@ fn requireList(s: *Scratch, diag: ?*Diagnostics) Error!void {
 fn sessionCall(s: *Scratch, a: Allocator, method: []const u8, params: agent.json.RawJson, diag: ?*Diagnostics) Error!agent.json.RawJson {
     var call_diag: Diagnostics = .{};
     return s.rpc(a, method, params, &call_diag) catch |e| {
-        var info = Diagnostics.of(&call_diag, e);
-        if (info.rpc_code == launch.not_found_code) info.kind = .session_not_found;
-        return errors.failWith(diag, info);
+        return errors.failWith(diag, launch.sessionNotFound(Diagnostics.of(&call_diag, e)));
     };
 }
 

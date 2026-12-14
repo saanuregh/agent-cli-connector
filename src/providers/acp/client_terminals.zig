@@ -4,9 +4,12 @@
 //! A command runs as `command_prefix ++ [command] ++ args`, never through a
 //! shell, in its own process group, with the agent's launch environment
 //! plus the request's `env`, in a directory inside the session's roots.
-//! Both output pipes feed one buffer that keeps the last `outputByteLimit`
-//! bytes (at most `max_output_bytes`), cut on a UTF-8 boundary. Output also
-//! streams onto the tool call that shows the terminal. A terminal lives
+//! A command prefix is found on the launch environment's PATH, never the
+//! request's, and a request `env` naming `LD_*` or `DYLD_*` is refused
+//! with one. Both output pipes feed one buffer that keeps the last
+//! `outputByteLimit` bytes (at most `max_output_bytes`), cut on a UTF-8
+//! boundary. Output also streams onto the tool call that shows the
+//! terminal, which keeps the last `max_output_bytes`. A terminal lives
 //! until it is released or the session closes, which kills every process
 //! group left.
 const std = @import("std");
@@ -26,8 +29,7 @@ const launch = @import("launch.zig");
 const translate_tools = @import("translate_tools.zig");
 const AcpSession = @import("session.zig").AcpSession;
 
-/// The most output a terminal keeps, whatever `outputByteLimit` asks.
-pub const max_output_bytes = 4 << 20;
+const max_output_bytes = translate_tools.max_output_bytes;
 /// How long kill and release wait after SIGTERM before SIGKILL.
 const term_grace_ms = 2000;
 /// How long the output may keep arriving after the command exited, from
@@ -65,9 +67,7 @@ const Terminal = struct {
     output: std.ArrayList(u8) = .empty,
     limit: usize,
     truncated: bool = false,
-    /// The start of a character not yet streamed, cut by a read.
-    carry: [4]u8 = undefined,
-    carry_len: usize = 0,
+    streamed: translate_tools.Utf8Stream = .{},
 
     /// Written once by the waiter, under `mutex`.
     term: ?std.process.Child.Term = null,
@@ -113,12 +113,8 @@ const Terminal = struct {
                 log.err("acp: out of memory: output of terminal {s} lost", .{t.id});
                 t.truncated = true;
             };
-            if (t.output.items.len > t.limit) {
-                var cut = t.output.items.len - t.limit;
-                while (cut < t.output.items.len and t.output.items[cut] & 0xC0 == 0x80) cut += 1;
-                t.output.replaceRangeAssumeCapacity(0, cut, &.{});
-                t.truncated = true;
-            }
+            if (t.output.items.len > t.limit) t.truncated = true;
+            translate_tools.keepTail(&t.output, t.limit);
         }
         t.stream(bytes);
     }
@@ -128,13 +124,8 @@ const Terminal = struct {
         var arena: std.heap.ArenaAllocator = .init(t.acp.gpa);
         defer arena.deinit();
         const a = arena.allocator();
-        const joined = std.mem.concat(a, u8, &.{ t.carry[0..t.carry_len], bytes }) catch
-            return log.err("acp: out of memory: streamed output of terminal {s} lost", .{t.id});
-        const whole = completePrefix(joined);
-        t.carry_len = joined.len - whole;
-        @memcpy(t.carry[0..t.carry_len], joined[whole..]);
-        if (whole == 0) return;
-        const text = validText(a, joined[0..whole]) catch return log.err("acp: out of memory: streamed output of terminal {s} lost", .{t.id});
+        const text = t.streamed.push(a, bytes) catch return log.err("acp: out of memory: streamed output of terminal {s} lost", .{t.id});
+        if (text.len == 0) return;
         const acp = t.acp;
         acp.lock();
         defer acp.unlock();
@@ -203,7 +194,8 @@ pub fn serve(acp: *AcpSession, a: Allocator, method: Method, params: JsonView) (
             {
                 t.mutex.lockUncancelable(acp.io);
                 defer t.mutex.unlock(acp.io);
-                try out.str("output", try validText(a, t.output.items[0..completePrefix(t.output.items)]));
+                const kept = translate_tools.tail(t.output.items, t.limit);
+                try out.str("output", try translate_tools.validText(a, kept[0..kit.utf8CompleteLen(kept)]));
                 try out.put("truncated", .{ .bool = t.truncated });
             }
             if (t.exited.isSet()) try out.put("exitStatus", try exitStatus(a, t.term));
@@ -293,11 +285,18 @@ fn create(acp: *AcpSession, a: Allocator, params: JsonView) (Allocator.Error || 
         return failure(a, client_fs.internal_error, "reading the environment failed: {t}", .{e});
     for (proc.unset_env) |name| _ = env_map.swapRemove(name);
     if (proc.env) |extra| for (extra.map.keys(), extra.map.values()) |k, v| try env_map.put(k, v);
+    // The command prefix (a sandbox wrapper, say) is found on the launch
+    // PATH and gets no loader variables from the agent, which it could
+    // otherwise use to run its own code outside the wrapper.
+    const prefixed = proc.command_prefix.len > 0;
+    const launch_path = try a.dupe(u8, env_map.get("PATH") orelse "");
     for (params.get("env").items()) |v| {
         const pair: JsonView = .of(v);
         const name = pair.str("name");
         if (name.len == 0 or std.mem.indexOfAny(u8, name, "=\x00") != null or pair.get("value").v == null or pair.get("value").v.? != .string)
             return failure(a, client_fs.invalid_params, "env must hold {{name, value}} strings", .{});
+        if (prefixed and (std.mem.startsWith(u8, name, "LD_") or std.mem.startsWith(u8, name, "DYLD_")))
+            return .{ .failure = .{ .code = client_fs.invalid_params, .message = try std.fmt.allocPrint(a, "acp: client terminal: env {s} is refused with a command prefix", .{name}), .denied = true } };
         try env_map.put(name, pair.str("value"));
     }
 
@@ -313,7 +312,8 @@ fn create(acp: *AcpSession, a: Allocator, params: JsonView) (Allocator.Error || 
     defer dir.close(acp.io);
 
     const argv = try std.mem.concat(a, []const u8, &.{ proc.command_prefix, &.{command}, args.items });
-    argv[0] = kit.process.resolveExecutable(env, a, argv[0], env_map.get("PATH") orelse "") orelse
+    const path_list = if (prefixed) launch_path else env_map.get("PATH") orelse "";
+    argv[0] = kit.process.resolveExecutable(env, a, argv[0], path_list) orelse
         return failure(a, client_fs.internal_error, "executable \"{s}\" not found", .{argv[0]});
     return spawn(acp, a, argv, dir, &env_map, limit);
 }
@@ -413,49 +413,4 @@ fn exitStatus(a: Allocator, term: ?std.process.Child.Term) Allocator.Error!Value
     try out.put("exitCode", code);
     try out.put("signal", sig);
     return out.value();
-}
-
-/// The length of the longest prefix of `bytes` that does not end inside a
-/// UTF-8 sequence.
-fn completePrefix(bytes: []const u8) usize {
-    var start = bytes.len;
-    // A sequence is at most 4 bytes: look back at most 3 for its lead.
-    while (start > 0 and bytes.len - start < 4) {
-        start -= 1;
-        const b = bytes[start];
-        if (b & 0xC0 == 0x80) continue;
-        const want = std.unicode.utf8ByteSequenceLength(b) catch return bytes.len;
-        return if (bytes.len - start < want) start else bytes.len;
-    }
-    return bytes.len;
-}
-
-/// `bytes` with each invalid UTF-8 sequence replaced by U+FFFD, so the
-/// output is a valid JSON string.
-fn validText(a: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
-    if (std.unicode.utf8ValidateSlice(bytes)) return bytes;
-    var out: std.ArrayList(u8) = .empty;
-    var i: usize = 0;
-    while (i < bytes.len) {
-        const n = std.unicode.utf8ByteSequenceLength(bytes[i]) catch 0;
-        if (n > 0 and i + n <= bytes.len and std.unicode.utf8ValidateSlice(bytes[i .. i + n])) {
-            try out.appendSlice(a, bytes[i .. i + n]);
-            i += n;
-        } else {
-            try out.appendSlice(a, "\u{FFFD}");
-            i += 1;
-        }
-    }
-    return out.items;
-}
-
-test "completePrefix holds back a cut character and validText replaces bad bytes" {
-    try std.testing.expectEqual(@as(usize, 1), completePrefix("a\xc3"));
-    try std.testing.expectEqual(@as(usize, 3), completePrefix("a\xc3\xa9"));
-    try std.testing.expectEqual(@as(usize, 1), completePrefix("a\xe2\x82"));
-    try std.testing.expectEqual(@as(usize, 2), completePrefix("a\xff"));
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    try std.testing.expectEqualStrings("a\u{FFFD}b", try validText(arena.allocator(), "a\xffb"));
-    try std.testing.expectEqualStrings("\u{e9}", try validText(arena.allocator(), "\xc3\xa9"));
 }

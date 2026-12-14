@@ -31,7 +31,21 @@ const name = @import("root.zig").name;
 /// JSON-RPC "unsupported protocol version" (ACP version 2).
 const unsupported_version_code = -32022;
 /// JSON-RPC "resource not found", which ACP uses for unknown sessions.
-pub const not_found_code = -32002;
+const not_found_code = -32002;
+
+/// `info` of a request naming a stored session, with the agent's "not
+/// found" as `session_not_found`.
+pub fn sessionNotFound(info: types.ErrorInfo) types.ErrorInfo {
+    var out = info;
+    if (info.rpc_code == not_found_code) out.kind = .session_not_found;
+    return out;
+}
+
+/// The request that removes a session the agent no longer needs:
+/// session/delete, else session/close, else none.
+pub fn endSessionMethod(caps: model.AgentCaps) ?[]const u8 {
+    return if (caps.delete_session) "session/delete" else if (caps.close_session) "session/close" else null;
+}
 
 /// Starts a session. Returns once the agent's session is open and
 /// configured, so start-up failures surface here.
@@ -110,9 +124,8 @@ fn open(acp: *AcpSession, diag: ?*Diagnostics) Error!void {
     var setup_diag: Diagnostics = .{};
     const raw = acp.rpc(setup.method, setup.params, 0, a, &setup_diag) catch |e| {
         acp.replaying.store(false, .release);
-        var info = Diagnostics.of(&setup_diag, e);
-        if (request.kind == .@"resume" and info.rpc_code == not_found_code) info.kind = .session_not_found;
-        return errors.failWith(diag, info);
+        const info = Diagnostics.of(&setup_diag, e);
+        return errors.failWith(diag, if (request.kind == .@"resume") sessionNotFound(info) else info);
     };
     acp.replaying.store(false, .release);
     const result = try decode.sessionSetup(a, acp.agent.generation, JsonView.parseBytes(a, raw.bytes));
@@ -267,8 +280,7 @@ fn configure(acp: *AcpSession, a: Allocator, setup: encode.SessionParams, result
 /// delete sessions, so a failed start leaves nothing behind. Failures are
 /// logged: the start's own error is the one to report.
 fn discard(acp: *AcpSession, a: Allocator) void {
-    const caps = acp.agent.caps;
-    const method = if (caps.delete_session) "session/delete" else if (caps.close_session) "session/close" else return;
+    const method = endSessionMethod(acp.agent.caps) orelse return;
     const params = acp.sessionParams(a, .{}) catch return log.err("acp: out of memory: {s} not sent for a failed start", .{method});
     var diag: Diagnostics = .{};
     _ = acp.rpc(method, params, acp.provider.shutdownGraceMs(), a, &diag) catch |e|

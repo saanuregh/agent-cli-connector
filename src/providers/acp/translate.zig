@@ -102,10 +102,10 @@ pub const TranslateState = struct {
         const a = next.allocator();
         var tools: std.ArrayList(Tool) = .empty;
         for (st.tools.items) |t| {
-            var copy: Tool = .{ .item = try kit.clone(types.Item, a, t.item), .named = t.named };
+            var copy: Tool = .{ .item = try kit.clone(types.Item, a, t.item), .named = t.named, .output_bounded = t.output_bounded };
             try copy.output.appendSlice(a, t.output.items);
             try copy.changes.appendSlice(a, try kit.clone([]const types.FileChange, a, t.changes.items));
-            for (t.terminals.items) |id| try copy.terminals.append(a, try a.dupe(u8, id));
+            for (t.terminals.items) |shown| try copy.terminals.append(a, .{ .id = try a.dupe(u8, shown.id), .stream = shown.stream });
             try tools.append(a, copy);
         }
         var compactions: std.ArrayList(Compaction) = .empty;
@@ -178,7 +178,7 @@ pub fn apply(a: Allocator, st: *TranslateState, u: model.Update, raw: ?RawJson) 
         .tool_call => |p| try tool_calls.toolCall(a, st, &out, p, raw),
         .tool_call_content => |c| try tool_calls.toolContent(a, st, &out, c.tool_call_id, c.content, raw),
         .terminal => |p| try tool_calls.terminal(a, st, &out, p, raw),
-        .terminal_output => |o| try tool_calls.terminalOutput(a, st, &out, o.terminal_id, o.bytes),
+        .terminal_output => |o| try tool_calls.terminalChunk(a, st, &out, o.terminal_id, o.bytes),
         .plan => |p| try plan(a, st, &out, p),
         .plan_removed => |id| {
             const item_id = try planItemId(a, id);
@@ -270,12 +270,6 @@ fn optionsChanged(a: Allocator, st: *TranslateState, out: *std.ArrayList(Payload
     try out.append(a, .{ .native = .{ .name = "config_option_update", .data = data } });
 }
 
-/// Closes every open tool item with `status`, for a turn that did not
-/// complete.
-pub fn closeOpenTools(a: Allocator, st: *TranslateState, status: types.ItemStatus) Allocator.Error![]const Payload {
-    return tool_calls.closeAll(a, st, status);
-}
-
 /// Ends the turn: completes the open message and plan items, and closes
 /// open tool items unless the turn completed (`failed` on a failed turn,
 /// else `cancelled`). Read `last_text` before `compact`.
@@ -286,7 +280,7 @@ pub fn endTurn(a: Allocator, st: *TranslateState, status: types.TurnStatus) Allo
     st.plans.clearRetainingCapacity();
     switch (status) {
         .completed => {},
-        .failed, .interrupted => try out.appendSlice(a, try closeOpenTools(a, st, if (status == .failed) .failed else .cancelled)),
+        .failed, .interrupted => try out.appendSlice(a, try tool_calls.closeAll(a, st, if (status == .failed) .failed else .cancelled)),
     }
     st.prompt_message_id = "";
     st.prompt_turn_id = "";

@@ -23,7 +23,9 @@ const acp_options = @import("options.zig");
 /// Files in its directory change what it offers: no_delete drops
 /// session/delete, options adds session/options, auth adds the sign-in
 /// methods oauth (type agent) and term (type terminal) and auth/status
-/// (answering the state in auth_state, default authenticated), and loop_cursor makes session/list repeat its second page cursor.
+/// (answering the state in auth_state, default authenticated), loop_cursor
+/// makes session/list repeat its second page cursor, and busy_on_set makes
+/// session/set_config_option report running and idle before its answer.
 /// session/list has three sessions on two pages.
 ///
 /// Turns that wait for the client send their request with ID `r<turn>`:
@@ -167,6 +169,7 @@ const script =
     \\    session/set_config_option)
     \\      v=$(field value)
     \\      case "$(field configId)" in model) model=$v;; effort) effort=$v;; mode) mode=$v;; esac
+    \\      [ -e "$dir/busy_on_set" ] && { up '{"sessionUpdate":"state_update","state":"running"}'; up '{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}'; }
     \\      reply '{"configOptions":'"$(opts)"'}';;
     \\    session/set_mode) mode=$(field modeId); reply '{}';;
     \\    session/set_title|session/delete|session/close) reply '{}';;

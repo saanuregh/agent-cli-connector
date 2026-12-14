@@ -263,5 +263,11 @@ test "login reports auth_updated, refuses terminal methods, and logout signs out
         defer out.destroy();
         try testing.expect(!out.event.payload.auth_updated.auth.?.authenticated);
         _ = try f.waitForLine("wire.log", if (gen == .v1) "\"method\":\"logout\"" else "\"method\":\"auth/logout\"");
+
+        // Running out of memory for the returned ID starts no sign-in.
+        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+        try testing.expectError(error.OutOfMemory, provider.login(failing.allocator(), .{}, null));
+        const short: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(300), .clock = .awake } };
+        try testing.expectError(error.Timeout, provider.nextEvent(short));
     }
 }

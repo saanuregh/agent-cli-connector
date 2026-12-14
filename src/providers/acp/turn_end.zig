@@ -49,8 +49,12 @@ pub fn step(gen: model.Generation, st: *TurnState, sig: Signal) ?TurnOutcome {
             st.written = true;
             break :blk null;
         },
-        // A JSON-RPC error means the prompt was never taken in, on both.
-        .prompt_error => |e| .{ .status = .failed, .@"error" = e.info(.turn_failed) },
+        // A JSON-RPC error means the prompt was never taken in, on both,
+        // or, as "request cancelled", that it was cancelled.
+        .prompt_error => |e| if (e.code == model.RpcError.request_cancelled_code)
+            .{ .status = .interrupted, .stop_reason = "cancelled" }
+        else
+            .{ .status = .failed, .@"error" = e.info(.turn_failed) },
         .prompt_result => |stop| switch (gen) {
             .v1 => ofStop(stop),
             .v2 => blk: {
@@ -133,6 +137,8 @@ const cases = [_]Case{
     .{ .name = "v2 error stop fails", .gen = .v2, .signals = &.{ .prompt_written, .{ .prompt_result = null }, .{ .state = .running }, .{ .state_idle = failed_stop } }, .ends_at = 3, .status = .failed, .stop_reason = "error", .rpc_code = -32603 },
     .{ .name = "v2 error stop -32000 is auth_required", .gen = .v2, .signals = &.{ .prompt_written, .{ .prompt_result = null }, .{ .state = .running }, .{ .state_idle = auth_stop } }, .ends_at = 3, .status = .failed, .stop_reason = "error", .error_code = types.error_code.auth_required, .rpc_code = -32000 },
     .{ .name = "v2 error stop without an error object fails", .gen = .v2, .signals = &.{ .prompt_written, .{ .prompt_result = null }, .{ .state = .running }, .{ .state_idle = .{ .reason = .@"error", .name = "error" } } }, .ends_at = 3, .status = .failed, .stop_reason = "error" },
+    .{ .name = "v1 prompt error -32800 is interrupted", .gen = .v1, .signals = &.{ .prompt_written, .{ .prompt_error = .{ .code = -32800, .message = "Request cancelled" } } }, .ends_at = 1, .status = .interrupted, .stop_reason = "cancelled" },
+    .{ .name = "v2 prompt error -32800 is interrupted", .gen = .v2, .signals = &.{ .prompt_written, .{ .state = .running }, .{ .prompt_error = .{ .code = -32800, .message = "Request cancelled" } } }, .ends_at = 2, .status = .interrupted, .stop_reason = "cancelled" },
     .{ .name = "v2 prompt error fails at once", .gen = .v2, .signals = &.{ .prompt_written, .{ .state = .running }, .{ .prompt_error = .{ .code = -32602, .message = "bad block" } } }, .ends_at = 2, .status = .failed, .rpc_code = -32602 },
     .{ .name = "nothing after the end counts", .gen = .v2, .signals = &.{ .prompt_written, .{ .prompt_result = null }, .{ .state = .running }, .{ .state_idle = end_turn }, .{ .state = .running }, .{ .state_idle = refusal } }, .ends_at = 3, .stop_reason = "end_turn" },
 };

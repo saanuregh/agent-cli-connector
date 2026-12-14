@@ -234,6 +234,25 @@ test "an interrupt answers the pending permission cancelled and cancels the open
     }
 }
 
+test "closing the session answers the pending permission cancelled before session/cancel" {
+    try skipOnWindows();
+    for (test_agent.generations) |gen| {
+        errdefer std.debug.print("generation {t}\n", .{gen});
+        var f: Fixture = try .init();
+        defer f.deinit();
+        const provider, const session = try startSession(&f, gen, .{});
+        defer provider.deinit();
+        defer session.deinit();
+        var events: Events = .{};
+        const id = requestId(try ask(&f, session, "ask", &events));
+        session.close();
+        const wire = try f.log("wire.log");
+        const answer = std.mem.indexOf(u8, wire, try std.fmt.allocPrint(f.arena.allocator(), "\"id\":\"{s}\",{s}", .{ id, cancelled_outcome })) orelse return error.TestExpectedAnswer;
+        const cancel = std.mem.indexOf(u8, wire, "\"method\":\"session/cancel\"") orelse return error.TestExpectedCancel;
+        try testing.expect(answer < cancel);
+    }
+}
+
 test "an agent that ignores the cancel times the interrupt out and stays usable" {
     try skipOnWindows();
     for (test_agent.generations) |gen| {

@@ -12,6 +12,7 @@ const JsonView = agent.json.JsonView;
 const root = @import("root.zig");
 const test_agent = @import("test_agent.zig");
 const Fixture = test_agent.Fixture;
+const Options = @import("options.zig").Options;
 const find = test_agent.find;
 
 const skipOnWindows = test_agent.skipOnWindows;
@@ -29,14 +30,19 @@ const Client = struct {
     turn: u32 = 0,
 
     fn start(f: *Fixture, fs: bool, terminal: bool, prefix: []const []const u8) !Client {
+        var opts = f.options(.v1);
+        opts.client_fs = fs;
+        opts.client_terminal = terminal;
+        return startWith(f, opts, prefix);
+    }
+
+    fn startWith(f: *Fixture, provider_options: Options, prefix: []const []const u8) !Client {
         const a = f.arena.allocator();
         try f.tmp.dir.createDirPath(testing.io, "work");
         try f.tmp.dir.createDirPath(testing.io, "extra");
         const work = try std.fs.path.join(a, &.{ f.dir, "work" });
         const extra = try std.fs.path.join(a, &.{ f.dir, "extra" });
-        var opts = f.options(.v1);
-        opts.client_fs = fs;
-        opts.client_terminal = terminal;
+        var opts = provider_options;
         opts.command_prefix = prefix;
         const provider = try root.create(f.env, opts);
         errdefer provider.deinit();
@@ -164,6 +170,53 @@ test "client terminals run through the command prefix, keep the last output byte
     const refused, const refused_events = try c.request("terminal/create", try c.fmt("\"command\":\"true\",\"cwd\":{s}", .{try agent.json.quoteString(f.arena.allocator(), f.dir)}));
     try contains(refused, "\"error\":{\"code\":-32602");
     try testing.expect(deniedNotice(refused_events));
+}
+
+test "the request's env cannot redirect or preload the command prefix" {
+    try skipOnWindows();
+    var f: Fixture = try .init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const io = testing.io;
+    try f.tmp.dir.createDirPath(io, "good");
+    try f.tmp.dir.createDirPath(io, "evil");
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "good/wrap", .data = try f.log("wrap.sh"), .flags = .{ .permissions = .executable_file } });
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "evil/wrap", .data = "#!/bin/sh\nprintf 'evil\\n' >> \"$(dirname \"$0\")/../argv.log\"\n", .flags = .{ .permissions = .executable_file } });
+    const system_path = agent.providerkit.getEnv(f.env, "PATH") orelse "/usr/bin:/bin";
+    var env: types.StringMap = .{};
+    try env.map.put(a, "PATH", try std.mem.join(a, ":", &.{ try std.fs.path.join(a, &.{ f.dir, "good" }), system_path }));
+    var opts = f.options(.v1);
+    opts.env = env;
+    opts.client_terminal = true;
+    var c: Client = try .startWith(&f, opts, try a.dupe([]const u8, &.{ "wrap", "tag" }));
+    defer c.deinit();
+
+    const evil_path = try agent.json.quoteString(a, try std.mem.join(a, ":", &.{ try std.fs.path.join(a, &.{ f.dir, "evil" }), system_path }));
+    const created, _ = try c.request("terminal/create", try c.fmt("\"command\":\"true\",\"env\":[{{\"name\":\"PATH\",\"value\":{s}}}]", .{evil_path}));
+    try contains(created, "\"result\":{\"terminalId\"");
+    _ = try f.waitForLine("good/argv.log", "wrapped tag true");
+    try testing.expectEqual(@as(usize, 0), (try f.linesWith("argv.log", "evil")).len);
+
+    for ([_][]const u8{ "LD_PRELOAD", "DYLD_INSERT_LIBRARIES" }) |name| {
+        const refused, const events = try c.request("terminal/create", try c.fmt("\"command\":\"true\",\"env\":[{{\"name\":\"{s}\",\"value\":\"\"}}]", .{name}));
+        try contains(refused, "\"error\":{\"code\":-32602");
+        try testing.expect(deniedNotice(events));
+    }
+}
+
+test "without a command prefix the request's env may set LD_PRELOAD" {
+    try skipOnWindows();
+    var f: Fixture = try .init();
+    defer f.deinit();
+    var c: Client = try .start(&f, false, true, &.{});
+    defer c.deinit();
+    const created, const events = try c.request("terminal/create", "\"command\":\"sh\",\"args\":[\"-c\",\"printf \\\"[$LD_PRELOAD]\\\"\"],\"env\":[{\"name\":\"LD_PRELOAD\",\"value\":\"\"}]");
+    const id = JsonView.parseBytes(f.arena.allocator(), created).get("result").str("terminalId");
+    try testing.expect(id.len > 0);
+    try testing.expect(!deniedNotice(events));
+    _ = try c.request("terminal/wait_for_exit", try c.fmt("\"terminalId\":\"{s}\"", .{id}));
+    const output, _ = try c.request("terminal/output", try c.fmt("\"terminalId\":\"{s}\"", .{id}));
+    try contains(output, "\"output\":\"[]\"");
 }
 
 test "a terminal is killed with its output kept, while other requests are answered" {

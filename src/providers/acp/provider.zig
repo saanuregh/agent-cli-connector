@@ -142,7 +142,7 @@ pub const Scratch = struct {
         const gpa = provider.env.gpa;
         const s = try gpa.create(Scratch);
         s.* = .{ .provider = provider, .arena = .init(gpa) };
-        errdefer s.free();
+        errdefer s.deinit();
         const a = s.arena.allocator();
         if (cwd.len > 0) {
             s.cwd = kit.absDir(provider.env, a, cwd);
@@ -186,10 +186,6 @@ pub const Scratch = struct {
     }
 
     pub fn deinit(s: *Scratch) void {
-        s.free();
-    }
-
-    fn free(s: *Scratch) void {
         const env = s.provider.env;
         if (s.conn) |conn| {
             conn.stop(s.provider.shutdownGraceMs());
@@ -268,8 +264,7 @@ fn listModels(ptr: *anyopaque, a: Allocator, opts: types.ListModelsOptions, diag
         const setup = try encode.sessionParams(a, s.agent, .{ .cwd = dir }, .{}, null, diag);
         const result = try decode.sessionSetup(a, gen, try s.rpcJson(a, setup.method, setup.params, diag));
         if (result.session_id.len == 0) return errors.fail(diag, .protocol, "acp: {s} returned no sessionId", .{setup.method});
-        const method = if (caps.delete_session) "session/delete" else if (caps.close_session) "session/close" else "";
-        if (method.len > 0) {
+        if (launch.endSessionMethod(caps)) |method| {
             var params: ObjectBuilder = .init(a);
             try params.str("sessionId", result.session_id);
             _ = try s.rpc(a, method, try params.toRaw(), diag);

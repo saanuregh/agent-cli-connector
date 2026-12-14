@@ -80,6 +80,9 @@ pub const RpcError = struct {
 
     /// JSON-RPC "auth required", ACP's signal that the user must sign in.
     pub const auth_required_code: i64 = -32000;
+    /// JSON-RPC "request cancelled": the request was cancelled before it
+    /// finished.
+    pub const request_cancelled_code: i64 = -32800;
 
     /// The uniform error for this JSON-RPC error. `-32000` gets the code
     /// `auth_required`; every other code is kept only as `rpc_code`.
