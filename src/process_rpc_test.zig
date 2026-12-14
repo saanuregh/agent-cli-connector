@@ -54,7 +54,7 @@ const Peer = struct {
     }
 
     fn startScript(peer: *Peer, provider: []const u8, config: process_rpc.Config, script: []const u8, arg: []const u8) !*Connection {
-        peer.conn = try Connection.create(.{ .io = io, .gpa = std.testing.allocator, .environ = std.testing.environ }, provider, config, .{
+        peer.conn = try Connection.create(.{ .io = io, .gpa = std.testing.allocator, .environ = std.testing.environ }, config, .{
             .context = peer,
             .request = request,
             .notification = notification,
@@ -278,6 +278,9 @@ test "a request's on_answer gets closed on exit, and later calls fail with the e
 
 test "a handler can answer through the stored connection from the first line the process writes" {
     if (comptime skip) return error.SkipZigTest;
+    // Smoke test of the start order: storing the pointer before the reader
+    // starts is what makes this safe, but the child takes far longer to
+    // write than the old code took to store it, so it rarely failed before.
     // Sends ping before reading anything, then reports the answer it read.
     const script =
         \\printf '{"jsonrpc":"2.0","id":"q1","method":"ping"}\n'
@@ -299,19 +302,21 @@ test "a connection whose run failed is freed by destroy, whether the process sta
     var peer: Peer = .{};
     const handler: process_rpc.Handler = .{ .context = &peer, .request = Peer.request, .notification = Peer.notification, .exit = Peer.exit };
     {
-        const c = try Connection.create(.{ .io = io, .gpa = gpa, .environ = std.testing.environ }, "test", .{}, handler);
+        const c = try Connection.create(.{ .io = io, .gpa = gpa, .environ = std.testing.environ }, .{}, handler);
         defer c.destroy();
         try std.testing.expectError(error.NotFound, c.run(.{ .provider = "test", .argv = &.{"agent-that-does-not-exist"} }, null));
         c.stop(0);
     }
-    // Two tasks may start, so the waiter cannot: run stops the readers
-    // that started and reaps the process.
-    for (0..3) |limit| {
-        var threaded: Io.Threaded = .init(gpa, .{ .environ = std.testing.environ, .concurrent_limit = .limited(limit) });
+    // Both readers start and the waiter cannot (process.zig tests each
+    // limit). The process stays until destroy, and a write after the
+    // failure gets the closed error instead of reaching freed memory.
+    {
+        var threaded: Io.Threaded = .init(gpa, .{ .environ = std.testing.environ, .concurrent_limit = .limited(2) });
         defer threaded.deinit();
-        const c = try Connection.create(.{ .io = threaded.io(), .gpa = gpa, .environ = std.testing.environ }, "test", .{}, handler);
+        const c = try Connection.create(.{ .io = threaded.io(), .gpa = gpa, .environ = std.testing.environ }, .{}, handler);
         defer c.destroy();
         try std.testing.expectError(error.Internal, c.run(.{ .provider = "test", .argv = &.{ "/bin/sh", "-c", "echo '{}'; echo err >&2; sleep 60" } }, null));
+        try std.testing.expectError(error.Closed, c.notify("late", null, null));
         c.stop(0);
     }
 }

@@ -50,6 +50,9 @@ test "check reports the agent's version, and a missing executable in error" {
 
 test "a request the agent sends before initialize is answered by the short-lived agent's refusal" {
     try skipOnWindows();
+    // Smoke test of the start order: storing the pointer before the reader
+    // starts is what makes this safe, but the child takes far longer to
+    // write than the old code took to store it, so it rarely failed before.
     var f: Fixture = try .init();
     defer f.deinit();
     try f.touch("early_request");

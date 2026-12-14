@@ -142,8 +142,9 @@ pub const Process = struct {
     }
 
     /// Starts reading the output of a spawned harness and waiting for its
-    /// exit. On failure the harness is killed and reaped and no task runs
-    /// any more; only `destroy` remains to call.
+    /// exit. On failure the harness is killed and reaped, no reader runs any
+    /// more, writes fail as closed, and `stop` returns at once; only
+    /// `destroy` remains to call.
     pub fn run(p: *Process, diag: ?*Diagnostics) errors.Error!void {
         const io = p.env.io;
         // Cancelable tasks rather than plain threads: a read blocked on a pipe
@@ -168,6 +169,8 @@ pub const Process = struct {
         p.kill(.kill);
         p.term = p.child.wait(io) catch null;
         p.closeStdin();
+        // The waiter never started, so `stop` has nothing to wait for.
+        p.stopped.store(true, .release);
         return errors.fail(diag, .internal, "{s}: cannot start reader tasks", .{p.provider});
     }
 

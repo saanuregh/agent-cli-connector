@@ -150,7 +150,7 @@ pub const Scratch = struct {
             s.temp_dir = try kit.tempDir(provider.env, a, "agent-acp", diag);
             s.cwd = s.temp_dir;
         }
-        const conn = try Connection.create(provider.env, name, .{}, .{
+        const conn = try Connection.create(provider.env, .{}, .{
             .context = s,
             .request = onRequest,
             .notification = onNotification,

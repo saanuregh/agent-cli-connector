@@ -115,7 +115,7 @@ const Call = struct {
 
 pub const Connection = struct {
     env: Env,
-    provider: []const u8,
+    provider: []const u8 = "",
     config: Config,
     handler: Handler,
     /// Set by `run`; null before it and after it failed.
@@ -136,27 +136,24 @@ pub const Connection = struct {
 
     /// Creates a connection without a process. Store it where the handler
     /// finds it, then call `run`.
-    pub fn create(env: Env, provider: []const u8, config: Config, handler: Handler) Allocator.Error!*Connection {
+    pub fn create(env: Env, config: Config, handler: Handler) Allocator.Error!*Connection {
         const c = try env.gpa.create(Connection);
-        c.* = .{ .env = env, .provider = provider, .config = config, .handler = handler, .end_arena = .init(env.gpa), .line_arena = .init(env.gpa) };
+        c.* = .{ .env = env, .config = config, .handler = handler, .end_arena = .init(env.gpa), .line_arena = .init(env.gpa) };
         return c;
     }
 
-    /// Starts the process and its reader. `opts.provider` and `opts.tap`
-    /// are replaced by the connection's. After a failure, only `stop` and
-    /// `destroy` remain to call.
+    /// Starts the process and its reader; `opts.provider` names the
+    /// connection in errors, and `opts.tap` is replaced by the handler's.
+    /// After a failure, only `stop` and `destroy` remain to call.
     pub fn run(c: *Connection, opts: process.Options, diag: ?*Diagnostics) Error!void {
+        c.provider = opts.provider;
         var proc_opts = opts;
-        proc_opts.provider = c.provider;
         proc_opts.tap = if (c.handler.tap != null) .{ .context = c, .line = onTap } else null;
         const proc = try Process.spawn(c.env, proc_opts, .{ .context = c, .on_line = onLine, .on_exit = onExit }, diag);
         c.proc = proc;
-        proc.run(diag) catch |e| {
-            // `run` stopped every task it started, so no handler still runs.
-            c.proc = null;
-            proc.destroy();
-            return e;
-        };
+        // On failure the process stays until `destroy`: a task a handler
+        // started may still write, and gets the closed error.
+        try proc.run(diag);
     }
 
     /// Stops the process: closes its input, waits up to `grace_ms`, then

@@ -134,7 +134,7 @@ pub const Client = struct {
         try unset.appendSlice(a, opts.unset_env);
         try unset.appendSlice(a, config.unset_env);
 
-        client.rpc = try process_rpc.Connection.create(env, name, rpc_config, .{ .context = client, .request = onRequest, .notification = onNotification, .exit = onExit, .tap = tapLine });
+        client.rpc = try process_rpc.Connection.create(env, rpc_config, .{ .context = client, .request = onRequest, .notification = onNotification, .exit = onExit, .tap = tapLine });
         errdefer {
             client.rpc.stop(0);
             client.rpc.destroy();

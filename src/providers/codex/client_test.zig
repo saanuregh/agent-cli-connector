@@ -219,6 +219,9 @@ test "requests for no thread: currentTime/read is answered and others are refuse
 }
 
 test "a request the app-server sends before initialize is answered, and start completes" {
+    // Smoke test of the start order: storing the pointer before the reader
+    // starts is what makes this safe, but the child takes far longer to
+    // write than the old code took to store it, so it rarely failed before.
     if (comptime skip_windows) return error.SkipZigTest;
     var fixture: Fixture = try .init();
     defer fixture.deinit();
@@ -250,7 +253,7 @@ test "a call error carries the JSON-RPC code, message, data, and the codexErrorI
     try std.testing.expectEqualStrings("{\"codexErrorInfo\":{\"usageLimitExceeded\":{\"resetsAt\":1}}}", info.data.?.bytes);
 }
 
-test "an exit error ends registered sessions and threads registered later with the connection's error" {
+test "an exit error ends registered sessions and threads registered later with the exit error" {
     if (comptime skip_windows) return error.SkipZigTest;
     var fixture: Fixture = try .init();
     defer fixture.deinit();

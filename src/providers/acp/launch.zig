@@ -105,7 +105,7 @@ fn open(acp: *AcpSession, diag: ?*Diagnostics) Error!void {
     const proc = try processOptions(provider, a, cfg.*);
     // Stored before it runs, so the handlers can answer the first line;
     // closing the session stops and frees it.
-    const conn = try Connection.create(acp.rt().env, name, .{}, .{
+    const conn = try Connection.create(acp.rt().env, .{}, .{
         .context = acp,
         .request = AcpSession.onRequest,
         .notification = AcpSession.onNotification,
