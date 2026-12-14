@@ -1441,7 +1441,8 @@ pub const Runtime = struct {
     }
 
     /// No turn runs or starts, no steer that may start a run is in flight,
-    /// and no input is queued.
+    /// and no input is queued. A turn that ended before its start returned
+    /// does not count.
     pub fn idle(r: *Runtime) bool {
         r.lock();
         defer r.unlock();
@@ -1449,13 +1450,18 @@ pub const Runtime = struct {
     }
 
     fn idleLocked(r: *Runtime) bool {
-        return r.running.isEmpty() and r.starting.items.len == 0 and r.steering.isEmpty() and r.inputs.items.len == 0;
+        if (!r.running.isEmpty() or !r.steering.isEmpty() or r.inputs.items.len > 0) return false;
+        // A start whose turn already ended is still returning; the session
+        // is idle, but `startIdle` waits for it.
+        for (r.starting.items) |id| if (r.findTurn(id.slice()) != null) return false;
+        return true;
     }
 
     /// Starts turn `id` now when the session is idle: takes the running
     /// slot, registers the turn, and runs `start` on the calling thread. A
     /// failed start abandons the turn and returns the error. Returns false,
-    /// doing nothing, when the session is busy.
+    /// doing nothing, when the session is busy or another start is still
+    /// returning.
     pub fn startIdle(
         r: *Runtime,
         id: []const u8,
@@ -1467,7 +1473,7 @@ pub const Runtime = struct {
         {
             r.lock();
             defer r.unlock();
-            if (!r.finished and !r.idleLocked()) return false;
+            if (!r.finished and (!r.idleLocked() or r.starting.items.len > 0)) return false;
             try r.reserveLocked(id, opts, diag);
         }
         try r.runStart(id, context, diag, startFn);
@@ -2001,6 +2007,34 @@ test "a result that arrives before its start is accepted is replayed by accepted
     } else |e| return e;
     try std.testing.expectEqualStrings("other", completed[0]);
     try std.testing.expectEqualStrings("t1", completed[1]);
+}
+
+test "a turn that ends before its start returns leaves the session idle, but no second start runs" {
+    var threaded: Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    var r: Runtime = .init(testEnv(&threaded), "test", .{});
+    defer r.deinit();
+    r.markStarted(.{ .id = "s1" }, false);
+
+    const Seen = struct { idle: bool = false, second_started: bool = true };
+    const Start = struct {
+        r: *Runtime,
+        seen: *Seen,
+        fn start(c: @This(), _: ?*Diagnostics) errors.Error!void {
+            c.r.finishTurn("t1", .{ .text = "done" });
+            // A caller woken by the result sees the session idle, so a
+            // rewind is allowed while this start is still returning.
+            c.seen.idle = c.r.idle();
+            // Starts stay one at a time.
+            c.seen.second_started = try c.r.startIdle("t2", .{}, {}, null, noop);
+        }
+        fn noop(_: void, _: ?*Diagnostics) errors.Error!void {}
+    };
+    var seen: Seen = .{};
+    try std.testing.expect(try r.startIdle("t1", .{}, Start{ .r = &r, .seen = &seen }, null, Start.start));
+    try std.testing.expect(seen.idle);
+    try std.testing.expect(!seen.second_started);
+    try std.testing.expect(r.idle());
 }
 
 fn testEnv(threaded: *Io.Threaded) Env {
