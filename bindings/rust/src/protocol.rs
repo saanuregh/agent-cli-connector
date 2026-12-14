@@ -2404,6 +2404,51 @@ pub struct PiSessionOptions {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct AcpOptions {
+    #[serde(skip_serializing_if = "is_default")]
+    pub command: Vec<String>,
+    #[serde(skip_serializing_if = "is_default")]
+    pub env: Option<HashMap<String, String>>,
+    #[serde(skip_serializing_if = "is_default")]
+    pub unset_env: Vec<String>,
+    #[serde(skip_serializing_if = "is_default")]
+    pub command_prefix: Vec<String>,
+    #[serde(skip_serializing_if = "is_default")]
+    pub startup_timeout_ms: i64,
+    #[serde(skip_serializing_if = "is_default")]
+    pub shutdown_grace_ms: i64,
+    #[serde(skip_serializing_if = "is_default")]
+    pub client_name: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub client_title: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub client_version: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub max_protocol_version: i64,
+    #[serde(skip_serializing_if = "is_default")]
+    pub client_fs: bool,
+    #[serde(skip_serializing_if = "is_default")]
+    pub client_terminal: bool,
+    #[serde(skip_serializing_if = "is_default")]
+    pub extra_client_capabilities: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AcpSessionOptions {
+    #[serde(skip_serializing_if = "is_default")]
+    pub extra_session_params: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AcpTurnOptions {
+    #[serde(skip_serializing_if = "is_default")]
+    pub extra_prompt_params: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ProviderStatus {
     #[serde(skip_serializing_if = "is_default")]
     pub installed: bool,

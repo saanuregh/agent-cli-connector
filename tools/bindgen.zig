@@ -23,6 +23,7 @@ const provider_options = .{
     .{ "claude", @import("claude_options") },
     .{ "codex", @import("codex_options") },
     .{ "pi", @import("pi_options") },
+    .{ "acp", @import("acp_options") },
 };
 
 /// The provider options types that exist, in provider order.

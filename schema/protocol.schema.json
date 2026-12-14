@@ -4707,6 +4707,80 @@
         }
       }
     },
+    "AcpOptions": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "env": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "unset_env": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "command_prefix": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "startup_timeout_ms": {
+          "type": "integer"
+        },
+        "shutdown_grace_ms": {
+          "type": "integer"
+        },
+        "client_name": {
+          "type": "string"
+        },
+        "client_title": {
+          "type": "string"
+        },
+        "client_version": {
+          "type": "string"
+        },
+        "max_protocol_version": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "client_fs": {
+          "type": "boolean"
+        },
+        "client_terminal": {
+          "type": "boolean"
+        },
+        "extra_client_capabilities": {}
+      }
+    },
+    "AcpSessionOptions": {
+      "type": "object",
+      "properties": {
+        "extra_session_params": {}
+      }
+    },
+    "AcpTurnOptions": {
+      "type": "object",
+      "properties": {
+        "extra_prompt_params": {}
+      }
+    },
     "ProviderStatus": {
       "type": "object",
       "properties": {

@@ -1318,6 +1318,30 @@ export interface PiSessionOptions {
   extra_args?: string[];
 }
 
+export interface AcpOptions {
+  command?: string[];
+  env?: Record<string, string>;
+  unset_env?: string[];
+  command_prefix?: string[];
+  startup_timeout_ms?: number;
+  shutdown_grace_ms?: number;
+  client_name?: string;
+  client_title?: string;
+  client_version?: string;
+  max_protocol_version?: number;
+  client_fs?: boolean;
+  client_terminal?: boolean;
+  extra_client_capabilities?: unknown;
+}
+
+export interface AcpSessionOptions {
+  extra_session_params?: unknown;
+}
+
+export interface AcpTurnOptions {
+  extra_prompt_params?: unknown;
+}
+
 export interface ProviderStatus {
   installed?: boolean;
   executable?: string;

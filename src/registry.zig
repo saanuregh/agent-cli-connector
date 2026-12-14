@@ -5,7 +5,7 @@ const agent = @import("root.zig");
 const errors = agent.providerkit.errors;
 const RawJson = agent.json.RawJson;
 
-const modules = .{ agent.claude, agent.codex, agent.pi, agent.fake };
+const modules = .{ agent.claude, agent.codex, agent.pi, agent.acp, agent.fake };
 
 /// The providers `create` knows, in the order `initialize` offers them.
 pub const names = blk: {
@@ -16,10 +16,12 @@ pub const names = blk: {
     break :blk list;
 };
 
-/// The providers offered when the client names none: every real harness.
+/// The providers offered when the client names none: every real harness
+/// that runs without options. ACP needs `Options.command`, so it is
+/// offered only when named.
 pub const default_names = blk: {
     var list: []const []const u8 = &.{};
-    for (names) |n| if (!std.mem.eql(u8, n, agent.fake.name)) {
+    for (names) |n| if (!std.mem.eql(u8, n, agent.fake.name) and !std.mem.eql(u8, n, "acp")) {
         list = list ++ .{n};
     };
     break :blk list;

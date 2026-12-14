@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const providers = [_][]const u8{ "claude", "codex", "pi" };
+const providers = [_][]const u8{ "claude", "codex", "pi", "acp" };
 
 /// The platforms release files are built for. Bindings download the files
 /// for their platform by these names (`<file>-<name>.<ext>`). `go_name` is
@@ -18,7 +18,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const strip = b.option(bool, "strip", "Leave out debug info (default: on for release builds)") orelse (optimize != .debug);
-    const enabled = b.option([]const u8, "providers", "Comma-separated providers to build in (default: claude,codex,pi)") orelse "claude,codex,pi";
+    const enabled = b.option([]const u8, "providers", "Comma-separated providers to build in (default: claude,codex,pi,acp)") orelse "claude,codex,pi,acp";
     // Left-out providers are replaced by an empty module.
     const no_provider = b.createModule(.{ .root_source_file = b.addWriteFiles().add("no_provider.zig", "") });
 

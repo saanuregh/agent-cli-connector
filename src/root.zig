@@ -35,6 +35,7 @@ pub const fake = @import("providers/fake.zig");
 pub const claude = @import("claude");
 pub const codex = @import("codex");
 pub const pi = @import("pi");
+pub const acp = @import("acp");
 
 pub const rpc = @import("rpc.zig");
 pub const registry = @import("registry.zig");

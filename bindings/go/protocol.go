@@ -2074,6 +2074,30 @@ type PiSessionOptions struct {
 	ExtraArgs         []string `json:"extra_args,omitempty"`
 }
 
+type AcpOptions struct {
+	Command                 []string          `json:"command,omitempty"`
+	Env                     map[string]string `json:"env,omitempty"`
+	UnsetEnv                []string          `json:"unset_env,omitempty"`
+	CommandPrefix           []string          `json:"command_prefix,omitempty"`
+	StartupTimeoutMs        int64             `json:"startup_timeout_ms,omitempty"`
+	ShutdownGraceMs         int64             `json:"shutdown_grace_ms,omitempty"`
+	ClientName              string            `json:"client_name,omitempty"`
+	ClientTitle             string            `json:"client_title,omitempty"`
+	ClientVersion           string            `json:"client_version,omitempty"`
+	MaxProtocolVersion      int64             `json:"max_protocol_version,omitempty"`
+	ClientFs                bool              `json:"client_fs,omitempty"`
+	ClientTerminal          bool              `json:"client_terminal,omitempty"`
+	ExtraClientCapabilities json.RawMessage   `json:"extra_client_capabilities,omitempty"`
+}
+
+type AcpSessionOptions struct {
+	ExtraSessionParams json.RawMessage `json:"extra_session_params,omitempty"`
+}
+
+type AcpTurnOptions struct {
+	ExtraPromptParams json.RawMessage `json:"extra_prompt_params,omitempty"`
+}
+
 type ProviderStatus struct {
 	Installed  bool        `json:"installed,omitempty"`
 	Executable string      `json:"executable,omitempty"`
