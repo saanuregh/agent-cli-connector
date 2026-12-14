@@ -17,6 +17,8 @@ const types = agent.types;
 /// context window, "items" reports one item of each kind the tests read,
 /// "human" and "tool" send an approval and a host tool call, "spend" and
 /// "unauth" fail, and "stuck", "long", and "drop" run until interrupted. A
+/// "late" turn never answers turn/interrupt; it starts subagent thread ch1
+/// when the parent's interrupt arrives. A
 /// "stuck" turn's interrupt is refused naming the running turn "real". A
 /// "refuse" turn's interrupt is refused and the turn completes right after. A
 /// steer whose text starts with "keep" is recorded as a user message.
@@ -88,6 +90,10 @@ const script =
     \\    *) r='{"method":"'"$method"'"}';;
     \\  esac
     \\  [ "$mode:$method" = hang:turn/interrupt ] && continue
+    \\  if [ "$mode:$method" = late:turn/interrupt ]; then
+    \\    case "$l" in *'"threadId":"ch1"'*) ;; *) say '{"method":"turn/started","params":{"threadId":"ch1","turn":{"id":"ct1","status":"inProgress","items":[],"rootTurnId":"tu'"$turn"'"}}}';; esac
+    \\    continue
+    \\  fi
     \\  if [ -n "$e" ]; then say "{\"id\":$id,\"error\":$e}"; [ "$mode:$method" = refuse:turn/interrupt ] && done_turn "tu$turn"; continue; fi
     \\  say "{\"id\":$id,\"result\":$r}"
     \\  case "$method" in
@@ -151,7 +157,7 @@ const script =
     \\      say '{"method":"turn/started","params":{"threadId":"ch1","turn":{"id":"ct1","status":"inProgress","items":[],"rootTurnId":"tu'"$turn"'"}}}'
     \\      done_turn "tu$turn";;
     \\    hang) say '{"method":"turn/started","params":{"threadId":"ch1","turn":{"id":"ct1","status":"inProgress","items":[],"rootTurnId":"tu'"$turn"'"}}}';;
-    \\    long|drop|refuse) ;;
+    \\    long|drop|refuse|late) ;;
     \\    *) done_turn "tu$turn";;
     \\  esac
     \\done

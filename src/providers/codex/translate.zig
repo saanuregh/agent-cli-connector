@@ -976,10 +976,7 @@ fn childNotify(codex: *CodexSession, a: Allocator, method: []const u8, notificat
             .summary = known == .@"item/reasoning/summaryTextDelta",
         } }),
         .@"item/commandExecution/outputDelta", .@"item/fileChange/outputDelta" => emit(codex, main_turn, raw, .{ .tool_output_delta = .{ .item_id = item_id, .delta = params.str("delta") } }),
-        .@"turn/started" => {
-            updateTask(codex, a, child, main_turn, raw, .{ .turn_started = turn.str("id") });
-            stopLateChildTurn(codex, child, turn.str("id"), turn.str("rootTurnId"));
-        },
+        .@"turn/started" => updateTask(codex, a, child, main_turn, raw, .{ .turn_started = .{ .id = turn.str("id"), .root = turn.str("rootTurnId") } }),
         .@"thread/settings/updated" => updateTask(codex, a, child, main_turn, raw, .{ .settings = params.get("threadSettings") }),
         .@"model/rerouted" => updateTask(codex, a, child, main_turn, raw, .{ .model = params.str("toModel") }),
         .@"turn/completed" => {
@@ -1017,17 +1014,17 @@ fn childItem(codex: *CodexSession, a: Allocator, params: JsonView, started: bool
     }
 }
 
-/// Interrupts a subagent turn that started after its parent turn was
-/// interrupted or failed, or while an interrupt of it is in flight.
-fn stopLateChildTurn(codex: *CodexSession, child: []const u8, turn: []const u8, root: []const u8) void {
+/// Whether a subagent turn descending from `root` started after its parent
+/// turn was interrupted or failed, or while an interrupt of it is in
+/// flight, and must be interrupted on its own. Decided under the session
+/// lock in the same step that lists the turn in `child_turns`: an interrupt
+/// (`interrupt.zig` interruptWith) reads that list under the same lock, so
+/// exactly one of the two interrupts the turn.
+fn lateChildTurnLocked(codex: *CodexSession, root: []const u8) bool {
     var stopping, const pending = codex.rt().interrupting();
     if (pending) stopping = .{};
-    lock(codex);
-    const stop = (root.len > 0 and containsId(codex.translator.stopped.items, root)) or
+    return (root.len > 0 and containsId(codex.translator.stopped.items, root)) or
         (!stopping.isEmpty() and (root.len == 0 or stopping.eql(root)));
-    unlock(codex);
-    if (stop) codex.rt().spawn(interruptChild, .{ codex, Id.of(child), Id.of(turn) }) catch
-        log.err("codex: cannot start a task to interrupt the late subagent turn of {s}", .{child});
 }
 
 fn interruptChild(codex: *CodexSession, child: Id, turn: Id) void {
@@ -1161,8 +1158,8 @@ fn pruneChildren(codex: *CodexSession, keep: []const u8) void {
 
 /// A change to a subagent's task.
 const TaskUpdate = union(enum) {
-    /// The subagent's turn with this ID started.
-    turn_started: []const u8,
+    /// The subagent's turn `id` started, descending from turn `root`.
+    turn_started: struct { id: []const u8, root: []const u8 },
     /// The thread settings Codex reported.
     settings: JsonView,
     /// Codex rerouted the subagent to this model.
@@ -1183,7 +1180,7 @@ fn applyTaskUpdate(codex: *CodexSession, task: *types.Task, update: TaskUpdate) 
     switch (update) {
         .turn_started => |turn| {
             task.status = .running;
-            codex.translator.child_turns.put(codex.env.gpa, .of(task.id), .of(turn)) catch outOfMemory("tracking a subagent turn");
+            codex.translator.child_turns.put(codex.env.gpa, .of(task.id), .of(turn.id)) catch outOfMemory("tracking a subagent turn");
         },
         .settings => |settings| {
             if (settings.has("model")) task.subagent.?.model = settings.str("model");
@@ -1228,6 +1225,10 @@ fn updateTask(codex: *CodexSession, a: Allocator, thread: []const u8, main_turn:
     };
     if (task.subagent == null) task.subagent = .{};
     applyTaskUpdate(codex, &task, update);
+    const late = switch (update) {
+        .turn_started => |turn| lateChildTurnLocked(codex, turn.root),
+        else => false,
+    };
     if (StoredTask.create(gpa, task)) |stored| {
         if (codex.translator.tasks.getPtr(.of(thread))) |slot| {
             slot.*.destroy(gpa);
@@ -1239,6 +1240,8 @@ fn updateTask(codex: *CodexSession, a: Allocator, thread: []const u8, main_turn:
     } else |_| outOfMemory("storing a subagent task");
     unlock(codex);
     emit(codex, main_turn, raw, .{ .task_updated = .{ .task = task } });
+    if (late) codex.rt().spawn(interruptChild, .{ codex, Id.of(thread), Id.of(update.turn_started.id) }) catch
+        log.err("codex: cannot start a task to interrupt the late subagent turn of {s}", .{thread});
     if (task.status != .running) pruneChildren(codex, "");
 }
 

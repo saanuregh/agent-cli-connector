@@ -293,6 +293,24 @@ test "a continuation starts a turn without input, and one interrupted early is n
     try std.testing.expect(std.mem.indexOf(u8, starts[0], "\"input\":[]") != null);
 }
 
+test "a subagent turn that starts after the interrupt is interrupted once" {
+    try skipOnWindows();
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    const provider = try root.create(fixture.env, .{ .path = fixture.path });
+    defer provider.deinit();
+    const session = try provider.start(.{}, null);
+    defer session.deinit();
+    _ = try session.send(.{ .text = "late" }, null);
+    (try waitFor(session, .turn_started)).destroy();
+    try std.testing.expectError(error.Timeout, session.interrupt("", null));
+    _ = try fixture.waitForLine("wire.log", "\"threadId\":\"ch1\"");
+    // Room for a second, duplicate interrupt to show up.
+    std.testing.io.sleep(.fromMilliseconds(300), .awake) catch {};
+    const interrupts = try fixture.linesWith("wire.log", "\"turn/interrupt\"");
+    try std.testing.expectEqual(@as(usize, 2), interrupts.len);
+}
+
 test "a refused interrupt followed at once by the turn's completion leaves the turn completed" {
     try skipOnWindows();
     var fixture: Fixture = try .init();
