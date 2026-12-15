@@ -330,9 +330,11 @@ pub const Process = struct {
         p.exited.set(io);
         // Give the readers a moment to deliver what is still in the pipes.
         const deadline = (Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(drain_grace_ms), .clock = .awake } }).toDeadline(io);
-        while (!p.stdout_done.isSet()) p.stdout_done.waitTimeout(io, deadline) catch {
-            if ((deadline.toDurationFromNow(io) orelse break).raw.nanoseconds <= 0) break;
-        };
+        for ([_]*Io.Event{ &p.stdout_done, &p.stderr_done }) |done| {
+            while (!done.isSet()) done.waitTimeout(io, deadline) catch {
+                if ((deadline.toDurationFromNow(io) orelse break).raw.nanoseconds <= 0) break;
+            };
+        }
         // Stops readers still blocked after the grace period and waits for
         // them, so no line reaches the handler after it is told of the exit.
         p.stdout_reader.cancel(io);
@@ -531,6 +533,29 @@ test "exit is reported while a descendant holds the output open" {
     const ms = started.untilNow(env.io, .awake).toMilliseconds();
     try std.testing.expectEqual(@as(usize, 1), ctx.lines);
     try std.testing.expect(ms < 2900); // the grace period, not the descendant's lifetime
+}
+
+test "stderr written after stdout ended is part of the exit error" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest; // needs a POSIX shell
+    const gpa = std.testing.allocator;
+    var threaded: Io.Threaded = .init(gpa, .{ .environ = std.testing.environ });
+    defer threaded.deinit();
+    const env: Env = .{ .io = threaded.io(), .gpa = gpa, .environ = std.testing.environ };
+    const Ctx = struct {
+        stderr: []u8 = &.{},
+        fn line(_: *anyopaque, _: []const u8) void {}
+        fn exited(c: *anyopaque, err: ?types.ErrorInfo) void {
+            const self: *@This() = @ptrCast(@alignCast(c));
+            if (err) |e| self.stderr = std.testing.allocator.dupe(u8, e.stderr) catch &.{};
+        }
+    };
+    var ctx: Ctx = .{};
+    defer gpa.free(ctx.stderr);
+    // The background shell holds only stderr, and writes after the exit.
+    const p = try Process.start(env, .{ .provider = "sh", .argv = &.{ "sh", "-c", "(sleep 0.2; echo late >&2) >&- & exit 3" } }, .{ .context = &ctx, .on_line = Ctx.line, .on_exit = Ctx.exited }, null);
+    p.stop(5000);
+    p.destroy();
+    try std.testing.expectEqualStrings("late", ctx.stderr);
 }
 
 test "stop ends a harness that ignores its closed input" {
