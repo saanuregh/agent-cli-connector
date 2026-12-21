@@ -461,6 +461,13 @@ pub fn skipOnWindows() !void {
     if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
 }
 
+/// The test relay's absolute path. The build gives it relative to the
+/// build root when the Zig cache is inside it, as in CI, and version 2
+/// refuses a relative command with a directory part.
+pub fn relayPath(io: std.Io, a: std.mem.Allocator) ![]const u8 {
+    return std.Io.Dir.cwd().realPathFileAlloc(io, @import("build_options").tool_relay_path, a);
+}
+
 /// A session of the fake agent for `gen`, started with `opts`.
 pub fn startSession(f: *Fixture, gen: Generation, opts: agent.StartOptions) !struct { agent.Provider, *agent.Session } {
     const provider = try @import("root.zig").create(f.env, f.options(gen));

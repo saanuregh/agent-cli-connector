@@ -191,7 +191,7 @@ test "live acp checks" {
     const tools_provider = try acp.create(env, .{
         .command = command,
         .max_protocol_version = protocol,
-        .tool_relay = &.{@import("build_options").tool_relay_path},
+        .tool_relay = &.{try @import("test_agent.zig").relayPath(env.io, a)},
         .tool_transport = if (http) .http else .stdio,
     });
     defer tools_provider.deinit();
