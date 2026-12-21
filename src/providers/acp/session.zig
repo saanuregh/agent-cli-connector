@@ -22,6 +22,7 @@ const decode = @import("decode.zig");
 const encode = @import("encode.zig");
 const config = @import("config.zig");
 const turn_end = @import("turn_end.zig");
+const turn_timers = @import("turn_timers.zig");
 const translate = @import("translate.zig");
 const options = @import("options.zig");
 const process_rpc = kit.process_rpc;
@@ -33,11 +34,22 @@ const Provider = @import("provider.zig").Provider;
 const name = @import("root.zig").name;
 
 /// The host or agent turn in progress.
-const Turn = struct {
+pub const Turn = struct {
     id: Id,
     /// `Input.turn_id` of a host turn; empty when the library chose it.
     client_id: Id = .{},
     state: turn_end.TurnState = .{},
+    /// The turn's tokens, from the v1 prompt result or the v2 idle state.
+    usage: types.Usage = .{},
+    clocks: turn_timers.Clocks = .{},
+    /// A session/cancel sent during the turn is resent once, on the first
+    /// activity after it, in case the agent dropped it.
+    cancel: enum { none, sent, resent } = .none,
+
+    /// A v1 turn the agent started, without a prompt.
+    pub fn quietEnds(t: Turn, gen: model.Generation) bool {
+        return gen == .v1 and t.state.from_agent;
+    }
 };
 
 pub const AcpSession = struct {
@@ -69,6 +81,17 @@ pub const AcpSession = struct {
     roots: []const []const u8 = &.{},
     terminals: client_terminals.Terminals = .{},
     turn: ?Turn = null,
+    /// Counts the turns opened, telling their timers apart.
+    turn_generation: u64 = 0,
+    /// Host sends in flight; no agent turn opens meanwhile.
+    sends: u32 = 0,
+    muted: ?turn_timers.Muted = null,
+    /// Client fs and terminal requests and host tool calls being served;
+    /// the turn's timers pause meanwhile.
+    host_work: std.atomic.Value(u32) = .init(0),
+    /// Serves the host tools to the agent's relay; set at start when the
+    /// session serves tools (launch.zig).
+    tools_listener: ?*agent.tool_relay.Listener = null,
 
     pub const vtable: kit.SessionVTable = .{
         .send = send,
@@ -118,18 +141,33 @@ pub const AcpSession = struct {
     /// Records an interrupt of the running turn when it is `want` (any
     /// when empty) and tells the agent: session/cancel, unless the prompt
     /// is still being written (`startTurn` sends it then), and the pending
-    /// permissions and elicitations answered cancelled. Returns the turn,
-    /// empty when none runs.
+    /// permissions and elicitations answered cancelled. A v1 turn the agent
+    /// started ends interrupted at once, as no prompt answer would end it,
+    /// and its late output is muted (`turn_timers.Muted`). Returns the
+    /// turn, empty when none runs.
     pub fn beginInterrupt(acp: *AcpSession, want: []const u8) Id {
         const active, const starting = acp.rt().requestInterrupt(want);
         if (active.isEmpty()) return active;
         if (!starting) acp.sendCancel();
         requests.cancelPending(acp);
+        acp.lock();
+        defer acp.unlock();
+        turn_timers.interruptAgentTurnLocked(acp, active);
         return active;
     }
 
-    /// Tells the agent to stop the running turn.
+    /// Tells the agent to stop the running turn, and marks the cancel for
+    /// one resend. Call without the lock.
     pub fn sendCancel(acp: *AcpSession) void {
+        {
+            acp.lock();
+            defer acp.unlock();
+            if (acp.turn) |*t| t.cancel = .sent;
+        }
+        acp.notifyCancel();
+    }
+
+    fn notifyCancel(acp: *AcpSession) void {
         var arena: std.heap.ArenaAllocator = .init(acp.gpa);
         defer arena.deinit();
         var diag: Diagnostics = .{};
@@ -213,11 +251,10 @@ pub const AcpSession = struct {
         {
             acp.lock();
             defer acp.unlock();
-            translate.beginTurn(&acp.translator);
-            acp.turn = .{ .id = .of(id), .client_id = .of(in.turn_id) };
+            const turn = turn_timers.openTurnLocked(acp, .{ .id = .of(id), .client_id = .of(in.turn_id) });
             // Marked before the write: the agent's answer may be read
             // before the write returns.
-            _ = turn_end.step(acp.agent.generation, &acp.turn.?.state, .prompt_written);
+            _ = turn_end.step(acp.agent.generation, &turn.state, .prompt_written);
             acp.rt().emit(.{ .turn_id = id, .payload = .{ .turn_started = .{} } });
             acp.rt().emit(.{ .turn_id = id, .payload = .{ .status_changed = .{ .status = .running } } });
         }
@@ -257,6 +294,7 @@ pub const AcpSession = struct {
         acp.lock();
         defer acp.unlock();
         const turn = if (acp.turn) |*t| t else return;
+        turn.clocks.message_ms = turn_timers.nowMs(acp.io);
         const gen = acp.agent.generation;
         const signal: turn_end.Signal = switch (answer) {
             // The exit ends the session and its turn.
@@ -266,70 +304,58 @@ pub const AcpSession = struct {
                 // Without the result the turn could never end, so it fails.
                 const prompt = decode.promptResult(a, gen, result) catch {
                     acp.lost("the prompt result");
-                    return acp.endTurnLocked(a, .{ .status = .failed, .@"error" = .{ .kind = .internal, .message = "acp: out of memory reading the prompt result" } });
+                    return turn_timers.endTurnLocked(acp, a, .{ .status = .failed, .@"error" = .{ .kind = .internal, .message = "acp: out of memory reading the prompt result" } });
                 };
                 // The ID only links the user message to the turn; the turn goes on without it.
                 if (prompt.message_id.len > 0) acp.translator.setPrompt(prompt.message_id, turn.client_id.slice()) catch
                     acp.lost("the prompt's message ID");
+                if (prompt.usage) |u| turn.usage = u;
                 break :blk .{ .prompt_result = prompt.stop };
             },
         };
-        if (turn_end.step(gen, &turn.state, signal)) |outcome| acp.endTurnLocked(a, outcome);
+        if (turn_end.step(gen, &turn.state, signal)) |outcome| turn_timers.endTurnLocked(acp, a, outcome);
     }
 
-    fn lost(acp: *AcpSession, what: []const u8) void {
+    pub fn lost(acp: *AcpSession, what: []const u8) void {
         log.err("acp: out of memory: {s} lost", .{what});
         acp.rt().emit(.{ .payload = .{ .notice = .{ .level = .@"error", .message = "acp: out of memory: an agent message was lost" } } });
-    }
-
-    /// Ends the current turn with `outcome`: closes its items, reports the
-    /// session idle, and finishes the turn.
-    fn endTurnLocked(acp: *AcpSession, a: Allocator, outcome: turn_end.TurnOutcome) void {
-        const turn = acp.turn orelse return;
-        acp.turn = null;
-        const payloads = translate.endTurn(a, &acp.translator, outcome.status) catch blk: {
-            acp.lost("the end of the turn's items");
-            break :blk &.{};
-        };
-        acp.emitLocked(payloads, null);
-        acp.rt().emit(.{ .turn_id = turn.id.slice(), .payload = .{ .status_changed = .{ .status = .idle } } });
-        acp.rt().finishTurn(turn.id.slice(), .{
-            .status = outcome.status,
-            .stop_reason = outcome.stop_reason,
-            .@"error" = outcome.@"error",
-            .text = acp.translator.last_text,
-        });
-        acp.translator.compact() catch log.err("acp: out of memory: the translator keeps finished items", .{});
     }
 
     /// A v2 state update: starts a turn the agent began on its own, and
     /// feeds the turn end. While a host turn starts, before its prompt is
     /// written, the agent's states are ignored: that turn ends by its own
     /// prompt.
-    fn stateLocked(acp: *AcpSession, a: Allocator, state: model.State, stop: ?model.Stop) void {
+    fn stateLocked(acp: *AcpSession, a: Allocator, state: model.State, stop: ?model.Stop, usage: ?types.Usage) void {
         const gen = acp.agent.generation;
         if (gen == .v1) return;
         const active = state == .running or state == .requires_action;
         if (acp.turn == null) {
             if (!active) return;
+            turn_timers.closeLooseMessageLocked(acp);
             const id, const starting = acp.rt().runStarted("");
             if (starting) return;
             // No prompt: the next idle after this activity ends the turn.
-            acp.turn = .{ .id = id, .state = .{ .written = true, .result_arrived = true } };
-            translate.beginTurn(&acp.translator);
-            acp.rt().emit(.{ .turn_id = id.slice(), .payload = .{ .turn_started = .{ .origin = name } } });
+            turn_timers.startAgentTurnLocked(acp, id);
         }
         const turn = &acp.turn.?;
         if (active) acp.rt().emit(.{ .turn_id = turn.id.slice(), .payload = .{ .status_changed = .{ .status = if (state == .requires_action) .waiting else .running } } });
+        // Only an idle that ends the work reports the turn's tokens; a
+        // repeated one may carry an earlier turn's.
+        if (state == .idle and turn.state.active) if (usage) |u| {
+            turn.usage = u;
+        };
         const signal: turn_end.Signal = if (state == .idle) .{ .state_idle = stop } else .{ .state = state };
-        if (turn_end.step(gen, &turn.state, signal)) |outcome| acp.endTurnLocked(a, outcome);
+        if (turn_end.step(gen, &turn.state, signal)) |outcome| turn_timers.endTurnLocked(acp, a, outcome);
     }
 
     // ------------------------------------------------------------ incoming
 
     pub fn onNotification(context: *anyopaque, a: Allocator, method: []const u8, params: JsonView, line: []const u8) void {
         const acp: *AcpSession = @ptrCast(@alignCast(context));
+        turn_timers.heard(acp);
         if (std.mem.eql(u8, method, "$/cancel_request")) return requests.cancelRequested(acp, a, params);
+        if (std.mem.eql(u8, method, "elicitation/complete") or std.mem.eql(u8, method, "session/elicitation/complete"))
+            return acp.elicitationComplete(a, params, line);
         if (!std.mem.eql(u8, method, "session/update")) return acp.native(a, method, params);
         const sid = params.str("sessionId");
         if (acp.session_id.len > 0 and sid.len > 0 and !std.mem.eql(u8, sid, acp.session_id)) return acp.native(a, method, params);
@@ -342,15 +368,32 @@ pub const AcpSession = struct {
         };
         if (acp.replaying.load(.acquire) and !sessionLevel(update)) return;
         const raw = params.get("update").raw(a) catch return acp.lost("an update");
+        if (acp.updateLocked(a, update, raw)) acp.notifyCancel();
+    }
+
+    /// Applies an update; returns whether to resend session/cancel.
+    fn updateLocked(acp: *AcpSession, a: Allocator, update: model.Update, raw: ?RawJson) bool {
         acp.lock();
         defer acp.unlock();
         switch (update) {
-            .state => |s| acp.stateLocked(a, s.state, s.stop),
+            .state => |s| acp.stateLocked(a, s.state, s.stop, s.usage),
             else => {
-                const payloads = translate.apply(a, &acp.translator, update, raw) catch return acp.lost("an update");
+                if (turn_timers.opensTurn(update)) turn_timers.openAgentTurnLocked(acp);
+                const payloads = translate.apply(a, &acp.translator, update, raw) catch {
+                    acp.lost("an update");
+                    return false;
+                };
                 acp.emitLocked(payloads, raw);
             },
         }
+        return turn_timers.activityLocked(acp, update);
+    }
+
+    /// A URL elicitation the agent says is complete: a notice, as Claude
+    /// reports one.
+    fn elicitationComplete(acp: *AcpSession, a: Allocator, params: JsonView, line: []const u8) void {
+        const text = std.fmt.allocPrint(a, "elicitation {s} completed", .{params.str("elicitationId")}) catch return acp.lost("an elicitation/complete");
+        acp.rt().emit(.{ .raw = .of(line), .payload = .{ .notice = .{ .level = .info, .code = types.notice_code.elicitation_complete, .message = text } } });
     }
 
     fn native(acp: *AcpSession, a: Allocator, method: []const u8, params: JsonView) void {
@@ -359,7 +402,9 @@ pub const AcpSession = struct {
     }
 
     pub fn onRequest(context: *anyopaque, a: Allocator, id: RawJson, method: []const u8, params: JsonView, line: []const u8) void {
-        requests.handle(@ptrCast(@alignCast(context)), a, id, method, params, line);
+        const acp: *AcpSession = @ptrCast(@alignCast(context));
+        turn_timers.heard(acp);
+        requests.handle(acp, a, id, method, params, line);
     }
 
     pub fn onExit(context: *anyopaque, err: ?types.ErrorInfo) void {
@@ -390,6 +435,8 @@ fn send(session: *Session, in: types.Input, turn_id: []const u8, diag: ?*Diagnos
     const a = arena.allocator();
     if ((try in.allParts(a)).len == 0) return errors.fail(diag, .invalid_params, "acp: input has no content", .{});
     _ = try kit.options(options.TurnOptions, a, name, in.provider_options, diag);
+    turn_timers.beginSend(acp);
+    defer turn_timers.endSend(acp);
     return acp.rt().submit(turn_id, in, diag, Delivery{ .acp = acp });
 }
 
@@ -472,12 +519,14 @@ fn call(session: *Session, method: []const u8, params: ?RawJson, a: Allocator, d
     return result;
 }
 
-/// Kills the client terminals, cancels a running turn (answering its
-/// pending requests cancelled first) and closes the agent's session, both
-/// without waiting, then stops the process.
+/// Closes the host tools listener (the relays exit; running host tool
+/// calls are waited for), kills the client terminals, cancels a running
+/// turn (answering its pending requests cancelled first) and closes the
+/// agent's session, both without waiting, then stops the process.
 fn close(session: *Session) void {
     const acp = AcpSession.of(session);
     if (acp.closing.swap(true, .acq_rel)) return;
+    if (acp.tools_listener) |listener| listener.close();
     client_terminals.closeAll(acp);
     if (acp.conn) |conn| {
         acp.lock();
@@ -506,6 +555,7 @@ fn close(session: *Session) void {
 fn destroy(session: *Session) void {
     const acp = AcpSession.of(session);
     if (acp.conn) |conn| conn.destroy();
+    if (acp.tools_listener) |listener| listener.destroy();
     acp.translator.deinit();
     acp.cfg_arena.deinit();
     acp.gpa.destroy(acp);

@@ -1,7 +1,8 @@
 //! Requests from the agent and interrupts, against the fake agent on
 //! protocol version 1 and 2: permissions and their option mapping,
 //! elicitations, extension requests, `$/cancel_request`, and interrupts
-//! that end the turn or time out.
+//! that end the turn or time out; and the forms that mark a permission's
+//! `host_tool`.
 const std = @import("std");
 const agent = @import("agent");
 const types = agent.types;
@@ -10,6 +11,9 @@ const test_agent = @import("test_agent.zig");
 const Fixture = test_agent.Fixture;
 const timeout = test_agent.timeout;
 const find = test_agent.find;
+const model = @import("model.zig");
+const decode = @import("decode.zig");
+const host_tool = @import("host_tool.zig");
 
 const skipOnWindows = test_agent.skipOnWindows;
 
@@ -333,6 +337,32 @@ test "elicitations are answered with content, declined, or cancelled" {
     }
 }
 
+test "older elicitation names are elicitations answered in the nested shape" {
+    try skipOnWindows();
+    for (test_agent.generations) |gen| {
+        errdefer std.debug.print("generation {t}\n", .{gen});
+        var f: Fixture = try .init();
+        defer f.deinit();
+        const provider, const session = try startSession(&f, gen, .{});
+        defer provider.deinit();
+        defer session.deinit();
+
+        var events: Events = .{};
+        const old = (try ask(&f, session, "elicitold", &events)).payload.elicitation_request;
+        try testing.expectEqualStrings("Your name?", old.message);
+        try session.respond(old.id, .{ .elicitation = .{ .action = .accept, .content = .of("{\"name\":\"Ann\"}") } }, null);
+        try contains(try answerLine(&f, old.id), "\"result\":{\"action\":{\"action\":\"accept\",\"content\":{\"name\":\"Ann\"}}}");
+        _ = try events.until(&f, session, .turn_completed);
+
+        events = .{};
+        const next = (try ask(&f, session, "elicitnext", &events)).payload.elicitation_request;
+        try testing.expectEqual(.form, next.mode);
+        try session.interrupt("", null);
+        _ = try events.until(&f, session, .turn_completed);
+        try contains(try answerLine(&f, next.id), "\"result\":{\"action\":{\"action\":\"cancel\"}}");
+    }
+}
+
 test "an extension request is a native request answered with a result or an error" {
     try skipOnWindows();
     for (test_agent.generations) |gen| {
@@ -375,4 +405,101 @@ test "$/cancel_request withdraws the pending permission" {
         try contains(try answerLine(&f, id), cancelled_outcome);
         try testing.expectError(error.RequestDone, session.respond(id, .{ .permission = .{ .decision = .allow } }, null));
     }
+}
+
+test "host_tool is marked only for an exact form of a host tool, an allowed kind, and valid input" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tools: []const types.ToolDef = &.{
+        .{ .name = "echo", .input_schema = .of(
+            \\{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}
+        ) },
+        .{ .name = "lookup" },
+        .{ .name = "strict", .input_schema = .of(
+            \\{"type":"object","properties":{"q":{"type":"string","pattern":"^x"}}}
+        ) },
+    };
+    const hi = "\"rawInput\":{\"text\":\"hi\"}";
+    const Case = struct {
+        /// The tool call's members besides `toolCallId`.
+        call: []const u8,
+        want: []const u8 = "",
+        known: host_tool.Known = .{},
+    };
+    const cases = [_]Case{
+        // The forms, each for server "host".
+        .{ .call = "\"title\":\"echo\",\"kind\":\"other\"," ++ hi, .want = "echo" },
+        .{ .call = "\"title\":\"host: echo\",\"kind\":\"other\"," ++ hi, .want = "echo" },
+        .{ .call = "\"title\":\"host-echo\"," ++ hi, .want = "echo" },
+        .{ .call = "\"title\":\"host__echo\",\"kind\":\"read\"," ++ hi, .want = "echo" },
+        .{ .call = "\"title\":\"mcp__host__echo\",\"kind\":\"search\"," ++ hi, .want = "echo" },
+        .{ .call = "\"title\":\"echo (host MCP Server)\"," ++ hi, .want = "echo" },
+        .{ .call = "\"title\":\"@host/echo\"," ++ hi, .want = "echo" },
+        .{ .call = "\"title\":\"Echo it\",\"name\":\"mcp__host__echo\"," ++ hi, .want = "echo" },
+        .{ .call = "\"title\":\"Echo it\",\"name\":\"echo\"," ++ hi, .want = "echo" },
+        .{ .call = "\"_meta\":{\"claudeCode\":{\"toolName\":\"mcp__host__echo\"}}," ++ hi, .want = "echo" },
+        .{ .call = "\"_meta\":{\"claudeCode\":{\"toolName\":\"echo\"}}," ++ hi, .want = "echo" },
+        .{ .call = "\"_meta\":{\"serverId\":\"host\",\"toolName\":\"echo\"}," ++ hi, .want = "echo" },
+        .{ .call = "\"_meta\":{\"goose\":{\"toolCall\":{\"extensionName\":\"host\",\"toolName\":\"echo\"}}}," ++ hi, .want = "echo" },
+        .{ .call = "\"_meta\":{\"kiro\":{\"serverName\":\"host\"}},\"rawInput\":{\"tool_id\":\"host::lookup\"}", .want = "lookup" },
+        // Codex's MCP call is kind execute, its arguments nested.
+        .{ .call = "\"title\":\"host: echo\",\"kind\":\"execute\",\"_meta\":{\"is_mcp_tool_call\":true},\"rawInput\":{\"server\":\"host\",\"tool\":\"echo\",\"arguments\":{\"text\":\"hi\"}}", .want = "echo" },
+        // The input and kind of the known call complete the request's.
+        .{ .call = "\"title\":\"echo\"", .want = "echo", .known = .{ .kind = .other, .input = .of("{\"text\":\"hi\"}") } },
+        .{ .call = "\"_meta\":{\"serverId\":\"host\",\"toolName\":\"echo\"}", .want = "echo", .known = .{ .input = .of("{\"text\":\"hi\"}") } },
+        .{ .call = hi, .want = "echo", .known = .{ .title = "host: echo" } },
+        // A title the request sends replaces the known one.
+        .{ .call = "\"title\":\"x\"," ++ hi, .known = .{ .title = "host: echo" } },
+        // Kinds of the agent's own actions never.
+        .{ .call = "\"title\":\"echo\",\"kind\":\"execute\"," ++ hi },
+        .{ .call = "\"title\":\"echo\",\"kind\":\"edit\"," ++ hi },
+        .{ .call = "\"title\":\"echo\",\"kind\":\"delete\"," ++ hi },
+        .{ .call = "\"title\":\"echo\",\"kind\":\"move\"," ++ hi },
+        .{ .call = "\"title\":\"echo\",\"kind\":\"think\"," ++ hi },
+        .{ .call = "\"title\":\"echo\",\"kind\":\"fetch\"," ++ hi },
+        .{ .call = "\"title\":\"echo\",\"kind\":\"switch_mode\"," ++ hi },
+        // A kind newer than this library.
+        .{ .call = "\"title\":\"echo\",\"kind\":\"browse\"," ++ hi },
+        .{ .call = "\"title\":\"echo\"," ++ hi, .known = .{ .kind = .think } },
+        .{ .call = "\"title\":\"host: echo\",\"kind\":\"edit\",\"_meta\":{\"is_mcp_tool_call\":true},\"rawInput\":{\"server\":\"host\",\"tool\":\"echo\",\"arguments\":{\"text\":\"hi\"}}" },
+        .{ .call = "\"title\":\"host: echo\",\"kind\":\"execute\",\"_meta\":{\"is_mcp_tool_call\":\"true\"},\"rawInput\":{\"server\":\"host\",\"tool\":\"echo\",\"arguments\":{\"text\":\"hi\"}}" },
+        // Only whole forms.
+        .{ .call = "\"title\":\"Run echo now\"," ++ hi },
+        .{ .call = "\"title\":\"echoes\"," ++ hi },
+        .{ .call = "\"title\":\"host: echo \"," ++ hi },
+        .{ .call = "\"title\":\"xhost__echo\"," ++ hi },
+        .{ .call = "\"name\":\"mcp__host__echo__x\"," ++ hi },
+        // Input that is not an object valid against the schema.
+        .{ .call = "\"title\":\"echo\",\"rawInput\":{\"text\":1}" },
+        .{ .call = "\"title\":\"echo\",\"rawInput\":{\"text\":\"hi\",\"more\":1}" },
+        .{ .call = "\"title\":\"echo\",\"rawInput\":[\"hi\"]" },
+        .{ .call = "\"title\":\"echo\"" },
+        .{ .call = "\"title\":\"strict\",\"rawInput\":{\"q\":\"x\"}" },
+        .{ .call = "\"title\":\"host: echo\",\"kind\":\"execute\",\"_meta\":{\"is_mcp_tool_call\":true},\"rawInput\":{\"server\":\"host\",\"tool\":\"echo\",\"arguments\":{\"text\":2}}" },
+        // Tools of another server.
+        .{ .call = "\"title\":\"other: echo\"," ++ hi },
+        .{ .call = "\"name\":\"mcp__other__echo\"," ++ hi },
+        .{ .call = "\"_meta\":{\"serverId\":\"other\",\"toolName\":\"echo\"}," ++ hi },
+        .{ .call = "\"_meta\":{\"goose\":{\"toolCall\":{\"extensionName\":\"other\",\"toolName\":\"echo\"}}}," ++ hi },
+        .{ .call = "\"_meta\":{\"kiro\":{\"serverName\":\"host\"}},\"rawInput\":{\"tool_id\":\"other::lookup\"}" },
+        .{ .call = "\"kind\":\"execute\",\"_meta\":{\"is_mcp_tool_call\":true},\"rawInput\":{\"server\":\"other\",\"tool\":\"echo\",\"arguments\":{\"text\":\"hi\"}}" },
+        // Forms naming two different tools.
+        .{ .call = "\"title\":\"echo\",\"name\":\"mcp__host__lookup\"," ++ hi },
+    };
+    for (cases, 0..) |c, i| for (test_agent.generations) |gen| {
+        errdefer std.debug.print("case {d}, generation {t}: {s}\n", .{ i, gen, c.call });
+        const params = switch (gen) {
+            .v1 => try std.fmt.allocPrint(a, "{{\"sessionId\":\"s1\",\"toolCall\":{{\"toolCallId\":\"t1\",{s}}},\"options\":[]}}", .{c.call}),
+            .v2 => try std.fmt.allocPrint(a, "{{\"sessionId\":\"s1\",\"title\":\"Allow?\",\"subject\":{{\"type\":\"tool_call\",\"toolCall\":{{\"toolCallId\":\"t1\",{s}}}}},\"options\":[]}}", .{c.call}),
+        };
+        const g: model.Generation = switch (gen) {
+            .v1 => .v1,
+            .v2 => .v2,
+        };
+        const view = agent.json.JsonView.parseBytes(a, params);
+        const request = try decode.permission(a, g, view, null);
+        const marked = host_tool.find(a, tools, request.subject.tool_call, host_tool.requestMeta(g, view), c.known);
+        try testing.expectEqualStrings(c.want, marked);
+    };
 }

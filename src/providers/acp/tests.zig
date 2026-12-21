@@ -140,7 +140,7 @@ test "a plan updates a plan item in place, which the turn's end completes" {
     }
 }
 
-test "usage reports the context and a USD cost" {
+test "usage reports the context, a USD cost, and the turn's tokens" {
     try skipOnWindows();
     for (test_agent.generations) |gen| {
         errdefer std.debug.print("generation {t}\n", .{gen});
@@ -154,6 +154,7 @@ test "usage reports the context and a USD cost" {
         try testing.expectEqual(@as(i64, 1200), usage.context_tokens);
         try testing.expectEqual(@as(i64, 200000), usage.context_window);
         try testing.expectEqual(@as(f64, 0.5), usage.cost_usd);
+        try testing.expectEqualDeep(types.Usage{ .input_tokens = 10, .output_tokens = 20, .reasoning_tokens = 5, .cache_read_tokens = 3, .cache_write_tokens = 2, .total_tokens = 40 }, result(events).usage);
     }
 }
 
@@ -190,7 +191,7 @@ test "mode and config option updates change the session info and keep the v1 mod
     }
 }
 
-test "unknown updates, notifications, and requests become native events" {
+test "unknown updates, notifications, and requests become native events, and elicitation/complete a notice" {
     try skipOnWindows();
     for (test_agent.generations) |gen| {
         errdefer std.debug.print("generation {t}\n", .{gen});
@@ -214,6 +215,11 @@ test "unknown updates, notifications, and requests become native events" {
         const request = find(events, .native_request, "").?.payload.native_request;
         try testing.expectEqualStrings("q1", request.id);
         try testing.expectEqualStrings("_vendor/ask", request.method);
+        var completions: usize = 0;
+        for (events) |ev| if (ev.kind() == .notice and std.mem.eql(u8, ev.payload.notice.code, types.notice_code.elicitation_complete)) {
+            completions += 1;
+        };
+        try testing.expectEqual(@as(usize, 2), completions);
     }
 }
 

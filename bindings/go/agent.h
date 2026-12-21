@@ -45,6 +45,13 @@ void agent_close(agent_connection *conn);
 /* Frees the connection, closing it first. No thread may use it afterwards. */
 void agent_destroy(agent_connection *conn);
 
+/* The host tool relay entry: call it first in main. When the environment
+ * variable AGENT_CLI_TOOLS is set, the process was started as a host tool
+ * relay: this runs the relay and returns its exit code, which the caller
+ * exits with. Otherwise it returns -1, after making the running executable
+ * the default relay of ACP sessions when make_default is not 0. */
+int agent_tool_relay_main(int make_default);
+
 /* The library version, such as "0.2.0". */
 const char *agent_version(void);
 

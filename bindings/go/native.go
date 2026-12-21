@@ -9,7 +9,7 @@ import (
 // cgo; native_purego.go loads the shared library at run time without cgo,
 // through internal/sharedlib.
 // Each provides connectionPointer, loadLibrary, and the agent* functions of
-// include/agent.h used below.
+// include/agent.h used below and in relay.go (agentToolRelayMain).
 
 // connection is the in-process JSON-RPC pipe of the native library.
 type connection struct {

@@ -200,10 +200,11 @@ pub fn capabilities(a: Allocator, base: types.Capabilities, ag: model.Agent, opt
     };
     c.delete_session = base.delete_session and caps.delete_session;
     c.login = base.login and hasAgentMethod(ag.auth_methods);
-    // v2 streams tool content and terminal output and reports work the
-    // agent starts itself; v1 streams only the client terminals it runs.
+    // v2 streams tool content and terminal output; v1 streams only the
+    // client terminals it runs. Both report turns the agent starts itself,
+    // v1 unless `disable_agent_turns`.
     c.tool_output_stream = base.tool_output_stream and (ag.generation == .v2 or opts.client_terminal);
-    c.background_turns = base.background_turns and ag.generation == .v2;
+    c.background_turns = base.background_turns and (ag.generation == .v2 or !opts.disable_agent_turns);
     return c;
 }
 
@@ -358,9 +359,12 @@ test "session capabilities narrow to the agent" {
         .mcp_servers = true,
         .resume_session = true,
         .read_history = true,
+        .background_turns = true,
         .call = true,
         .plans = true,
     }, v1);
+    const v1_no_agent_turns = try capabilities(a, base, .{ .generation = .v1 }, .{ .command = &.{"x"}, .disable_agent_turns = true }, &.{});
+    try std.testing.expect(!v1_no_agent_turns.background_turns);
 
     const v1_terminal = try capabilities(a, base, .{ .generation = .v1 }, .{ .command = &.{"x"}, .client_terminal = true }, &.{});
     try std.testing.expect(v1_terminal.tool_output_stream);

@@ -180,6 +180,9 @@ pub const ToolKind = enum {
     fetch,
     switch_mode,
     other,
+    /// A kind this library does not know; shown as `other`, but never a
+    /// host tool (`host_tool.zig`).
+    unknown,
 
     pub fn uniform(k: ToolKind) types.ToolKind {
         return switch (k) {
@@ -188,7 +191,7 @@ pub const ToolKind = enum {
             .search => .search,
             .execute => .shell,
             .fetch => .web,
-            .think, .switch_mode, .other => .other,
+            .think, .switch_mode, .other, .unknown => .other,
         };
     }
 };
@@ -315,7 +318,8 @@ pub const Update = union(enum) {
     notice: Notice,
     compaction: CompactionPatch,
     compaction_summary: struct { compaction_id: []const u8 = "", content: Content },
-    state: struct { state: State, stop: ?Stop = null },
+    /// `usage`: the turn's tokens an idle state may carry.
+    state: struct { state: State, stop: ?Stop = null, usage: ?types.Usage = null },
     replay_complete,
     /// An update without a uniform meaning (unknown, `_`-prefixed, or
     /// subagent updates), by its wire name.

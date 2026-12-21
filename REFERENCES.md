@@ -31,6 +31,11 @@ versions: a turn, an interrupt, and a history replay. The agent negotiated versi
 and version 2 in the v2 shape when asked for 2. Other agents (Gemini CLI, Copilot, Cursor, Goose, codex-acp) have not
 been run.
 
+Host tool forms (2026-12-21): through ACP version 1, `@agentclientprotocol/claude-agent-acp` 0.118.1,
+`@agentclientprotocol/codex-acp` 2.16.1, and Copilot CLI 1.0.129 each called a tool of a stdio MCP server named
+`host`; the titles, names, kinds, and `_meta` they used are the forms `PermissionRequest.host_tool` accepts. Only
+Copilot asked permission for it. Gemini CLI and OpenCode did not run (no API key; a local database error).
+
 Zig toolchain: 0.17.1 (minimum 0.17.0). Bindings: Go 1.26 (the `go.mod` directive; tested with Go 1.27.4), Rust
 1.99.1, Node 24.
 
@@ -42,6 +47,7 @@ Hand-check models: Claude `haiku`, the Codex account default at low effort, and 
 | --- | --- | --- |
 | [t3code](https://github.com/pingdotgg/t3code) | `main` at commit `d93ad270` (2026-12-11) | Claude, Codex, and Pi adapters and provider services; host-backend gaps (background work, continuation, sign-in, reconnect, rewind) |
 | [t3code](https://github.com/pingdotgg/t3code) | `main` at commit `8d445f54` (2026-12-14) | ACP client (`packages/effect-acp`): combined v1/v2 initialize, version detection by result shape, permission option choice, cancel timing |
+| [t3code](https://github.com/pingdotgg/t3code) | `main` at commit `3292698d` (2026-12-21) | ACP host tools (`acp-mcp-bridge`, HTTP MCP, per-agent tool-call forms), usage, stderr redaction, `thinking` effort, terminal caps, legacy elicitation names, agent-started turns, cancel resend |
 | [paseo](https://github.com/getpaseo/paseo) | `main` at commit `7467476a` (2026-12-11) | Claude, Codex, and Pi providers; host-backend gaps |
 | [paseo](https://github.com/getpaseo/paseo) | `main` at commit `a0e1cfce` (2026-12-14) | ACP agents through `@agentclientprotocol/sdk` 0.17.1 (v1): resume and replay, MCP transport filtering, interrupt |
 | [claude-agent-sdk-typescript](https://github.com/anthropics/claude-agent-sdk-typescript) | 0.3.341 (bundles Claude Code 2.1.341) | Every option, `Query` method, control request, and message type; `forkSession` ported offline and tested against the SDK's own output |

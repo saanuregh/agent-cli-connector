@@ -58,6 +58,8 @@ pub const capabilities: types.Capabilities = .{
     .permission_prompt = true,
     .elicitation = true,
     .mcp_servers = true,
+    // Each session clears it without a relay command (launch.zig).
+    .host_tools = true,
     .resume_session = true,
     .system_prompt = true,
     .plans = true,

@@ -37,6 +37,10 @@ unsafe extern "C" {
     pub fn agent_close(conn: *mut agent_connection);
     /// Frees the connection, closing it first. No thread may use it afterwards.
     pub fn agent_destroy(conn: *mut agent_connection);
+    /// The host tool relay entry: with `AGENT_CLI_TOOLS` set, runs the relay and returns its
+    /// exit code. Otherwise returns -1, after making the running executable the default relay
+    /// of ACP sessions when `make_default` is not 0.
+    pub fn agent_tool_relay_main(make_default: c_int) -> c_int;
     /// The library version, such as "0.2.0".
     pub fn agent_version() -> *const c_char;
 }

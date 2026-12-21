@@ -120,7 +120,32 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run all tests");
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = c_api })).step);
-    const core_tests = b.addRunArtifact(b.addTest(.{ .root_module = agent }));
+
+    // The core and provider tests run on their own copy of the modules,
+    // which also imports `build_options`: test-only values, such as the path
+    // of a relay executable for tests that spawn one. The libraries and
+    // agentd do not depend on them.
+    const tool_relay_helper = b.addExecutable(.{
+        .name = "tool-relay-helper",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/tool_relay_main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "agent", .module = agent }},
+        }),
+    });
+    const test_options = b.addOptions();
+    test_options.addOptionPath("tool_relay_path", tool_relay_helper.getEmittedBin());
+    const build_options = test_options.createModule();
+    const test_agent = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "build_options", .module = build_options }},
+    });
+    const core_tests = b.addRunArtifact(b.addTest(.{ .root_module = test_agent }));
     test_step.dependOn(&core_tests.step);
 
     // Each provider is its own module, importing the core as "agent", so a
@@ -136,7 +161,19 @@ pub fn build(b: *std.Build) void {
         const on = std.mem.indexOf(u8, enabled, name) != null;
         agent.addImport(name, if (on) mod else no_provider);
 
-        const run = b.addRunArtifact(b.addTest(.{ .root_module = mod }));
+        const test_mod = b.createModule(.{
+            .root_source_file = b.path("src/providers/" ++ name ++ "/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "agent", .module = test_agent },
+                .{ .name = "build_options", .module = build_options },
+            },
+        });
+        test_agent.addImport(name, if (on) test_mod else no_provider);
+
+        const run = b.addRunArtifact(b.addTest(.{ .root_module = test_mod }));
         // The live tests read <PROVIDER>_LIVE at run time, which the build
         // cache does not see; without this a cached offline run is reused.
         // The configuration cache does not track environment variables
@@ -158,8 +195,8 @@ pub fn build(b: *std.Build) void {
 /// libc and libm functions it defines (memcpy, strlen, sin, ...). Exported, they
 /// would replace the system C library's for every C object in a Go program
 /// that links the library. Only agent_*, the compiler's `__` helpers, and the
-/// rounding functions the library calls (round and trunc, their l variants on
-/// aarch64 Linux, and their f128 variants) stay global; the system libm is not linked by cgo. Needs llvm-objcopy 20
+/// rounding functions the library calls (round, trunc and floor, their l
+/// variants on aarch64 Linux, and their f128 variants) stay global; the system libm is not linked by cgo. Needs llvm-objcopy 20
 /// or later (older ones refuse Mach-O), as `zig objcopy` cannot localize
 /// symbols. llvm-objcopy cannot for COFF either,
 /// so a Windows library is returned unchanged.
@@ -178,7 +215,7 @@ fn localizeLibcSymbols(b: *std.Build, static_lib: std.Build.LazyPath, target: st
     const objcopy = std.Build.Step.Run.create(b, "llvm-objcopy");
     objcopy.addFileArg(llvm_objcopy);
     objcopy.addArg("--wildcard");
-    for ([_][]const u8{ "agent_*", "__*", "round", "roundl", "roundf128", "trunc", "truncl", "truncf128" }) |kept| {
+    for ([_][]const u8{ "agent_*", "__*", "round", "roundl", "roundf128", "trunc", "truncl", "truncf128", "floor", "floorl", "floorf128" }) |kept| {
         objcopy.addArg(b.fmt("--localize-symbol=!{s}{s}", .{ prefix, kept }));
     }
     objcopy.addArg("--localize-symbol=*");

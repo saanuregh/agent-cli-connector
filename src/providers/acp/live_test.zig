@@ -4,7 +4,8 @@
 //! array, and ACP_PROTOCOL is the highest protocol version to request (the
 //! library default when unset); run with
 //! `ACP_LIVE=1 ACP_COMMAND='["npx","-y","@agentclientprotocol/claude-agent-acp@0.117.1"]' ACP_PROTOCOL=2 zig build test-acp -Dproviders=acp --summary all`.
-//! ACP_MODEL sets the session's model option.
+//! ACP_MODEL sets the session's model option. The host tools check runs
+//! the test relay helper, or HTTP with ACP_TOOL_TRANSPORT=http.
 const std = @import("std");
 const agent = @import("agent");
 const acp = @import("root.zig");
@@ -82,6 +83,58 @@ fn checkHistory(c: *Ctx, name: []const u8) !void {
     c.r.expect(assistant > 0, name, "{d} items, {d} assistant messages", .{ items.len, assistant });
 }
 
+/// The live host tool: answers a fixed value the model cannot guess, and
+/// counts its calls.
+const LookupTool = struct {
+    calls: std.atomic.Value(u32) = .init(0),
+
+    const value = "zebra-4711";
+
+    fn handler(t: *LookupTool) types.ToolHandler {
+        return .{ .context = t, .call = call };
+    }
+
+    fn call(context: ?*anyopaque, arena: std.mem.Allocator, _: types.ToolCallRequest) types.ToolResult {
+        const t: *LookupTool = @ptrCast(@alignCast(context.?));
+        _ = t.calls.fetchAdd(1, .monotonic);
+        return types.ToolResult.text(arena, value) catch .out_of_memory;
+    }
+};
+
+const lookup_tools: []const types.ToolDef = &.{.{
+    .name = "lookup_value",
+    .description = "Returns the secret value stored under a key.",
+    .input_schema = .of("{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"}},\"required\":[\"key\"]}"),
+}};
+
+/// A session with one host tool: the agent calls it through the relay (or
+/// HTTP), the handler answers, and the answer reaches the reply. Every
+/// permission request is allowed, and its `host_tool` printed.
+fn checkHostTools(c: *Ctx, name: []const u8, provider: agent.Provider) !void {
+    var tool: LookupTool = .{};
+    const session = try provider.start(.{
+        .config = .{ .cwd = check_dir, .model = std.testing.environ.getPosix("ACP_MODEL") orelse "", .tools = lookup_tools },
+        .tool_handler = tool.handler(),
+    }, &c.diag);
+    defer session.deinit();
+    const caps = (try session.state(c.a)).capabilities;
+    if (!caps.host_tools) return c.r.expect(false, name, "capabilities.host_tools is false", .{});
+    var turn = try session.send(.{ .text = "Call the lookup_value tool of the host MCP server with key \"alpha\", then reply with exactly the value it returned." }, &c.diag);
+    while (turn.nextEvent(turn_timeout)) |owned| {
+        defer owned.destroy();
+        switch (owned.event.payload) {
+            .permission_request => |req| {
+                c.r.observed(name, "permission title \"{s}\" tool_name \"{s}\" host_tool \"{s}\"", .{ req.title, req.tool_name, req.host_tool });
+                try session.respond(req.id, .{ .permission = .{ .decision = .allow } }, &c.diag);
+            },
+            else => {},
+        }
+    } else |_| {}
+    const result = try turn.wait(c.a, turn_timeout, &c.diag);
+    const calls = tool.calls.load(.monotonic);
+    c.r.expect(calls > 0 and std.mem.indexOf(u8, result.text, LookupTool.value) != null, name, "{d} calls, status {t}, text \"{s}\"", .{ calls, result.status, result.text });
+}
+
 fn checkListSessions(c: *Ctx, name: []const u8) !void {
     const sessions = c.provider.listSessions(c.a, .{ .cwd = check_dir }, &c.diag) catch |e| {
         if (e == error.Unsupported) return c.r.skip(name, "the agent does not list sessions", .{});
@@ -133,6 +186,18 @@ test "live acp checks" {
     c.step("a turn completes with text", checkTurn);
     c.step("interrupt ends the turn interrupted", checkInterrupt);
     c.step("readHistory replays the session", checkHistory);
+
+    const http = std.mem.eql(u8, std.testing.environ.getPosix("ACP_TOOL_TRANSPORT") orelse "", "http");
+    const tools_provider = try acp.create(env, .{
+        .command = command,
+        .max_protocol_version = protocol,
+        .tool_relay = &.{@import("build_options").tool_relay_path},
+        .tool_transport = if (http) .http else .stdio,
+    });
+    defer tools_provider.deinit();
+    c.diag = .{};
+    checkHostTools(&c, if (http) "a host tool call over http reaches the handler" else "a host tool call through the relay reaches the handler", tools_provider) catch |e|
+        c.r.expect(false, "host tools", "{t} {s}", .{ e, agent.Diagnostics.of(&c.diag, e).message });
     std.debug.print("acp live checks: {d} failed\n", .{c.r.failed});
     try std.testing.expectEqual(@as(u32, 0), c.r.failed);
 }

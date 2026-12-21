@@ -30,6 +30,7 @@ interface NativeLibrary {
   free: KoffiFunction;
   close: KoffiFunction;
   destroy: KoffiFunction;
+  toolRelayMain: KoffiFunction;
 }
 
 const loaded = new Map<string, NativeLibrary>();
@@ -87,9 +88,32 @@ function loadLibrary(path: string): NativeLibrary {
     free: handle.func("void agent_free(void *msg)"),
     close: handle.func("void agent_close(void *conn)"),
     destroy: handle.func("void agent_destroy(void *conn)"),
+    toolRelayMain: handle.func("int agent_tool_relay_main(int make_default)"),
   };
   loaded.set(path, lib);
   return lib;
+}
+
+/**
+ * Runs the host tool relay and exits when an ACP agent started this process as one (`AGENT_CLI_TOOLS`
+ * is set); otherwise returns. Call it first in a program whose own executable is a host's ACP `tool_relay`,
+ * such as a single-executable build of a Node host. Node itself cannot be a relay, so this never makes the
+ * running executable the default relay: a TypeScript host using ACP host tools sets the provider option
+ * `tool_relay`, for example to agentd (`[defaultAgentdPath()]`), which relays for any host.
+ * A relay that cannot load the library prints the error and exits with code 1; otherwise a load error is
+ * left to `NativeTransport`.
+ */
+export function runToolRelayIfAsked(libraryPath = defaultLibraryPath()): void {
+  if (!process.env.AGENT_CLI_TOOLS) return;
+  let lib: NativeLibrary;
+  try {
+    lib = loadLibrary(libraryPath);
+  } catch (err) {
+    process.stderr.write(`agent-cli-connector tool relay: cannot load the library: ${err instanceof Error ? err.message : String(err)}\n`);
+    process.exit(1);
+  }
+  const code: number = lib.toolRelayMain(0);
+  if (code >= 0) process.exit(code);
 }
 
 /** The library loaded in process through koffi. `agent_recv_batch` runs on koffi's worker threads. */

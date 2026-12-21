@@ -925,6 +925,7 @@ export interface PermissionRequest {
   kind: PermissionKind;
   tool_name?: string;
   tool_call_id?: string;
+  host_tool?: string;
   input?: unknown;
   title?: string;
   description?: string;
@@ -1332,7 +1333,15 @@ export interface AcpOptions {
   client_fs?: boolean;
   client_terminal?: boolean;
   extra_client_capabilities?: unknown;
+  tool_relay?: string[];
+  /** Default: "stdio". */
+  tool_transport?: AcpToolTransport;
+  disable_agent_turns?: boolean;
+  agent_turn_quiet_ms?: number;
+  turn_idle_timeout_ms?: number;
 }
+
+export type AcpToolTransport = "stdio" | "http";
 
 export interface AcpSessionOptions {
   extra_session_params?: unknown;

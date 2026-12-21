@@ -129,6 +129,7 @@ pub fn update(a: Allocator, gen: model.Generation, params: JsonView, diag: ?*Dia
         .state_update => .{ .state = .{
             .state = std.meta.stringToEnum(model.State, u.str("state")) orelse .other,
             .stop = try stop(a, u),
+            .usage = turnUsage(u.get("usage")),
         } },
         .replay_complete => .replay_complete,
     };
@@ -188,6 +189,16 @@ fn enumPatch(comptime E: type, gen: model.Generation, obj: JsonView, key: []cons
         .keep => .keep,
         .clear => .clear,
         .value => |v| .{ .set = std.meta.stringToEnum(E, v.string()) orelse .other },
+    };
+}
+
+/// Unknown kinds read as `unknown`, not `other`, so the `host_tool` mark,
+/// which accepts `other`, fails closed on them.
+fn toolKindPatch(gen: model.Generation, obj: JsonView) Patch(model.ToolKind) {
+    return switch (field(gen, obj, "kind")) {
+        .keep => .keep,
+        .clear => .clear,
+        .value => |v| .{ .set = std.meta.stringToEnum(model.ToolKind, v.string()) orelse .unknown },
     };
 }
 
@@ -257,7 +268,7 @@ fn toolCall(a: Allocator, gen: model.Generation, u: JsonView, create: bool, what
         .create = create,
         .name = stringPatch(gen, u, "name"),
         .title = stringPatch(gen, u, "title"),
-        .kind = enumPatch(model.ToolKind, gen, u, "kind"),
+        .kind = toolKindPatch(gen, u),
         .status = enumPatch(model.ToolStatus, gen, u, "status"),
         .content = switch (field(gen, u, "content")) {
             .keep => .keep,
@@ -449,13 +460,29 @@ pub const PromptResult = struct {
     stop: ?model.Stop = null,
     /// v2: the ID of the user message the prompt became.
     message_id: []const u8 = "",
+    /// v1: the turn's tokens, when sent.
+    usage: ?types.Usage = null,
 };
 
 /// A session/prompt result.
 pub fn promptResult(a: Allocator, gen: model.Generation, result: JsonView) Allocator.Error!PromptResult {
     return switch (gen) {
-        .v1 => .{ .stop = try stop(a, result) },
+        .v1 => .{ .stop = try stop(a, result), .usage = turnUsage(result.get("usage")) },
         .v2 => .{ .message_id = result.str("messageId") },
+    };
+}
+
+/// A turn's token counts (v1 prompt result, v2 idle `state_update`), or
+/// null when absent.
+fn turnUsage(u: JsonView) ?types.Usage {
+    if (u.isNull()) return null;
+    return .{
+        .input_tokens = u.int("inputTokens"),
+        .output_tokens = u.int("outputTokens"),
+        .cache_read_tokens = u.int("cachedReadTokens"),
+        .cache_write_tokens = u.int("cachedWriteTokens"),
+        .reasoning_tokens = u.int("thoughtTokens"),
+        .total_tokens = u.int("totalTokens"),
     };
 }
 

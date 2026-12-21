@@ -96,6 +96,9 @@ pub const error_code = struct {
     pub const resume_drops_turn_rejected = "resume_drops_turn_rejected";
     pub const root_bypass_refused = "root_bypass_refused";
     pub const thread_in_use = "thread_in_use";
+    /// ACP: the agent sent nothing for `turn_idle_timeout_ms` and ignored
+    /// the session/cancel that followed.
+    pub const turn_idle_timeout = "turn_idle_timeout";
     pub const usage_limit = "usage_limit";
 };
 
@@ -913,6 +916,9 @@ pub const PermissionRequest = struct {
     kind: PermissionKind = .tool,
     tool_name: []const u8 = "",
     tool_call_id: []const u8 = "",
+    /// The host tool of this session (`Config.tools`) the request is for;
+    /// empty when it is not one, or not recognized as one.
+    host_tool: []const u8 = "",
     input: ?RawJson = null,
     title: []const u8 = "",
     description: []const u8 = "",

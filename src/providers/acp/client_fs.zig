@@ -27,7 +27,8 @@ pub const internal_error = -32603;
 
 pub const Method = enum { @"fs/read_text_file", @"fs/write_text_file" };
 
-/// A JSON-RPC error answer. `denied` marks a path outside the root set.
+/// A JSON-RPC error answer. `denied` marks a refusal the host sees as a
+/// `permission_denied` notice, such as a path outside the root set.
 pub const Failure = struct {
     code: i64,
     message: []const u8,

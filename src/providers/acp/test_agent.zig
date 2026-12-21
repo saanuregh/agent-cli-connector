@@ -14,14 +14,15 @@ const acp_options = @import("options.zig");
 /// sends the v2 prompt result and `running` (nothing in v1), `finish`
 /// ends the turn the generation's way, `chunk` adds the v2 message ID,
 /// and `tool` creates a tool call. A prompt's first word picks the turn:
-/// say, think, tool, plan, usage, mode, ext, fail, auth, or anything else
+/// say, think, tool, plan, usage (with the turn's tokens), mode, ext (with
+/// both elicitation/complete names), fail, auth, or anything else
 /// for an empty turn. Version 1 offers session/load and no session/resume,
 /// so resuming replays the history: an old question, then the updates of
 /// a say turn and a tool turn. A version 2 session/resume replays the same
 /// history when asked to, ending it with replay_complete.
 ///
 /// Files in its directory change what it offers: no_delete drops
-/// session/delete, options adds session/options, auth adds the sign-in
+/// session/delete, no_http drops HTTP MCP servers, options adds session/options, auth adds the sign-in
 /// methods oauth (type agent) and term (type terminal) and auth/status
 /// (answering the state in auth_state, default authenticated), loop_cursor
 /// makes session/list repeat its second page cursor, busy_on_set makes
@@ -33,19 +34,42 @@ const acp_options = @import("options.zig");
 ///
 /// Turns that wait for the client send their request with ID `r<turn>`:
 /// ask (permission for command c1 with every option kind), askallow (only
-/// allow options), askedit (permission for an edit with a diff), stuck
+/// allow options), askedit (permission for an edit with a diff), askhost
+/// (permission for the host tool `echo` with arguments {"text":"hi"}: v1
+/// names it by its title, v2 by `_meta.claudeCode.toolName`, the input
+/// and kind coming from the earlier update), stuck
 /// (like ask, but ignores answers and session/cancel), withdraw (like ask,
 /// then withdraws it with $/cancel_request), elicit and elicurl (a form
-/// and a URL elicitation), and xping (the extension request _x/ping). An
+/// and a URL elicitation), elicitold and elicitnext (elicit under the older
+/// names session/elicitation and _session/elicitation), and xping (the extension request _x/ping). An
 /// answer ends the turn, except a `cancelled` outcome, after which the
 /// turn waits for session/cancel. session/cancel ends a waiting turn
 /// `cancelled`, leaving its tool call open; version 2 first withdraws
-/// the request with $/cancel_request.
+/// the request with $/cancel_request. silent waits for session/cancel
+/// without a request; deaf too, but answers the first session/cancel with
+/// the chunk "still" and ends only on the second; mute ignores every
+/// session/cancel.
+///
+/// Turns that go on after their end: after sends the chunks "late" and
+/// " news", aftermode a mode and a usage update, and afterstray a
+/// tool_call_update of the unknown call zz. afterdeaf sends "late", then
+/// answers the next session/cancel with the chunk "still".
 ///
 /// The turn `client` sends the lines of client.jsonl as they are, such as
 /// fs/* and terminal/* requests, and ends when request `r<turn>` in it or
 /// in a then_f<n>.jsonl is answered (at once when there is none). An answer to a request `f<n>` sends
 /// the lines of then_f<n>.jsonl, so a request can wait for an earlier one.
+///
+/// Host tools: session/new, session/load, and session/resume append their
+/// `mcpServers` param (the rest of the line from it) to servers.log. When
+/// it holds a stdio server named `host` with AGENT_CLI_TOOLS and
+/// AGENT_CLI_TOOLS_TOKEN in its env, the fake runs that server's command
+/// (without its args) as the relay, its standard input and output on the
+/// named pipes relay.in and relay.out and its standard error in relay.err,
+/// and writes its pid to relay.pid. The turn `hosttool` sends the relay
+/// MCP initialize, notifications/initialized, tools/list, and tools/call
+/// (tool `echo`, arguments {"text":"hi"}), one at a time, appends each
+/// answer line to mcp.log, and ends the turn.
 const script =
     \\#!/bin/sh
     \\dir=$(dirname "$0")
@@ -61,7 +85,7 @@ const script =
     \\fail() { say '{"jsonrpc":"2.0","id":'"$id"',"error":{"code":'"$1"',"message":"'"$2"'"}}'; }
     \\up() { say '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"'"$sid"'","update":'"$1"'}}'; }
     \\begin() { if [ $g = 2 ]; then reply '{"messageId":"u'"$turn"'"}'; up '{"sessionUpdate":"state_update","state":"running"}'; fi; }
-    \\finish() { if [ $g = 1 ]; then reply '{"stopReason":"'"$1"'"}'; else up '{"sessionUpdate":"state_update","state":"idle","stopReason":"'"$1"'"}'; fi; }
+    \\finish() { if [ $g = 1 ]; then reply '{"stopReason":"'"$1"'"'"$2"'}'; else up '{"sessionUpdate":"state_update","state":"idle","stopReason":"'"$1"'"'"$2"'}'; fi; }
     \\chunk() { if [ $g = 1 ]; then up '{"sessionUpdate":"'"$1"'","content":{"type":"text","text":"'"$2"'"}}'; else up '{"sessionUpdate":"'"$1"'","messageId":"'"$3"'","content":{"type":"text","text":"'"$2"'"}}'; fi; }
     \\tool() { if [ $g = 1 ]; then up '{"sessionUpdate":"tool_call",'"$1"'}'; else up '{"sessionUpdate":"tool_call_update",'"$1"'}'; fi; }
     \\opts() {
@@ -88,6 +112,14 @@ const script =
     \\  else p='"title":"Run ls","subject":{"type":"command","command":"ls -la","cwd":"/w","toolCallId":"c1"}'; fi
     \\  say '{"jsonrpc":"2.0","id":"r'"$turn"'","method":"session/request_permission","params":{"sessionId":"'"$sid"'",'"$p"',"options":'"$1"'}}'
     \\}
+    \\askhost() {
+    \\  pid=$id; pend=ask; tc=c3
+    \\  begin
+    \\  tool '"toolCallId":"c3","title":"Echo text","kind":"other","status":"pending","rawInput":{"text":"hi"}'
+    \\  if [ $g = 1 ]; then p='"toolCall":{"toolCallId":"c3","title":"echo","kind":"other","rawInput":{"text":"hi"}}'
+    \\  else p='"title":"Allow echo?","subject":{"type":"tool_call","toolCall":{"toolCallId":"c3","_meta":{"claudeCode":{"toolName":"mcp__host__echo"}}}}'; fi
+    \\  say '{"jsonrpc":"2.0","id":"r'"$turn"'","method":"session/request_permission","params":{"sessionId":"'"$sid"'",'"$p"',"options":'"$all"'}}'
+    \\}
     \\askedit() {
     \\  pid=$id; pend=ask; tc=
     \\  begin
@@ -106,6 +138,31 @@ const script =
     \\  chunk agent_message_chunk "hi" m1; chunk agent_message_chunk " there" m1
     \\  edits
     \\}
+    \\relay=
+    \\relay_start() {
+    \\  s=$(printf '%s' "$l" | sed -n 's/.*"mcpServers":\(.*\)/\1/p')
+    \\  printf '%s\n' "$s" >> "$dir/servers.log"
+    \\  cmd=$(printf '%s' "$s" | sed -n 's/.*"name":"host","command":"\([^"]*\)".*/\1/p')
+    \\  addr=$(printf '%s' "$s" | sed -n 's/.*{"name":"AGENT_CLI_TOOLS","value":"\([^"]*\)"}.*/\1/p')
+    \\  tok=$(printf '%s' "$s" | sed -n 's/.*{"name":"AGENT_CLI_TOOLS_TOKEN","value":"\([^"]*\)"}.*/\1/p')
+    \\  [ -n "$cmd" ] && [ -n "$addr" ] && [ -n "$tok" ] || return 0
+    \\  rm -f "$dir/relay.in" "$dir/relay.out"
+    \\  mkfifo "$dir/relay.in" "$dir/relay.out"
+    \\  AGENT_CLI_TOOLS=$addr AGENT_CLI_TOOLS_TOKEN=$tok "$cmd" < "$dir/relay.in" > "$dir/relay.out" 2>> "$dir/relay.err" &
+    \\  printf '%s\n' $! > "$dir/relay.pid"
+    \\  exec 3> "$dir/relay.in" 4< "$dir/relay.out"
+    \\  relay=1
+    \\}
+    \\hosttool() {
+    \\  [ -n "$relay" ] || return 0
+    \\  for m in '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"fake","version":"1"}}}' \
+    \\    '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+    \\    '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+    \\    '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hi"}}}'; do
+    \\    printf '%s\n' "$m" >&3
+    \\    case "$m" in *'"id":'*) IFS= read -r ans <&4 && printf '%s\n' "$ans" >> "$dir/mcp.log";; esac
+    \\  done
+    \\}
     \\withdraw() { say '{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":"r'"$turn"'"}}'; }
     \\answered() {
     \\  [ -z "$pid" ] && return
@@ -118,8 +175,10 @@ const script =
     \\  id=$pid; finish end_turn; pid=; pend=
     \\}
     \\cancelled() {
+    \\  if [ "$pend" = afterdeaf ]; then pend=; chunk agent_message_chunk "still" "x$turn"; return; fi
     \\  [ -z "$pid" ] && return
     \\  [ "$pend" = stuck ] && return
+    \\  if [ "$pend" = deaf ] && [ -z "$heard" ]; then heard=1; chunk agent_message_chunk "still" "m$turn"; return; fi
     \\  [ $g = 2 ] && withdraw
     \\  id=$pid; finish cancelled; pid=; pend=
     \\}
@@ -143,6 +202,7 @@ const script =
     \\      if [ $g = 2 ] && [ "$want" -lt 2 ]; then fail -32022 "Unsupported protocol version"; continue; fi
     \\      del='"delete":{},'; [ -e "$dir/no_delete" ] && del=
     \\      [ -e "$dir/options" ] && del="$del"'"options":{},'
+    \\      http1='"http":true'; http2=',"http":{}'; [ -e "$dir/no_http" ] && http1= && http2=
     \\      methods='[]'; auth=
     \\      if [ -e "$dir/auth" ]; then
     \\        methods='[{"id":"oauth","name":"Sign in"},{"id":"term","name":"Terminal","type":"terminal","args":["login"]}]'
@@ -151,14 +211,14 @@ const script =
     \\      fi
     \\      if [ $g = 1 ]; then
     \\        v=1; [ "$kind" = odd ] && v=2
-    \\        reply '{"protocolVersion":'"$v"',"agentInfo":{"name":"fake","version":"1.0"},"agentCapabilities":{'"$auth"'"loadSession":true,"promptCapabilities":{"image":true},"mcpCapabilities":{"http":true},"sessionCapabilities":{'"$del"'"list":{},"close":{},"title":{}}},"authMethods":'"$methods"'}'
+    \\        reply '{"protocolVersion":'"$v"',"agentInfo":{"name":"fake","version":"1.0"},"agentCapabilities":{'"$auth"'"loadSession":true,"promptCapabilities":{"image":true},"mcpCapabilities":{'"$http1"'},"sessionCapabilities":{'"$del"'"list":{},"close":{},"title":{}}},"authMethods":'"$methods"'}'
     \\      else
-    \\        reply '{"protocolVersion":2,"info":{"name":"fake","version":"2.0"},"capabilities":{'"$auth"'"session":{'"$del"'"prompt":{"image":{}},"mcp":{"stdio":{},"http":{}},"title":{}}},"authMethods":'"$methods"'}'
+    \\        reply '{"protocolVersion":2,"info":{"name":"fake","version":"2.0"},"capabilities":{'"$auth"'"session":{'"$del"'"prompt":{"image":{}},"mcp":{"stdio":{}'"$http2"'},"title":{}}},"authMethods":'"$methods"'}'
     \\      fi;;
-    \\    session/new) sid=s1; setup s1;;
-    \\    session/load) sid=$(field sessionId); history; setup;;
+    \\    session/new) sid=s1; relay_start; setup s1;;
+    \\    session/load) sid=$(field sessionId); relay_start; history; setup;;
     \\    session/resume)
-    \\      sid=$(field sessionId)
+    \\      sid=$(field sessionId); relay_start
     \\      case "$l" in *'"replayFrom"'*) history; up '{"sessionUpdate":"replay_complete"}';; esac
     \\      setup;;
     \\    session/options) reply '{"configOptions":'"$(opts)"'}';;
@@ -192,7 +252,7 @@ const script =
     \\          e='"entries":[{"content":"read","priority":"high","status":"completed"},{"content":"write","priority":"low","status":"in_progress"}]'
     \\          if [ $g = 1 ]; then up '{"sessionUpdate":"plan",'"$e"'}'; else up '{"sessionUpdate":"plan_update","plan":{"type":"items","planId":"p1",'"$e"'}}'; fi
     \\          finish end_turn;;
-    \\        usage) begin; up '{"sessionUpdate":"usage_update","used":1200,"size":200000,"cost":{"amount":0.5,"currency":"USD"}}'; finish end_turn;;
+    \\        usage) begin; up '{"sessionUpdate":"usage_update","used":1200,"size":200000,"cost":{"amount":0.5,"currency":"USD"}}'; finish end_turn ',"usage":{"inputTokens":10,"outputTokens":20,"thoughtTokens":5,"cachedReadTokens":3,"cachedWriteTokens":2,"totalTokens":40}';;
     \\        mode)
     \\          begin; mode=code; model=smart
     \\          [ $g = 1 ] && up '{"sessionUpdate":"current_mode_update","currentModeId":"code"}'
@@ -203,6 +263,8 @@ const script =
     \\          up '{"sessionUpdate":"_vendor_thing","x":1}'
     \\          say '{"jsonrpc":"2.0","method":"_vendor/ping","params":{"n":1}}'
     \\          say '{"jsonrpc":"2.0","id":"q1","method":"_vendor/ask","params":{}}'
+    \\          say '{"jsonrpc":"2.0","method":"elicitation/complete","params":{"elicitationId":"e1"}}'
+    \\          say '{"jsonrpc":"2.0","method":"session/elicitation/complete","params":{"elicitationId":"e2"}}'
     \\          finish end_turn;;
     \\        fail)
     \\          if [ $g = 1 ]; then fail -32603 "model crashed"
@@ -211,11 +273,13 @@ const script =
     \\        ask) ask "$all" ask;;
     \\        askallow) ask "$allow" ask;;
     \\        askedit) askedit;;
+    \\        askhost) askhost;;
     \\        stuck) ask "$all" stuck;;
     \\        withdraw) ask "$all" withdraw; withdraw;;
-    \\        elicit)
-    \\          pid=$id; pend=elicit; tc=; begin
-    \\          say '{"jsonrpc":"2.0","id":"r'"$turn"'","method":"elicitation/create","params":{"sessionId":"'"$sid"'","mode":"form","message":"Your name?","requestedSchema":{"type":"object","title":"Profile","properties":{"name":{"type":"string"}},"required":["name"]}}}';;
+    \\        elicit|elicitold|elicitnext)
+    \\          pid=$id; pend=elicit; tc=; begin; m=elicitation/create
+    \\          [ "$w" = elicitold ] && m=session/elicitation; [ "$w" = elicitnext ] && m=_session/elicitation
+    \\          say '{"jsonrpc":"2.0","id":"r'"$turn"'","method":"'"$m"'","params":{"sessionId":"'"$sid"'","mode":"form","message":"Your name?","requestedSchema":{"type":"object","title":"Profile","properties":{"name":{"type":"string"}},"required":["name"]}}}';;
     \\        elicurl)
     \\          pid=$id; pend=elicit; tc=; begin
     \\          say '{"jsonrpc":"2.0","id":"r'"$turn"'","method":"elicitation/create","params":{"sessionId":"'"$sid"'","mode":"url","message":"Sign in","elicitationId":"e1","url":"https://example.com/auth"}}';;
@@ -223,6 +287,14 @@ const script =
     \\          pid=$id; pend=client; tc=; begin
     \\          while IFS= read -r c; do say "$c"; done < "$dir/client.jsonl"
     \\          cat "$dir/client.jsonl" "$dir"/then_f*.jsonl 2>/dev/null | grep -q '"id":"r'"$turn"'"' || { finish end_turn; pid=; pend=; };;
+    \\        hosttool) begin; hosttool; finish end_turn;;
+    \\        silent) pid=$id; pend=silent; tc=; begin;;
+    \\        deaf) pid=$id; pend=deaf; tc=; heard=; begin;;
+    \\        mute) pid=$id; pend=stuck; tc=; begin;;
+    \\        after) finish end_turn; chunk agent_message_chunk "late" "x$turn"; chunk agent_message_chunk " news" "x$turn";;
+    \\        aftermode) finish end_turn; up '{"sessionUpdate":"current_mode_update","currentModeId":"code"}'; up '{"sessionUpdate":"usage_update","used":5,"size":100}';;
+    \\        afterdeaf) finish end_turn; pend=afterdeaf; chunk agent_message_chunk "late" "x$turn";;
+    \\        afterstray) finish end_turn; up '{"sessionUpdate":"tool_call_update","toolCallId":"zz","status":"completed"}';;
     \\        xping) pid=$id; pend=x; tc=; begin; say '{"jsonrpc":"2.0","id":"r'"$turn"'","method":"_x/ping","params":{"n":1}}';;
     \\        *) begin; finish end_turn;;
     \\      esac;;
