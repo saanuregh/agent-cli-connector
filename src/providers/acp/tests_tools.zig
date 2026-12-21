@@ -14,8 +14,12 @@ const Generation = test_agent.Generation;
 const expectContains = test_agent.expectContains;
 
 const skipOnWindows = test_agent.skipOnWindows;
-const relay_path = @import("build_options").tool_relay_path;
-const relay: []const []const u8 = &.{relay_path};
+
+/// The relay's command line: its absolute path, then `args`.
+fn relay(f: *Fixture, args: []const []const u8) ![]const []const u8 {
+    const a = f.arena.allocator();
+    return std.mem.concat(a, []const u8, &.{ &.{try test_agent.relayPath(f.env.io, a)}, args });
+}
 
 const echo_tools: []const types.ToolDef = &.{.{
     .name = "echo",
@@ -108,7 +112,7 @@ test "host tools reach the tool handler through the relay" {
         defer f.deinit();
         const a = f.arena.allocator();
         var recorder: Recorder = .{};
-        const provider = try providerFor(&f, gen, relay);
+        const provider = try providerFor(&f, gen, try relay(&f, &.{}));
         defer provider.deinit();
         const session = try provider.start(.{ .config = .{ .tools = echo_tools }, .tool_handler = recorder.handler() }, null);
         defer session.deinit();
@@ -152,7 +156,7 @@ test "a permission for a served host tool names it, and none without served tool
         var f: Fixture = try .init();
         defer f.deinit();
         var recorder: Recorder = .{};
-        const served = try providerFor(&f, gen, relay);
+        const served = try providerFor(&f, gen, try relay(&f, &.{}));
         defer served.deinit();
         const session = try served.start(.{ .config = .{ .tools = echo_tools }, .tool_handler = recorder.handler() }, null);
         defer session.deinit();
@@ -177,14 +181,15 @@ test "the host entry runs the relay with the listener's address and token, besid
         var configured: std.json.ArrayHashMap(types.McpServer) = .{};
         try configured.map.put(a, "files", .{ .command = "/bin/true" });
         var recorder: Recorder = .{};
-        const provider = try providerFor(&f, gen, &.{ relay_path, "--flag" });
+        const command = try relay(&f, &.{"--flag"});
+        const provider = try providerFor(&f, gen, command);
         defer provider.deinit();
         const session = try provider.start(.{ .config = .{ .tools = echo_tools, .mcp_servers = configured }, .tool_handler = recorder.handler() }, null);
         defer session.deinit();
         const line = (try servers(&f))[0];
         try expectContains(line, "\"name\":\"files\",\"command\":\"/bin/true\"");
         const tag = if (gen == .v2) "{\"type\":\"stdio\"," else "{";
-        try expectContains(line, try std.fmt.allocPrint(a, "{s}\"name\":\"host\",\"command\":\"{s}\",\"args\":[\"--flag\"],\"env\":[{{\"name\":\"AGENT_CLI_TOOLS\",\"value\":\"127.0.0.1:", .{ tag, relay_path }));
+        try expectContains(line, try std.fmt.allocPrint(a, "{s}\"name\":\"host\",\"command\":\"{s}\",\"args\":[\"--flag\"],\"env\":[{{\"name\":\"AGENT_CLI_TOOLS\",\"value\":\"127.0.0.1:", .{ tag, command[0] }));
         const token = try tokenIn(line);
         try testing.expectEqual(@as(usize, 64), token.len);
         for (token) |c| try testing.expect(std.ascii.isDigit(c) or (c >= 'a' and c <= 'f'));
@@ -228,7 +233,7 @@ test "without a relay, tools are ignored, or refused under strict, and the capab
         try expectContains(diag.info.?.message, "EnableToolRelay");
 
         // With a relay, the capability holds without tools, and no entry is sent.
-        const served = try providerFor(&f, gen, relay);
+        const served = try providerFor(&f, gen, try relay(&f, &.{}));
         defer served.deinit();
         const session = try served.start(.{}, null);
         defer session.deinit();
@@ -240,18 +245,19 @@ test "without a relay, tools are ignored, or refused under strict, and the capab
 
 test "the process default relay serves sessions without tool_relay" {
     try skipOnWindows();
-    const previous = agent.tool_relay.defaultCommand();
-    agent.tool_relay.setDefaultCommand(relay);
-    defer agent.tool_relay.setDefaultCommand(previous);
     var f: Fixture = try .init();
     defer f.deinit();
+    const command = try relay(&f, &.{});
+    const previous = agent.tool_relay.defaultCommand();
+    agent.tool_relay.setDefaultCommand(command);
+    defer agent.tool_relay.setDefaultCommand(previous);
     var recorder: Recorder = .{};
     const provider = try providerFor(&f, .v1, &.{});
     defer provider.deinit();
     const session = try provider.start(.{ .config = .{ .tools = echo_tools }, .tool_handler = recorder.handler() }, null);
     defer session.deinit();
     try testing.expect((try session.state(f.arena.allocator())).capabilities.host_tools);
-    try expectContains((try servers(&f))[0], "\"name\":\"host\",\"command\":\"" ++ relay_path ++ "\"");
+    try expectContains((try servers(&f))[0], try std.fmt.allocPrint(f.arena.allocator(), "\"name\":\"host\",\"command\":\"{s}\"", .{command[0]}));
 }
 
 test "needs_approval is reported ignored, or refused under strict" {
@@ -262,7 +268,7 @@ test "needs_approval is reported ignored, or refused under strict" {
         defer f.deinit();
         var recorder: Recorder = .{};
         const tools: []const types.ToolDef = &.{ echo_tools[0], .{ .name = "drop", .needs_approval = true } };
-        const provider = try providerFor(&f, gen, relay);
+        const provider = try providerFor(&f, gen, try relay(&f, &.{}));
         defer provider.deinit();
         {
             const session = try provider.start(.{ .config = .{ .tools = tools }, .tool_handler = recorder.handler() }, null);
@@ -281,7 +287,7 @@ test "a host MCP server named host clashes with the tools" {
     defer f.deinit();
     var configured: std.json.ArrayHashMap(types.McpServer) = .{};
     try configured.map.put(f.arena.allocator(), "host", .{ .command = "/bin/true" });
-    const provider = try providerFor(&f, .v1, relay);
+    const provider = try providerFor(&f, .v1, try relay(&f, &.{}));
     defer provider.deinit();
     var diag: agent.Diagnostics = .{};
     try testing.expectError(error.InvalidParams, provider.start(.{ .config = .{ .tools = echo_tools, .mcp_servers = configured } }, &diag));
@@ -313,7 +319,7 @@ test "closing the session or a failed start ends the relay" {
         var f: Fixture = try .init();
         defer f.deinit();
         var recorder: Recorder = .{};
-        const provider = try providerFor(&f, gen, relay);
+        const provider = try providerFor(&f, gen, try relay(&f, &.{}));
         defer provider.deinit();
         const session = try provider.start(.{ .config = .{ .tools = echo_tools }, .tool_handler = recorder.handler() }, null);
         const pid = try relayPid(&f);
@@ -336,7 +342,7 @@ test "a resumed session gets a new listener token" {
         var f: Fixture = try .init();
         defer f.deinit();
         var recorder: Recorder = .{};
-        const provider = try providerFor(&f, gen, relay);
+        const provider = try providerFor(&f, gen, try relay(&f, &.{}));
         defer provider.deinit();
         const first = try provider.start(.{ .config = .{ .tools = echo_tools }, .tool_handler = recorder.handler() }, null);
         first.deinit();
@@ -386,7 +392,7 @@ test "closing the session cancels a running host tool call, waits for it, and re
         var f: Fixture = try .init();
         defer f.deinit();
         var blocker: Blocker = .{};
-        const provider = try providerFor(&f, gen, relay);
+        const provider = try providerFor(&f, gen, try relay(&f, &.{}));
         defer provider.deinit();
         const session = try provider.start(.{ .config = .{ .tools = echo_tools }, .tool_handler = blocker.handler() }, null);
         _ = try session.send(.{ .text = "hosttool" }, null);
