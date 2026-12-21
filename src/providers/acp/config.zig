@@ -13,8 +13,15 @@ pub const Error = errors.Error;
 
 /// The first option of `category`.
 pub fn find(options: []const model.ConfigOption, category: model.Category) ?model.ConfigOption {
-    for (options) |o| if (std.mem.eql(u8, o.category, @tagName(category))) return o;
+    for (options) |o| if (isCategory(o, category)) return o;
     return null;
+}
+
+/// Whether `option` is of `category`. A select option of category
+/// `thinking` (Mistral Vibe) counts as `thought_level`.
+fn isCategory(option: model.ConfigOption, category: model.Category) bool {
+    if (std.mem.eql(u8, option.category, @tagName(category))) return true;
+    return category == .thought_level and option.kind == .select and std.mem.eql(u8, option.category, "thinking");
 }
 
 /// The values of the mode option: the session's permission modes.
@@ -96,6 +103,10 @@ const boolean_effort = [_]model.ConfigOption{
 const legacy_only = [_]model.ConfigOption{
     .{ .id = "model", .name = "Model", .category = "model", .current = "m1", .choices = &.{.{ .value = "m1" }}, .via = .legacy_model },
 };
+const thinking_select = [_]model.ConfigOption{
+    .{ .id = "think", .name = "Thinking", .category = "thinking", .kind = .boolean, .current = "false" },
+    .{ .id = "reasoning", .name = "Reasoning", .category = "thinking", .current = "low", .choices = &.{ .{ .value = "low" }, .{ .value = "max" } } },
+};
 const other_kind = [_]model.ConfigOption{
     .{ .id = "x", .name = "X", .category = "model", .kind = .other },
 };
@@ -123,6 +134,7 @@ test "setter requests by via and generation" {
         .{ .gen = .v1, .options = &boolean_effort, .category = .thought_level, .value = "true", .method = "session/set_config_option", .params = "{\"sessionId\":\"s1\",\"configId\":\"think\",\"type\":\"boolean\",\"value\":true}" },
         .{ .gen = .v2, .options = &boolean_effort, .category = .thought_level, .value = "false", .method = "session/set_config_option", .params = "{\"sessionId\":\"s1\",\"configId\":\"think\",\"type\":\"boolean\",\"value\":false}" },
         .{ .gen = .v2, .options = &boolean_effort, .category = .thought_level, .value = "high", .err = error.InvalidParams, .message = "true or false" },
+        .{ .gen = .v2, .options = &thinking_select, .category = .thought_level, .value = "max", .method = "session/set_config_option", .params = "{\"sessionId\":\"s1\",\"configId\":\"reasoning\",\"type\":\"id\",\"value\":\"max\"}" },
         .{ .gen = .v2, .options = &sample, .category = .model, .value = "huge", .err = error.Unsupported, .message = "model \"huge\" is not offered (fast, smart)" },
         .{ .gen = .v2, .options = &boolean_effort, .category = .mode, .value = "ask", .err = error.Unsupported, .message = "no mode option" },
         .{ .gen = .v2, .options = &.{}, .category = .model, .value = "a", .err = error.Unsupported, .message = "no model option" },

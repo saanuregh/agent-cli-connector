@@ -26,4 +26,6 @@ func agentClose(conn uintptr) { sharedlib.Close(conn) }
 
 func agentDestroy(conn uintptr) { sharedlib.Destroy(conn) }
 
+func agentToolRelayMain(makeDefault int32) int32 { return sharedlib.ToolRelayMain(makeDefault) }
+
 func agentVersion() string { return sharedlib.Version() }

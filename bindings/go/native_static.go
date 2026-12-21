@@ -32,4 +32,8 @@ func agentClose(conn connectionPointer) { C.agent_close(conn) }
 
 func agentDestroy(conn connectionPointer) { C.agent_destroy(conn) }
 
+func agentToolRelayMain(makeDefault int32) int32 {
+	return int32(C.agent_tool_relay_main(C.int(makeDefault)))
+}
+
 func agentVersion() string { return C.GoString(C.agent_version()) }

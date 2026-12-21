@@ -102,7 +102,7 @@ pub const TranslateState = struct {
         const a = next.allocator();
         var tools: std.ArrayList(Tool) = .empty;
         for (st.tools.items) |t| {
-            var copy: Tool = .{ .item = try kit.clone(types.Item, a, t.item), .named = t.named, .output_bounded = t.output_bounded };
+            var copy: Tool = .{ .item = try kit.clone(types.Item, a, t.item), .named = t.named, .acp_kind = t.acp_kind, .output_bounded = t.output_bounded };
             try copy.output.appendSlice(a, t.output.items);
             try copy.changes.appendSlice(a, try kit.clone([]const types.FileChange, a, t.changes.items));
             for (t.terminals.items) |shown| try copy.terminals.append(a, .{ .id = try a.dupe(u8, shown.id), .stream = shown.stream });
@@ -287,7 +287,16 @@ pub fn endTurn(a: Allocator, st: *TranslateState, status: types.TurnStatus) Allo
     return out.items;
 }
 
-/// Clears the text the last turn left, before a turn starts.
+/// Before a turn starts: completes an open message without a message ID,
+/// which the turn's own chunks without an ID would otherwise join. A
+/// message with an ID stays open, as its later chunks continue it.
+pub fn closeLooseMessage(a: Allocator, st: *TranslateState) Allocator.Error![]const Payload {
+    var out: std.ArrayList(Payload) = .empty;
+    if (st.message) |m| if (m.message_id.len == 0) try closeMessage(a, st, &out, null);
+    return out.items;
+}
+
+/// Clears the text the last turn left.
 pub fn beginTurn(st: *TranslateState) void {
     st.last_text = "";
 }
@@ -459,6 +468,24 @@ test "a turn that does not complete closes its open tools" {
             try std.testing.expectEqualStrings("Run", st.tools.items[0].item.tool.?.name);
         }
     }
+}
+
+test "a turn start closes only an open message without an ID" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var st: TranslateState = .init(std.testing.allocator, .v2);
+    defer st.deinit();
+    _ = try apply(a, &st, .{ .message_chunk = .{ .role = .agent, .content = .{ .text = "late" } } }, null);
+    const closed = try closeLooseMessage(a, &st);
+    try std.testing.expectEqualStrings("late", closed[0].item_completed.item.text);
+    // A chunk with an ID continues its message across the turn start.
+    _ = try apply(a, &st, .{ .message_chunk = .{ .role = .agent, .message_id = "m1", .content = .{ .text = "Hel" } } }, null);
+    try std.testing.expectEqual(@as(usize, 0), (try closeLooseMessage(a, &st)).len);
+    const more = try apply(a, &st, .{ .message_chunk = .{ .role = .agent, .message_id = "m1", .content = .{ .text = "lo" } } }, null);
+    for (more) |p| try std.testing.expect(p != .item_started);
+    const out = try endTurn(a, &st, .completed);
+    try std.testing.expectEqualStrings("Hello", out[0].item_completed.item.text);
 }
 
 test "a config option update keeps the v1 mode option" {

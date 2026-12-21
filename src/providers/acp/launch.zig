@@ -22,11 +22,15 @@ const translate = @import("translate.zig");
 const options = @import("options.zig");
 const client_fs = @import("client_fs.zig");
 const Connection = kit.process_rpc.Connection;
+const tool_relay = agent.tool_relay;
 const AcpSession = @import("session.zig").AcpSession;
 const provider_module = @import("provider.zig");
 const Provider = provider_module.Provider;
 
 const name = @import("root.zig").name;
+
+/// The MCP server name the host tools are served under.
+pub const host_server_name = "host";
 
 /// JSON-RPC "unsupported protocol version" (ACP version 2).
 const unsupported_version_code = -32022;
@@ -53,6 +57,8 @@ pub fn start(provider: *Provider, opts: agent.StartOptions, diag: ?*Diagnostics)
     try provider.options.validate(name, diag);
     if (opts.config.fork != null) return errors.unsupported(diag, name, "fork");
     if (opts.config.disallowed_tools.len > 0) return errors.unsupported(diag, name, "disallowed_tools (ACP cannot restrict an agent's tools)");
+    if (opts.config.tools.len > 0 and opts.config.strict and provider.options.tool_transport == .stdio and provider.options.relayCommand().len == 0)
+        return errors.fail(diag, .unsupported, "acp: tools need a tool relay: call EnableToolRelay (C agent_tool_relay_main) first in main, or set options.tool_relay (config.strict is set)", .{});
     const gpa = provider.env.gpa;
     const acp = try gpa.create(AcpSession);
     acp.* = .{
@@ -120,7 +126,8 @@ fn open(acp: *AcpSession, diag: ?*Diagnostics) Error!void {
     if (acp.agent.warning.len > 0) acp.rt().emitPayload(.{ .notice = .{ .level = .warning, .message = try std.fmt.allocPrint(a, "acp: {s}", .{acp.agent.warning}) } }, null);
 
     var session_cfg = cfg.*;
-    if (acp.agent.generation == .v2) session_cfg.mcp_servers = try resolveCommands(acp, a, cfg.mcp_servers, proc.env.?);
+    if (try serveTools(acp, a, diag)) |server| session_cfg.mcp_servers = try withServer(a, cfg.mcp_servers, host_server_name, server);
+    if (acp.agent.generation == .v2) session_cfg.mcp_servers = try resolveCommands(acp, a, session_cfg.mcp_servers, proc.env.?);
     const resume_id = cfg.resume_id;
     const request: encode.SessionRequest = if (resume_id.len > 0) .{ .kind = .@"resume", .session_id = resume_id } else .{};
     const setup = try encode.sessionParams(a, acp.agent, session_cfg, request, acp.opts.extra_session_params, diag);
@@ -234,13 +241,26 @@ fn configure(acp: *AcpSession, a: Allocator, setup: encode.SessionParams, result
     const ca = acp.cfg_arena.allocator();
     var caps = try negotiate.capabilities(ca, acp.session.capabilities, acp.agent, acp.provider.options, result.config_options);
     caps.permission_modes = try kit.clone([]const []const u8, ca, caps.permission_modes);
+    caps.host_tools = caps.host_tools and toolsReachable(acp.provider.options, acp.agent.caps);
     // Fixed before start returns, so no reader races the write.
     acp.session.capabilities = caps;
     try kit.checkPermissionMode(name, cfg.permission_mode, caps.permission_modes, diag);
 
     var ignored: std.ArrayList([]const u8) = .empty;
     try ignored.appendSlice(a, setup.ignored);
-    inline for (.{ "tools", "allowed_tools", "output_schema", "new_session_id", "service_tier", "ephemeral" }) |field| {
+    if (cfg.tools.len > 0) {
+        if (acp.tools_listener == null)
+            try ignored.append(a, switch (acp.provider.options.tool_transport) {
+                .stdio => "tools",
+                .http => "tools (the agent takes no HTTP MCP servers, which tool_transport http needs)",
+            })
+        else for (cfg.tools) |tool| if (tool.needs_approval) {
+            // The agent decides itself whether to ask before a call.
+            try ignored.append(a, "tools[].needs_approval");
+            break;
+        };
+    }
+    inline for (.{ "allowed_tools", "output_schema", "new_session_id", "service_tier", "ephemeral" }) |field| {
         const v = @field(cfg, field);
         const set = switch (@typeInfo(@TypeOf(v))) {
             .bool => v,
@@ -306,4 +326,78 @@ fn resolveCommands(acp: *AcpSession, a: Allocator, servers: ?std.json.ArrayHashM
         try out.map.put(a, key, copy);
     }
     return out;
+}
+
+/// Whether the agent can reach host tools over the transport `opts` picks:
+/// stdio needs a relay command and an agent that takes stdio MCP servers,
+/// http an agent that takes HTTP ones.
+fn toolsReachable(opts: options.Options, caps: model.AgentCaps) bool {
+    return switch (opts.tool_transport) {
+        .stdio => opts.relayCommand().len > 0 and caps.mcp_stdio,
+        .http => caps.mcp_http,
+    };
+}
+
+/// Starts the listener the host tools are served on and returns the MCP
+/// server that reaches it: stdio running the relay, or http with the
+/// token as a bearer header. Null when the session serves no tools: none
+/// are configured, or `toolsReachable` is false.
+fn serveTools(acp: *AcpSession, a: Allocator, diag: ?*Diagnostics) Error!?types.McpServer {
+    const opts = acp.provider.options;
+    if (acp.cfg.tools.len == 0 or !toolsReachable(opts, acp.agent.caps)) return null;
+    if (acp.cfg.mcp_servers) |servers| if (servers.map.contains(host_server_name))
+        return errors.fail(diag, .invalid_params, "acp: mcp_servers[{s}] clashes with the server of the host tools; rename it", .{host_server_name});
+    const listener = tool_relay.Listener.start(acp.rt().env, .{ .context = acp, .handle = answerToolMessage }) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return errors.fail(diag, .internal, "acp: cannot open the host tools listener: {t}", .{e}),
+    };
+    // Closed with the session, which also covers a failed start.
+    acp.tools_listener = listener;
+    switch (opts.tool_transport) {
+        .stdio => {
+            const relay = opts.relayCommand();
+            var env: types.StringMap = .{};
+            try env.map.put(a, tool_relay.address_env, try std.fmt.allocPrint(a, "127.0.0.1:{d}", .{listener.port()}));
+            try env.map.put(a, tool_relay.token_env, listener.token());
+            return .{ .transport = .stdio, .command = relay[0], .args = relay[1..], .env = env };
+        },
+        .http => {
+            var headers: types.StringMap = .{};
+            try headers.map.put(a, "Authorization", try std.fmt.allocPrint(a, "Bearer {s}", .{listener.token()}));
+            const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}{s}", .{ listener.port(), tool_relay.tool_http.path });
+            return .{ .transport = .http, .url = url, .headers = headers };
+        },
+    }
+}
+
+/// `servers` and `server` as `key`, allocated in `a`.
+fn withServer(a: Allocator, servers: ?std.json.ArrayHashMap(types.McpServer), key: []const u8, server: types.McpServer) Allocator.Error!std.json.ArrayHashMap(types.McpServer) {
+    var out: std.json.ArrayHashMap(types.McpServer) = .{};
+    if (servers) |configured| for (configured.map.keys(), configured.map.values()) |k, v| try out.map.put(a, k, v);
+    try out.map.put(a, key, server);
+    return out;
+}
+
+/// Answers one JSON-RPC message from a relay or an HTTP request with the
+/// session's host tools (`tool_relay.Handler`). A tool call's ID is
+/// `relay-<connection>-<JSON-RPC id>` for both transports, unique among
+/// running calls: their connections share one counter.
+fn answerToolMessage(context: *anyopaque, a: Allocator, connection: u64, line: []const u8) ?[]const u8 {
+    const acp: *AcpSession = @ptrCast(@alignCast(context));
+    // The turn's timers pause while a host tool runs.
+    _ = acp.host_work.fetchAdd(1, .acq_rel);
+    defer _ = acp.host_work.fetchSub(1, .acq_rel);
+    return buildToolAnswer(acp, a, connection, line) catch {
+        log.err("acp: out of memory: a message from the tool relay was not answered", .{});
+        return null;
+    };
+}
+
+fn buildToolAnswer(acp: *AcpSession, a: Allocator, connection: u64, line: []const u8) Allocator.Error!?[]const u8 {
+    const id = try JsonView.parseBytes(a, line).get("id").raw(a);
+    const call_id = if (id) |raw| try std.fmt.allocPrint(a, "relay-{d}-{s}", .{ connection, raw.bytes }) else "";
+    const server: agent.host_tools.Server = .{ .name = host_server_name, .version = agent.rpc.library_version, .tools = acp.cfg.tools };
+    // Permission modes are the agent's own IDs, so the uniform read_only
+    // mode never applies.
+    return server.handle(a, line, call_id, try acp.rt().sessionId(a), &acp.session, false);
 }

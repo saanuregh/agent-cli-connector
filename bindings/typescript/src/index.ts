@@ -25,6 +25,7 @@ export {
   defaultLibraryPath,
   resolveAgentdPath,
   resolveLibraryPath,
+  runToolRelayIfAsked,
   type AgentdOptions,
   type Transport,
 } from "./transport.ts";

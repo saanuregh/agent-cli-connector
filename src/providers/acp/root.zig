@@ -38,8 +38,8 @@
 //!     notice, or refused with `strict`; a version 2 stdio command is
 //!     looked up on PATH.
 //!   - model, effort, and permission_mode set the agent's config option of
-//!     category "model", "thought_level", or "mode" after the session
-//!     opens (version 1 also takes modes and the legacy session/set_model).
+//!     category "model", "thought_level" (or a "thinking" select), or
+//!     "mode" after the session opens (version 1 also takes modes and the legacy session/set_model).
 //!     Permission modes are the agent's own mode IDs, such as
 //!     "acceptEdits"; the session's `Capabilities.permission_modes` lists
 //!     them. The uniform names are not mapped, and an unknown mode fails
@@ -48,7 +48,25 @@
 //!     and a version 1 session/load replay stays out of the live stream.
 //!   - title uses session/set_title when the agent offers it, else it is
 //!     ignored with a "config_ignored" notice.
-//!   - fork and disallowed_tools are refused with `unsupported`; tools,
+//!   - tools are served to the agent as one MCP server named "host" in
+//!     session/new, session/load, and session/resume, reaching the session
+//!     over loopback with a per-session token; a resume gets a new token.
+//!     `Options.tool_transport` picks how: `stdio` (the default) runs the
+//!     tool relay (`Options.tool_relay`, else the process default that Go
+//!     `EnableToolRelay` or C `agent_tool_relay_main` sets); `http` gives
+//!     an HTTP MCP server with the token as a bearer header, needs no
+//!     relay, and is sent only to agents that advertise HTTP MCP servers.
+//!     Calls go to `StartOptions.tool_handler` with the call ID
+//!     `relay-<connection>-<JSON-RPC id>`, and `read_only` never applies.
+//!     Closing the session ends the relays. A host MCP server named "host"
+//!     together with served tools fails start with `invalid_params`.
+//!     Without a transport the agent can use (no relay command, or an
+//!     agent that does not take the transport), tools are ignored with a
+//!     "config_ignored" notice (`unsupported` under `strict`) and
+//!     `Capabilities.host_tools` is false. The agent decides itself
+//!     whether to ask before a call, so `needs_approval` is ignored the
+//!     same way.
+//!   - fork and disallowed_tools are refused with `unsupported`;
 //!     allowed_tools, output_schema, new_session_id, service_tier, and
 //!     ephemeral are ignored with a "config_ignored" notice.
 //!   - `SessionOptions.extra_session_params` and
@@ -60,6 +78,17 @@
 //!     advertises everything allows; each session narrows it to what its
 //!     agent advertised. `Provider.call("initialize")` returns the agent's
 //!     handshake without a session.
+//!   - `PermissionRequest.host_tool` names the host tool a permission
+//!     request is for, only when its tool call names one of the session's
+//!     tools exactly in a form agents were seen to use (titles such as
+//!     `<tool>`, `host: <tool>`, `mcp__host__<tool>`; a tool call name; a
+//!     `_meta` field naming server "host"), its ACP kind is absent,
+//!     `other`, `read`, or `search` (`execute` only through Codex's
+//!     structured `_meta.is_mcp_tool_call` form), and its input is valid
+//!     against the tool's `input_schema` (a subset of JSON Schema; any
+//!     other keyword fails, `json_schema.zig`). Otherwise it is empty, so a
+//!     host never takes an agent's own action for its tool
+//!     (`host_tool.zig`).
 //!   - Permission answers pick one of the agent's own options and never
 //!     widen its scope: allow needs an allow_once option; allow_session and
 //!     allow_always pick allow_always, else allow_once; deny picks
@@ -73,14 +102,38 @@
 //!   - Interrupt sends session/cancel once the prompt is written, answers
 //!     pending permissions and elicitations cancelled, and waits for the
 //!     turn to end; after `providerkit.interrupt_ack_timeout_ms` it fails
-//!     with `timeout`. The agent is never killed; `close` stops it. A turn
-//!     that does not complete closes its open tool calls.
+//!     with `timeout`. If the turn still shows activity after a cancel,
+//!     session/cancel is sent once more (some agents drop an early one).
+//!     The agent is never killed; `close` stops it. A turn that does not
+//!     complete closes its open tool calls.
+//!   - `Options.turn_idle_timeout_ms` (off by default): a turn in which the
+//!     agent sends nothing for that long, while nothing waits for the host
+//!     (a request, a client fs or terminal request, a host tool call), is
+//!     interrupted; if it does not end within
+//!     `providerkit.interrupt_ack_timeout_ms`, it fails with kind `timeout`
+//!     and code "turn_idle_timeout". The agent keeps running.
+//!   - Version 1 turns the agent starts: output after the prompt result,
+//!     while no turn runs (a message or thought chunk, a new tool call, a
+//!     plan), opens a turn with `turn_started` origin "acp". It ends
+//!     completed after `Options.agent_turn_quiet_ms` (zero means
+//!     `options.default_agent_turn_quiet_ms`) without such output, while
+//!     nothing waits for the host; a host `send` ends it
+//!     completed and an interrupt ends it interrupted at once; output after
+//!     the interrupt then opens no turn until the agent was quiet that long
+//!     or the host sends, and resends session/cancel once. Session-level
+//!     updates and updates to a tool call outside the turn never open one.
+//!     `Options.disable_agent_turns` turns this off. A message without an
+//!     ID still open when a turn starts completes first, outside any turn,
+//!     so it is not in that turn's text; on version 1, output read after a
+//!     host turn started belongs to that turn. Version 2 reports these turns
+//!     itself through its state updates.
 //!   - Stop reasons other than end_turn and cancelled (max_tokens,
 //!     max_turn_requests, refusal) complete the turn with
 //!     `TurnResult.stop_reason` set. JSON-RPC -32000 becomes code
 //!     "auth_required"; a session/prompt answered -32800 (request
-//!     cancelled) ends the turn interrupted. `TurnResult.usage` stays empty: ACP reports the
-//!     context size, not each turn's tokens.
+//!     cancelled) ends the turn interrupted. `TurnResult.usage` takes the
+//!     turn's tokens from the version 1 prompt result's `usage`, or the
+//!     version 2 idle `state_update`'s, when the agent sends them.
 //!   - There is no steer: steered input waits in the queue for the running
 //!     turn to end.
 //!   - Provider operations (check, listModels, listSessions, readHistory,
@@ -128,12 +181,15 @@ test {
     _ = @import("encode.zig");
     _ = @import("config.zig");
     _ = @import("turn_end.zig");
+    _ = @import("turn_timers.zig");
     _ = @import("translate.zig");
     _ = @import("tests.zig");
     _ = @import("tests_requests.zig");
     _ = @import("tests_provider.zig");
     _ = @import("client_fs.zig");
     _ = @import("tests_client.zig");
+    _ = @import("tests_tools.zig");
+    _ = @import("tests_turns.zig");
     _ = @import("live_test.zig");
 }
 

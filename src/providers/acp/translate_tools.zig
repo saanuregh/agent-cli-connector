@@ -20,6 +20,9 @@ pub const Tool = struct {
     item: types.Item,
     /// The agent sent a name; otherwise the title names the tool.
     named: bool = false,
+    /// The ACP kind, which `item.tool.kind` keeps only in part; null when
+    /// none was sent.
+    acp_kind: ?model.ToolKind = null,
     output: std.ArrayList(u8) = .empty,
     /// Terminal output went into `output`, which then shows only its last
     /// `max_output_bytes`.
@@ -63,8 +66,14 @@ pub fn toolCall(a: Allocator, st: *TranslateState, out: *std.ArrayList(Payload),
     if (!t.named) tool.name = tool.display_name;
     switch (p.kind) {
         .keep => {},
-        .clear => tool.kind = .other,
-        .set => |k| tool.kind = k.uniform(),
+        .clear => {
+            tool.kind = .other;
+            t.acp_kind = null;
+        },
+        .set => |k| {
+            tool.kind = k.uniform();
+            t.acp_kind = k;
+        },
     }
     switch (p.status) {
         .keep => {},

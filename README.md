@@ -85,6 +85,7 @@ publishes them (`.github/workflows/release.yml`).
 | `AGENTD_PATH` | `agentd` executable (TypeScript, Rust tests). |
 | `AGENT_CLI_CONNECTOR_RELEASE_URL` | Base URL to download from instead of the GitHub release, such as a mirror. |
 | `AGENT_CLI_CONNECTOR_NO_DOWNLOAD=1` | Never download; fail with what to set instead. |
+| `AGENT_CLI_TOOLS`, `AGENT_CLI_TOOLS_TOKEN` | Set by the library for the ACP tool relay it starts; a program that calls `EnableToolRelay` runs as the relay when they are set (see [ACP](#provider-notes)). |
 
 | Language | Package | Links |
 | --- | --- | --- |
@@ -134,7 +135,7 @@ Releasing the Go binding at version `X.Y.Z`:
 | Events | `types.Event` | Typed stream: text, reasoning, and tool deltas, transcript items, plans, tasks, usage, compaction, retries, notices, requests, session ID changes. Every event has a `seq`. |
 | State | `types.SessionState`, from `state` | A snapshot for a client that (re)connects: status, running and queued turns, the running turn's `items`, unfinished tasks, pending requests, latest usage, info, `capabilities`, `background_work`, and `seq`. |
 | Requests | `permission_request`, `user_input_request`, `elicitation_request`, `native_request` events | Answered with `respond`, or by a `StartOptions.request_handler` callback. See [Answering requests](#answering-requests). |
-| Host tools | `Config.tools` + `StartOptions.tool_handler` | Functions of your program the model can call, on every harness. Interrupting a turn cancels its running calls (Go: the handler's `ctx`; TypeScript: an `AbortSignal`; Rust: the `CancelToken` passed to the `Tool::new` handler). |
+| Host tools | `Config.tools` + `StartOptions.tool_handler` | Functions of your program the model can call, on every harness (ACP needs the tool relay or HTTP, see [ACP](#provider-notes)). Interrupting a turn cancels its running calls (Go: the handler's `ctx`; TypeScript: an `AbortSignal`; Rust: the `CancelToken` passed to the `Tool::new` handler). |
 | Capabilities | `types.Capabilities` | What a provider or session supports. See [Capabilities](#capabilities). |
 | Transcript | bindings only | Folds events into the list of transcript items a UI renders: streamed text, reasoning and tool output assembled, removals and resets applied, grouped by turn; `load` starts it from `readHistory` items, so a reloaded thread has the same shape as a live one. |
 
@@ -161,6 +162,11 @@ const limits = await codex.rateLimits();
 Provider events are events that belong to no session: `auth_updated` after a sign-in or sign-out,
 `rate_limit_updated`, and native events. Read them with `provider.events()` (Go `Events()`, Rust `events()`, Zig
 `Provider.nextEvent`); the wire sends them as `provider/event` notifications.
+
+Closing a session stops its harness: its input is closed, and after a grace period it is terminated. Once it exits,
+the processes it started end too, such as a dev server it ran in the background: its process group gets SIGTERM, then
+SIGKILL, on Linux and macOS (a process that calls `setsid` leaves the group and is not tracked), and on Windows the
+harness runs in a Job Object, which also ends them if the host crashes.
 
 Sign-in: `login(LoginOptions)` returns a `LoginStart` with the `url` to open, and a `user_code` or `needs_code` when
 the harness asks for one. `finishLogin(login_id, code)` sends a code the user pasted, `cancelLogin(login_id)` stops
@@ -328,7 +334,7 @@ than its provider's, such as Pi without its bridge extension. An unsupported cal
 | Permission modes | default, accept_edits, plan, read_only, bypass, dont_ask, auto | all, mapped to approval policy + sandbox | via bridge | the agent's own mode IDs, unmapped |
 | Questions to the user | ✓ AskUserQuestion | ✓ `requestUserInput` | ✓ extension dialogs | – |
 | MCP elicitation | ✓ | ✓ | – | ✓ `elicitation/create` |
-| Host tools | ✓ in-process MCP | ✓ dynamic tools | ✓ bridge | – |
+| Host tools | ✓ in-process MCP | ✓ dynamic tools | ✓ bridge | ✓ MCP server `host`: stdio tool relay, or HTTP |
 | MCP servers | ✓ | ✓ | ✓ via bridge | ✓ on the transports the agent advertises |
 | Output schema (session / per turn) | session-wide only | ✓ both | ✓ both, emulated with a schema-validated tool | – |
 | Service tier (`Config.service_tier`, `Input.service_tier`) | – | ✓ | ✓ via bridge | – |
@@ -413,7 +419,7 @@ full. The points a host most often needs:
   | Cursor | `["cursor-agent", "acp"]` |
   | Goose | `["goose", "acp"]` |
   | Claude Code | `["npx", "-y", "@agentclientprotocol/claude-agent-acp@<version>"]` |
-  | Codex | `["npx", "-y", "@zed-industries/codex-acp@<version>"]` |
+  | Codex | `["npx", "-y", "@agentclientprotocol/codex-acp@<version>"]` |
 
   These are examples, not presets: check each agent's documentation for its current flags, and pin `npx` versions.
 - `max_protocol_version` is 2 by default: version 2 where the agent has it, version 1 otherwise. Version 2 is an ACP
@@ -423,8 +429,37 @@ full. The points a host most often needs:
 - Permission modes are the agent's own mode IDs, such as `acceptEdits`; the session's `capabilities.permission_modes`
   lists them. `setModel`, `setEffort`, and `setPermissionMode` set the agent's config options of category `model`,
   `thought_level`, and `mode`; any other option goes through `session.call("session/set_config_option", ...)`.
-- Interrupt sends `session/cancel` and never kills the agent. There is no steer: steered input waits for the running
-  turn.
+- Interrupt sends `session/cancel`, and sends it once more if the turn still shows activity afterwards (some agents
+  drop an early one); it never kills the agent. There is no steer: steered input waits for the running turn.
+- Host tools reach the agent as an MCP server named `host` that calls back into the session over loopback with a
+  per-session token. With the default `tool_transport: stdio`, the agent runs a tool relay, which is your program's own
+  executable. Call the relay entry first in `main`; when an agent started the program as a relay, it relays and exits:
+
+  ```go
+  func main() {
+      agent.EnableToolRelay() // Rust: enable_tool_relay(); C: agent_tool_relay_main(1)
+      // ...
+  }
+  ```
+
+  `AcpOptions.tool_relay` names another relay command instead, such as `agentd`, which a TypeScript host uses
+  (TypeScript's `runToolRelayIfAsked()` relays only when its entry point is a single executable). With
+  `tool_transport: http`, the agent gets an HTTP MCP address with the token as a bearer header and no relay runs; it is
+  sent only to agents that advertise HTTP MCP servers. Without a transport the agent can use, tools are ignored with a
+  `config_ignored` notice (`unsupported` under `strict`) and `capabilities.host_tools` is false. The agent decides
+  itself whether to ask before a call, so `ToolDef.needs_approval` is ignored the same way.
+- `PermissionRequest.host_tool` names the host tool a permission request is for. It is set only when the request's tool
+  call names one of the session's tools exactly, in a form agents were seen to use, with ACP kind `read`, `search`,
+  `other`, or none (`execute` only through Codex's structured MCP form), and with input valid against the tool's
+  `input_schema`. A host can auto-approve its own tools by it; anything unsure leaves it empty. `src/providers/acp/root.zig` lists the forms.
+- On protocol version 1, output the agent sends after its prompt finished opens a turn of its own (`turn_started` with
+  origin `acp`), which ends after `agent_turn_quiet_ms` without output, or at once when the host sends or interrupts.
+  After an interrupt, the agent's further output opens no turn until it has been quiet that long or the host sends, and
+  its first chunk resends `session/cancel` once. `disable_agent_turns` turns this off. A message without an ID that is
+  still open when a turn starts completes first, outside any turn, so it is not part of that turn's text; output that
+  arrives after the host's next turn started counts as that turn's.
+- `turn_idle_timeout_ms` (off by default) interrupts a turn in which the agent sent nothing for that long while nothing
+  waited for the host; if the agent ignores the cancel, the turn fails with code `turn_idle_timeout`.
 - `client_fs` and `client_terminal` (protocol version 1 only, off by default) let the library answer the agent's file
   and terminal requests inside the session's `cwd` and `additional_directories`; off, they arrive as `native_request`.
   With a `command_prefix`, a terminal's wrapper is found on the library's own `PATH`, and a request that sets `LD_*`
@@ -492,7 +527,7 @@ Codex's MCP Apps extension in `initialize` goes through `codex.Options.extra_ini
 ## The protocol
 
 The C ABI (`include/agent.h`: `agent_open`, `agent_send`, `agent_recv`, `agent_recv_batch`, `agent_free`,
-`agent_close`, `agent_destroy`) and `agentd` carry JSON-RPC 2.0 messages, protocol version 2 (`initialize` checks
+`agent_close`, `agent_destroy`, and `agent_tool_relay_main` for the ACP tool relay) and `agentd` carry JSON-RPC 2.0 messages, protocol version 2 (`initialize` checks
 `protocol_version`). `schema/protocol.schema.json` describes every message; the bindings' `protocol` and `methods`
 files are generated from the Zig types (`zig build bindgen`). Clients name new sessions (`session` in `session/start`,
 `new_session` in `session/fork`) and turns (`turn_id` in `session/send`) themselves, so they can route events that

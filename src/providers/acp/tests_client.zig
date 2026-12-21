@@ -289,6 +289,22 @@ test "closing the session kills its running terminals" {
     try testing.expectError(error.ProcessNotFound, std.posix.kill(pid, @fromBackingInt(@intCast(0))));
 }
 
+test "a terminal beyond the running cap is refused with a notice" {
+    try skipOnWindows();
+    var f: Fixture = try .init();
+    defer f.deinit();
+    var c: Client = try .start(&f, false, true, &.{});
+    defer c.deinit();
+    for (0..16) |_| {
+        const created, _ = try c.request("terminal/create", "\"command\":\"sleep\",\"args\":[\"60\"]");
+        try contains(created, "\"terminalId\"");
+    }
+    const refused, const events = try c.request("terminal/create", "\"command\":\"sleep\",\"args\":[\"60\"]");
+    try contains(refused, "\"code\":-32602");
+    try contains(refused, "too many terminals");
+    try testing.expect(deniedNotice(events));
+}
+
 test "with both options off, fs and terminal requests are native requests" {
     try skipOnWindows();
     var f: Fixture = try .init();

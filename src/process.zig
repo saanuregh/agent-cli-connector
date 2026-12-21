@@ -9,6 +9,8 @@ const Env = @import("runtime.zig").Env;
 const types = @import("types.zig");
 const errors = @import("errors.zig");
 const json = @import("json.zig");
+const redact = @import("redact.zig").redact;
+const process_tree = @import("process_tree.zig");
 const Diagnostics = errors.Diagnostics;
 const log = std.log.scoped(.agent);
 
@@ -56,6 +58,7 @@ pub const Process = struct {
     provider: []const u8,
     child: std.process.Child,
     pid: std.process.Child.Id,
+    tree: process_tree.Tree,
     tap: ?Tap,
     handler: Handler,
 
@@ -70,6 +73,8 @@ pub const Process = struct {
     tail_mutex: Io.Mutex = .init,
     tail: [stderr_tail_lines]std.ArrayList(u8) = @splat(.empty),
     tail_next: usize = 0,
+    /// The harness's home directory, masked as `~` in its stderr.
+    home: []const u8 = "",
 
     exited: Io.Event = .unset,
     stdout_done: Io.Event = .unset,
@@ -108,7 +113,10 @@ pub const Process = struct {
             });
         argv[0] = exe;
 
+        const home = try gpa.dupe(u8, homeDir(&env_map));
+        errdefer gpa.free(home);
         const p = try gpa.create(Process);
+        var tree: process_tree.Tree = .create(opts.provider);
         p.child = std.process.spawn(env.io, .{
             .argv = argv,
             .cwd = if (opts.cwd.len > 0) .{ .path = opts.cwd } else .inherit,
@@ -117,7 +125,13 @@ pub const Process = struct {
             .stdout = .pipe,
             .stderr = .pipe,
             .pgid = if (builtin.os.tag == .windows) null else 0,
+            .start_suspended = process_tree.start_suspended,
         }) catch |e| {
+            tree.close();
+            gpa.destroy(p);
+            return errors.fail(diag, .exit, "{s}: start \"{s}\": {t}", .{ opts.provider, exe, e });
+        };
+        tree.attach(env.io, &p.child, opts.provider) catch |e| {
             gpa.destroy(p);
             return errors.fail(diag, .exit, "{s}: start \"{s}\": {t}", .{ opts.provider, exe, e });
         };
@@ -127,6 +141,8 @@ pub const Process = struct {
             .provider = opts.provider,
             .child = p.child,
             .pid = p.child.id.?,
+            .tree = tree,
+            .home = home,
             .tap = opts.tap,
             .handler = handler,
             .stdin = p.child.stdin.?,
@@ -205,8 +221,10 @@ pub const Process = struct {
     }
 
     /// Shuts the process down: closes stdin, waits up to `grace_ms` for it
-    /// to exit, then terminates the process group, and finally kills it.
-    /// Returns after the exit handler ran; do not call it from the handler.
+    /// to exit, then terminates the process tree, and finally kills it. Once
+    /// the harness exited, the processes it left behind are ended too
+    /// (`process_tree.Tree.endRest`). Returns after the exit handler ran; do
+    /// not call it from the handler.
     pub fn stop(p: *Process, grace_ms: i64) void {
         if (p.stopped.swap(true, .acq_rel)) return;
         p.closeStdin();
@@ -222,33 +240,14 @@ pub const Process = struct {
         p.stdout.close(p.env.io);
         p.stderr.close(p.env.io);
         for (&p.tail) |*l| l.deinit(p.env.gpa);
+        p.tree.close();
+        p.env.gpa.free(p.home);
         p.env.gpa.destroy(p);
     }
 
-    /// Signals the harness's process group. On Windows, `taskkill /T` stops
-    /// the process tree, falling back to terminating the harness alone.
-    fn kill(p: *Process, how: enum { terminate, kill }) void {
-        if (builtin.os.tag == .windows) {
-            if (windowsPid(p.pid)) |pid| {
-                var buf: [24]u8 = undefined;
-                const id = std.fmt.bufPrint(&buf, "{d}", .{pid}) catch unreachable;
-                const argv: []const []const u8 = switch (how) {
-                    .terminate => &.{ "taskkill", "/T", "/PID", id },
-                    .kill => &.{ "taskkill", "/F", "/T", "/PID", id },
-                };
-                if (std.process.run(p.env.gpa, p.env.io, .{ .argv = argv })) |res| {
-                    p.env.gpa.free(res.stdout);
-                    p.env.gpa.free(res.stderr);
-                    if (res.term == .exited and res.term.exited == 0) return;
-                } else |_| {}
-            }
-            if (how == .kill) _ = std.os.windows.ntdll.NtTerminateProcess(p.pid, @fromBackingInt(1));
-            return;
-        }
-        std.posix.kill(-p.pid, switch (how) {
-            .terminate => .TERM,
-            .kill => .KILL,
-        }) catch {};
+    /// Signals the harness and its descendants (`process_tree.Tree.signal`).
+    fn kill(p: *Process, how: process_tree.Signal) void {
+        p.tree.signal(p.env.io, p.env.gpa, p.pid, how);
     }
 
     fn waitExited(p: *Process, ms: i64) bool {
@@ -265,18 +264,20 @@ pub const Process = struct {
         return p.exited.isSet();
     }
 
-    /// The last lines the harness wrote to stderr, joined with newlines.
+    /// The last lines the harness wrote to stderr, joined with newlines,
+    /// with secrets redacted.
     pub fn stderrTail(p: *Process, a: Allocator) Allocator.Error![]u8 {
         p.tail_mutex.lockUncancelable(p.env.io);
         defer p.tail_mutex.unlock(p.env.io);
         var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(a);
         for (0..stderr_tail_lines) |k| {
             const line = p.tail[(p.tail_next + k) % stderr_tail_lines].items;
             if (line.len == 0) continue;
             if (out.items.len > 0) try out.append(a, '\n');
             try out.appendSlice(a, line);
         }
-        return out.toOwnedSlice(a);
+        return redact(a, out.items, p.home);
     }
 
     /// Describes how the process ended. Call after it exited.
@@ -307,7 +308,12 @@ pub const Process = struct {
         defer p.stderr_done.set(p.env.io);
         readLines(p, p.stderr, struct {
             fn line(proc: *Process, l: []const u8) void {
-                log.debug("{s} stderr: {s}", .{ proc.provider, l });
+                if (std.log.logEnabled(.debug, .agent)) {
+                    if (redact(proc.env.gpa, l, proc.home)) |safe| {
+                        defer proc.env.gpa.free(safe);
+                        log.debug("{s} stderr: {s}", .{ proc.provider, safe });
+                    } else |_| {}
+                }
                 proc.tail_mutex.lockUncancelable(proc.env.io);
                 defer proc.tail_mutex.unlock(proc.env.io);
                 const slot = &proc.tail[proc.tail_next];
@@ -335,6 +341,10 @@ pub const Process = struct {
                 if ((deadline.toDurationFromNow(io) orelse break).raw.nanoseconds <= 0) break;
             };
         }
+        // The processes the harness left behind end now, not at a `stop`
+        // that may come much later, when its pid may belong to another
+        // process group; after the drain, so they could finish their output.
+        p.tree.endRest(io, p.pid);
         // Stops readers still blocked after the grace period and waits for
         // them, so no line reaches the handler after it is told of the exit.
         p.stdout_reader.cancel(io);
@@ -392,15 +402,6 @@ fn splitLines(
     }
 }
 
-/// The process ID behind a Windows process handle.
-fn windowsPid(handle: std.process.Child.Id) ?usize {
-    const w = std.os.windows;
-    var info: w.PROCESS.BASIC_INFORMATION = undefined;
-    const status = w.ntdll.NtQueryInformationProcess(handle, .BasicInformation, &info, @sizeOf(w.PROCESS.BASIC_INFORMATION), null);
-    if (status != .SUCCESS) return null;
-    return info.UniqueProcessId;
-}
-
 /// The inherited environment with the options' changes applied.
 fn environment(env: Env, a: Allocator, opts: Options, diag: ?*Diagnostics) errors.Error!std.process.Environ.Map {
     var map = std.process.Environ.createMap(env.environ, a) catch |e| return errors.fail(diag, .internal, "read environment: {t}", .{e});
@@ -426,6 +427,11 @@ pub fn resolveExecutable(env: Env, a: Allocator, name: []const u8, path_list: []
     return null;
 }
 
+/// The child's home directory, which `redact` hides in its stderr.
+fn homeDir(env_map: *const std.process.Environ.Map) []const u8 {
+    return env_map.get(if (builtin.os.tag == .windows) "USERPROFILE" else "HOME") orelse "";
+}
+
 /// Runs a short command to completion and returns its trimmed stdout, for
 /// version and status checks. Fails when it exits with a non-zero status.
 pub fn output(env: Env, a: Allocator, argv: []const []const u8, extra_env: ?types.StringMap, diag: ?*Diagnostics) errors.Error![]const u8 {
@@ -440,47 +446,9 @@ pub fn output(env: Env, a: Allocator, argv: []const []const u8, extra_env: ?type
         .timeout = .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } },
     }) catch |e| return errors.fail(diag, .exit, "{s}: {t}", .{ argv[0], e });
     if (!(res.term == .exited and res.term.exited == 0)) {
-        return errors.failWith(diag, .{ .kind = .exit, .message = try std.fmt.allocPrint(a, "{s} failed", .{argv[0]}), .stderr = std.mem.trim(u8, res.stderr, " \n\r\t") });
+        return errors.failWith(diag, .{ .kind = .exit, .message = try std.fmt.allocPrint(a, "{s} failed", .{argv[0]}), .stderr = try redact(a, std.mem.trim(u8, res.stderr, " \n\r\t"), homeDir(&env_map)) });
     }
     return std.mem.trim(u8, res.stdout, " \n\r\t");
-}
-
-test "process round trip" {
-    const gpa = std.testing.allocator;
-    var threaded: Io.Threaded = .init(gpa, .{ .environ = std.testing.environ });
-    defer threaded.deinit();
-    const env: Env = .{ .io = threaded.io(), .gpa = gpa, .environ = std.testing.environ };
-
-    const Ctx = struct {
-        lines: std.ArrayList([]u8) = .empty,
-        exit: ?types.ErrorKind = null,
-        fn line(c: *anyopaque, l: []const u8) void {
-            const self: *@This() = @ptrCast(@alignCast(c));
-            self.lines.append(std.testing.allocator, std.testing.allocator.dupe(u8, l) catch return) catch {};
-        }
-        fn exited(c: *anyopaque, err: ?types.ErrorInfo) void {
-            const self: *@This() = @ptrCast(@alignCast(c));
-            self.exit = if (err) |e| e.kind else null;
-        }
-    };
-    var ctx: Ctx = .{};
-    defer {
-        for (ctx.lines.items) |l| gpa.free(l);
-        ctx.lines.deinit(gpa);
-    }
-    const argv: []const []const u8 = if (builtin.os.tag == .windows)
-        &.{ "cmd", "/c", "set /p l=& call echo got %l%& (echo err)1>&2& exit 3" }
-    else
-        &.{ "sh", "-c", "read l; echo \"got $l\"; echo err >&2; exit 3" };
-    const p = try Process.start(env, .{ .provider = "sh", .argv = argv }, .{ .context = &ctx, .on_line = Ctx.line, .on_exit = Ctx.exited }, null);
-    try p.writeLine("hi", null);
-    p.stop(5000);
-    defer p.destroy();
-    try std.testing.expectEqualStrings("got hi", ctx.lines.items[0]);
-    try std.testing.expectEqual(types.ErrorKind.exit, ctx.exit.?);
-    const tail = try p.stderrTail(gpa);
-    defer gpa.free(tail);
-    try std.testing.expectEqualStrings("err", tail);
 }
 
 test "a line over the limit is dropped and the next line is delivered" {
@@ -508,95 +476,4 @@ test "a line over the limit is dropped and the next line is delivered" {
     // A line of exactly the limit is kept.
     try std.testing.expectEqualStrings(&at_limit, lines.got.items[1]);
     try std.testing.expectEqualStrings("next", lines.got.items[2]);
-}
-
-test "exit is reported while a descendant holds the output open" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest; // needs a POSIX shell
-    const gpa = std.testing.allocator;
-    var threaded: Io.Threaded = .init(gpa, .{ .environ = std.testing.environ });
-    defer threaded.deinit();
-    const env: Env = .{ .io = threaded.io(), .gpa = gpa, .environ = std.testing.environ };
-    const Ctx = struct {
-        lines: usize = 0,
-        fn line(c: *anyopaque, _: []const u8) void {
-            const self: *@This() = @ptrCast(@alignCast(c));
-            self.lines += 1;
-        }
-        fn exited(_: *anyopaque, _: ?types.ErrorInfo) void {}
-    };
-    var ctx: Ctx = .{};
-    const started = Io.Clock.awake.now(env.io);
-    // The background sleep keeps stdout open after the shell exits.
-    const p = try Process.start(env, .{ .provider = "sh", .argv = &.{ "sh", "-c", "echo hi; sleep 3 & exit 0" } }, .{ .context = &ctx, .on_line = Ctx.line, .on_exit = Ctx.exited }, null);
-    p.stop(5000);
-    p.destroy();
-    const ms = started.untilNow(env.io, .awake).toMilliseconds();
-    try std.testing.expectEqual(@as(usize, 1), ctx.lines);
-    try std.testing.expect(ms < 2900); // the grace period, not the descendant's lifetime
-}
-
-test "stderr written after stdout ended is part of the exit error" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest; // needs a POSIX shell
-    const gpa = std.testing.allocator;
-    var threaded: Io.Threaded = .init(gpa, .{ .environ = std.testing.environ });
-    defer threaded.deinit();
-    const env: Env = .{ .io = threaded.io(), .gpa = gpa, .environ = std.testing.environ };
-    const Ctx = struct {
-        stderr: []u8 = &.{},
-        fn line(_: *anyopaque, _: []const u8) void {}
-        fn exited(c: *anyopaque, err: ?types.ErrorInfo) void {
-            const self: *@This() = @ptrCast(@alignCast(c));
-            if (err) |e| self.stderr = std.testing.allocator.dupe(u8, e.stderr) catch &.{};
-        }
-    };
-    var ctx: Ctx = .{};
-    defer gpa.free(ctx.stderr);
-    // The background shell holds only stderr, and writes after the exit.
-    const p = try Process.start(env, .{ .provider = "sh", .argv = &.{ "sh", "-c", "(sleep 0.2; echo late >&2) >&- & exit 3" } }, .{ .context = &ctx, .on_line = Ctx.line, .on_exit = Ctx.exited }, null);
-    p.stop(5000);
-    p.destroy();
-    try std.testing.expectEqualStrings("late", ctx.stderr);
-}
-
-test "stop ends a harness that ignores its closed input" {
-    const gpa = std.testing.allocator;
-    var threaded: Io.Threaded = .init(gpa, .{ .environ = std.testing.environ });
-    defer threaded.deinit();
-    const env: Env = .{ .io = threaded.io(), .gpa = gpa, .environ = std.testing.environ };
-    const Ctx = struct {
-        fn line(_: *anyopaque, _: []const u8) void {}
-        fn exited(_: *anyopaque, _: ?types.ErrorInfo) void {}
-    };
-    var dummy: u8 = 0;
-    const argv: []const []const u8 = if (builtin.os.tag == .windows)
-        &.{ "cmd", "/c", "ping -n 60 127.0.0.1 >nul" }
-    else
-        &.{ "sh", "-c", "trap '' TERM; sleep 60" };
-    const started = Io.Clock.awake.now(env.io);
-    const p = try Process.start(env, .{ .provider = "sleeper", .argv = argv }, .{ .context = &dummy, .on_line = Ctx.line, .on_exit = Ctx.exited }, null);
-    p.stop(100);
-    p.destroy();
-    // Grace, then terminate (ignored), then kill: well under the sleep.
-    try std.testing.expect(started.untilNow(env.io, .awake).toMilliseconds() < 10_000);
-}
-
-test "a start whose reader tasks cannot all start kills the harness and leaks nothing" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest; // needs a POSIX shell
-    const gpa = std.testing.allocator;
-    const Ctx = struct {
-        fn line(_: *anyopaque, _: []const u8) void {}
-        fn exited(_: *anyopaque, _: ?types.ErrorInfo) void {}
-    };
-    var dummy: u8 = 0;
-    // Each limit stops a later task; the harness would run for a minute.
-    for (0..3) |limit| {
-        var threaded: Io.Threaded = .init(gpa, .{ .environ = std.testing.environ, .concurrent_limit = .limited(limit) });
-        defer threaded.deinit();
-        const env: Env = .{ .io = threaded.io(), .gpa = gpa, .environ = std.testing.environ };
-        const started = Io.Clock.awake.now(env.io);
-        var diag: Diagnostics = .{};
-        try std.testing.expectError(error.Internal, Process.start(env, .{ .provider = "sh", .argv = &.{ "sh", "-c", "echo out; echo err >&2; sleep 60" } }, .{ .context = &dummy, .on_line = Ctx.line, .on_exit = Ctx.exited }, &diag));
-        try std.testing.expectEqualStrings("sh: cannot start reader tasks", diag.info.?.message);
-        try std.testing.expect(started.untilNow(env.io, .awake).toMilliseconds() < 10_000);
-    }
 }

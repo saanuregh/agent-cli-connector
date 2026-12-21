@@ -1547,6 +1547,7 @@ type PermissionRequest struct {
 	Kind        PermissionKind       `json:"kind,omitempty"`
 	ToolName    string               `json:"tool_name,omitempty"`
 	ToolCallID  string               `json:"tool_call_id,omitempty"`
+	HostTool    string               `json:"host_tool,omitempty"`
 	Input       json.RawMessage      `json:"input,omitempty"`
 	Title       string               `json:"title,omitempty"`
 	Description string               `json:"description,omitempty"`
@@ -2089,7 +2090,30 @@ type AcpOptions struct {
 	ClientFs                bool              `json:"client_fs,omitempty"`
 	ClientTerminal          bool              `json:"client_terminal,omitempty"`
 	ExtraClientCapabilities json.RawMessage   `json:"extra_client_capabilities,omitempty"`
+	ToolRelay               []string          `json:"tool_relay,omitempty"`
+	ToolTransport           AcpToolTransport  `json:"tool_transport,omitempty"`
+	DisableAgentTurns       bool              `json:"disable_agent_turns,omitempty"`
+	AgentTurnQuietMs        int64             `json:"agent_turn_quiet_ms,omitempty"`
+	TurnIdleTimeoutMs       int64             `json:"turn_idle_timeout_ms,omitempty"`
 }
+
+// UnmarshalJSON applies the protocol defaults to missing fields.
+func (x *AcpOptions) UnmarshalJSON(data []byte) error {
+	type plain AcpOptions
+	p := plain{ToolTransport: AcpToolTransportStdio}
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	*x = AcpOptions(p)
+	return nil
+}
+
+type AcpToolTransport string
+
+const (
+	AcpToolTransportStdio AcpToolTransport = "stdio"
+	AcpToolTransportHTTP  AcpToolTransport = "http"
+)
 
 type AcpSessionOptions struct {
 	ExtraSessionParams json.RawMessage `json:"extra_session_params,omitempty"`

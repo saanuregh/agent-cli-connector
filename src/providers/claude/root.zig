@@ -98,7 +98,6 @@ test {
     _ = @import("decode.zig");
     _ = @import("session.zig");
     _ = @import("translate.zig");
-    _ = @import("host_tools.zig");
     _ = @import("permissions.zig");
     _ = @import("history.zig");
     _ = @import("history_fork.zig");

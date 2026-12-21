@@ -3455,6 +3455,9 @@
         "tool_call_id": {
           "type": "string"
         },
+        "host_tool": {
+          "type": "string"
+        },
         "input": {},
         "title": {
           "type": "string"
@@ -4767,8 +4770,38 @@
         "client_terminal": {
           "type": "boolean"
         },
-        "extra_client_capabilities": {}
+        "extra_client_capabilities": {},
+        "tool_relay": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "tool_transport": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/AcpToolTransport"
+            }
+          ],
+          "default": "stdio"
+        },
+        "disable_agent_turns": {
+          "type": "boolean"
+        },
+        "agent_turn_quiet_ms": {
+          "type": "integer"
+        },
+        "turn_idle_timeout_ms": {
+          "type": "integer"
+        }
       }
+    },
+    "AcpToolTransport": {
+      "type": "string",
+      "enum": [
+        "stdio",
+        "http"
+      ]
     },
     "AcpSessionOptions": {
       "type": "object",

@@ -8,6 +8,7 @@ import {
   Transcript,
   resolveAgentdPath,
   resolveLibraryPath,
+  runToolRelayIfAsked,
   tool,
   type Transport,
 } from "../src/index.ts";
@@ -337,4 +338,20 @@ test("the package version names the release it downloads", async () => {
   const { LIBRARY_VERSION } = await import("../src/index.ts");
   const pkg = JSON.parse(await (await import("node:fs/promises")).readFile(new URL("../package.json", import.meta.url), "utf8"));
   assert.equal(pkg.version, LIBRARY_VERSION);
+});
+
+test("runToolRelayIfAsked returns outside a relay, and relays and exits with the relay's code inside one", async () => {
+  assert.equal(process.env.AGENT_CLI_TOOLS, undefined);
+  runToolRelayIfAsked(await resolveLibraryPath());
+  // Nothing listens on port 1, so the relay fails to connect and exits 1.
+  const { spawnSync } = await import("node:child_process");
+  const index = new URL("../src/index.ts", import.meta.url).href;
+  const child = spawnSync(
+    process.execPath,
+    ["--input-type=module", "-e", `import { runToolRelayIfAsked } from ${JSON.stringify(index)}; runToolRelayIfAsked(); console.log("returned");`],
+    { env: { ...process.env, AGENT_CLI_TOOLS: "127.0.0.1:1", AGENT_CLI_TOOLS_TOKEN: "0".repeat(64) }, input: "", encoding: "utf8" },
+  );
+  assert.equal(child.status, 1, child.stderr);
+  assert.equal(child.stdout, "");
+  assert.doesNotMatch(child.stderr, /cannot load the library/);
 });

@@ -30,6 +30,10 @@ const translate_tools = @import("translate_tools.zig");
 const AcpSession = @import("session.zig").AcpSession;
 
 const max_output_bytes = translate_tools.max_output_bytes;
+/// `terminal/create` is refused while this many commands still run, or
+/// this many terminals are not yet released (as T3 Code does).
+const max_running_terminals = 16;
+const max_unreleased_terminals = 64;
 /// How long kill and release wait after SIGTERM before SIGKILL.
 const term_grace_ms = 2000;
 /// How long the output may keep arriving after the command exited, from
@@ -335,6 +339,18 @@ fn spawn(acp: *AcpSession, a: Allocator, argv: []const []const u8, dir: Io.Dir, 
     if (terms.closed) {
         read_end.close(io);
         return failure(a, client_fs.internal_error, "the session is closing", .{});
+    }
+    var running: usize = 0;
+    for (terms.list.items) |item| {
+        if (!item.exited.isSet()) running += 1;
+    }
+    if (running >= max_running_terminals or terms.list.items.len >= max_unreleased_terminals) {
+        read_end.close(io);
+        return .{ .failure = .{
+            .code = client_fs.invalid_params,
+            .message = try std.fmt.allocPrint(a, "acp: client terminal: too many terminals ({d} running, {d} not released; at most {d} and {d})", .{ running, terms.list.items.len, max_running_terminals, max_unreleased_terminals }),
+            .denied = true,
+        } };
     }
     const t = gpa.create(Terminal) catch |e| {
         read_end.close(io);

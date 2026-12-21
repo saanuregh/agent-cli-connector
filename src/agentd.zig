@@ -9,7 +9,11 @@ pub fn main(init: std.process.Init) !void {
     // The C allocator copes with many busy threads; smp_allocator has one
     // slot per CPU and threads beyond that spin waiting for one.
     const gpa = std.heap.c_allocator;
-    const server = try agent.rpc.Server.create(.{ .io = io, .gpa = gpa, .environ = init.minimal.environ });
+    const env: agent.Env = .{ .io = io, .gpa = gpa, .environ = init.minimal.environ };
+    // Started by an agent as a host tool relay: relay and exit. Otherwise
+    // agentd is the relay of its own sessions.
+    if (agent.tool_relay.main(env, true)) |code| std.process.exit(code);
+    const server = try agent.rpc.Server.create(env);
     // Closes every session, stopping the harnesses, before exiting.
     defer server.destroy();
 

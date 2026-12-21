@@ -1627,6 +1627,8 @@ pub struct PermissionRequest {
     #[serde(skip_serializing_if = "is_default")]
     pub tool_call_id: String,
     #[serde(skip_serializing_if = "is_default")]
+    pub host_tool: String,
+    #[serde(skip_serializing_if = "is_default")]
     pub input: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "is_default")]
     pub title: String,
@@ -2432,6 +2434,24 @@ pub struct AcpOptions {
     pub client_terminal: bool,
     #[serde(skip_serializing_if = "is_default")]
     pub extra_client_capabilities: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "is_default")]
+    pub tool_relay: Vec<String>,
+    #[serde(skip_serializing_if = "is_default")]
+    pub tool_transport: AcpToolTransport,
+    #[serde(skip_serializing_if = "is_default")]
+    pub disable_agent_turns: bool,
+    #[serde(skip_serializing_if = "is_default")]
+    pub agent_turn_quiet_ms: i64,
+    #[serde(skip_serializing_if = "is_default")]
+    pub turn_idle_timeout_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpToolTransport {
+    #[default]
+    Stdio,
+    Http,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

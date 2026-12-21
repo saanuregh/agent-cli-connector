@@ -1,7 +1,8 @@
-//! When a host turn ends, as one pure step function over the signals the
+//! When a turn ends, as one pure step function over the signals the
 //! session sees. v1: the `session/prompt` result ends it. v2: the result
 //! only acknowledges the prompt, and the turn ends at the first idle
-//! `state_update` after an active state, once the result has arrived.
+//! `state_update` after an active state, once the result has arrived. A v1
+//! turn the agent started has no prompt: it ends after a quiet period.
 const std = @import("std");
 const agent = @import("agent");
 const types = agent.types;
@@ -17,6 +18,8 @@ pub const Signal = union(enum) {
     state: model.State,
     /// A v2 idle `state_update` and its stop reason, when sent.
     state_idle: ?model.Stop,
+    /// The quiet period passed with no transcript update.
+    quiet,
 };
 
 pub const TurnState = struct {
@@ -27,10 +30,16 @@ pub const TurnState = struct {
     active: bool = false,
     /// An idle that ended the work before the prompt result arrived.
     held: ?HeldIdle = null,
+    /// The agent started the turn: no prompt was sent for it.
+    from_agent: bool = false,
     done: bool = false,
 
     const HeldIdle = struct { stop: ?model.Stop };
 };
+
+/// The start of a turn the agent started: no prompt, so the next idle
+/// after its activity (v2) or the quiet period (v1) ends it.
+pub const agent_turn: TurnState = .{ .written = true, .result_arrived = true, .from_agent = true };
 
 /// How the turn ended. Allocation-free: strings point into the signals.
 pub const TurnOutcome = struct {
@@ -78,6 +87,9 @@ pub fn step(gen: model.Generation, st: *TurnState, sig: Signal) ?TurnOutcome {
             }
             break :blk ofStop(stop);
         },
+        // Only a v1 turn the agent started waits for quiet; every other
+        // turn ends by its prompt or its idle state.
+        .quiet => if (gen == .v1 and st.from_agent) .{ .status = .completed } else null,
     };
     if (outcome != null) st.done = true;
     return outcome;
@@ -102,6 +114,7 @@ const Case = struct {
     name: []const u8,
     gen: model.Generation,
     signals: []const Signal,
+    start: TurnState = .{},
     /// The index of the signal that ends the turn, or null.
     ends_at: ?usize,
     status: types.TurnStatus = .completed,
@@ -141,11 +154,15 @@ const cases = [_]Case{
     .{ .name = "v2 prompt error -32800 is interrupted", .gen = .v2, .signals = &.{ .prompt_written, .{ .state = .running }, .{ .prompt_error = .{ .code = -32800, .message = "Request cancelled" } } }, .ends_at = 2, .status = .interrupted, .stop_reason = "cancelled" },
     .{ .name = "v2 prompt error fails at once", .gen = .v2, .signals = &.{ .prompt_written, .{ .state = .running }, .{ .prompt_error = .{ .code = -32602, .message = "bad block" } } }, .ends_at = 2, .status = .failed, .rpc_code = -32602 },
     .{ .name = "nothing after the end counts", .gen = .v2, .signals = &.{ .prompt_written, .{ .prompt_result = null }, .{ .state = .running }, .{ .state_idle = end_turn }, .{ .state = .running }, .{ .state_idle = refusal } }, .ends_at = 3, .stop_reason = "end_turn" },
+    .{ .name = "v1 quiet ends a turn the agent started", .gen = .v1, .start = agent_turn, .signals = &.{.quiet}, .ends_at = 0 },
+    .{ .name = "v1 quiet ends it once", .gen = .v1, .start = agent_turn, .signals = &.{ .quiet, .quiet }, .ends_at = 0 },
+    .{ .name = "v1 quiet does not end a host turn", .gen = .v1, .signals = &.{ .prompt_written, .quiet, .{ .prompt_result = end_turn } }, .ends_at = 2, .stop_reason = "end_turn" },
+    .{ .name = "v2 quiet does not end a turn the agent started", .gen = .v2, .start = agent_turn, .signals = &.{ .quiet, .{ .state = .running }, .{ .state_idle = end_turn } }, .ends_at = 2, .stop_reason = "end_turn" },
 };
 
 test "turn end table" {
     for (cases) |c| {
-        var st: TurnState = .{};
+        var st: TurnState = c.start;
         var ended_at: ?usize = null;
         var outcome: ?TurnOutcome = null;
         for (c.signals, 0..) |sig, i| if (step(c.gen, &st, sig)) |o| {

@@ -23,6 +23,7 @@ const model = @import("model.zig");
 const decode = @import("decode.zig");
 const encode = @import("encode.zig");
 const translate_tools = @import("translate_tools.zig");
+const host_tool = @import("host_tool.zig");
 const client_fs = @import("client_fs.zig");
 const client_terminals = @import("client_terminals.zig");
 const AcpSession = @import("session.zig").AcpSession;
@@ -32,7 +33,16 @@ const AcpSession = @import("session.zig").AcpSession;
 const Method = enum {
     @"session/request_permission",
     @"elicitation/create",
+    // Older names, answered in the nested shape (`legacyElicitation`).
+    @"session/elicitation",
+    @"_session/elicitation",
 };
+
+/// Whether an elicitation came under an older name, whose answer nests
+/// the action: `{"action":{"action":...,"content":...},"_meta":...}`.
+fn legacyElicitation(method: []const u8) bool {
+    return std.mem.eql(u8, method, "session/elicitation") or std.mem.eql(u8, method, "_session/elicitation");
+}
 
 /// Turns a request from the agent into a request event, or answers it.
 /// Runs on the reader task. A request that cannot be handled is answered
@@ -55,7 +65,7 @@ fn handleInner(acp: *AcpSession, a: Allocator, id: RawJson, method: []const u8, 
     const known = std.meta.stringToEnum(Method, method) orelse return nativeRequest(acp, a, key, method, params, raw, native);
     switch (known) {
         .@"session/request_permission" => try permission(acp, a, key, params, raw, native),
-        .@"elicitation/create" => {
+        .@"elicitation/create", .@"session/elicitation", .@"_session/elicitation" => {
             const Mode = enum { form, url };
             const mode = std.meta.stringToEnum(Mode, params.str("mode")) orelse
                 return nativeRequest(acp, a, key, method, params, raw, native);
@@ -102,7 +112,10 @@ fn clientRequest(acp: *AcpSession, id: RawJson, method: []const u8, params: Json
     };
     if (!on or acp.agent.generation != .v1) return false;
     const job = try ClientJob.create(acp.gpa, id, known, params);
+    // The turn's timers pause until the answer is sent.
+    _ = acp.host_work.fetchAdd(1, .acq_rel);
     acp.rt().spawn(ClientJob.run, .{ job, acp }) catch |e| {
+        _ = acp.host_work.fetchSub(1, .acq_rel);
         job.destroy();
         return e;
     };
@@ -133,6 +146,7 @@ const ClientJob = struct {
     }
 
     fn run(job: *ClientJob, acp: *AcpSession) Io.Cancelable!void {
+        defer _ = acp.host_work.fetchSub(1, .acq_rel);
         defer job.destroy();
         const a = job.arena.allocator();
         const outcome = job.serve(acp, a) catch |e| switch (e) {
@@ -195,6 +209,7 @@ const KnownTool = struct {
     name: []const u8 = "",
     display_name: []const u8 = "",
     kind: types.ToolKind = .other,
+    acp_kind: ?model.ToolKind = null,
     path: []const u8 = "",
     input: ?RawJson = null,
     changes: []const types.FileChange = &.{},
@@ -210,6 +225,7 @@ fn knownTool(acp: *AcpSession, a: Allocator, id: []const u8) Allocator.Error!?Kn
             .name = tool.name,
             .display_name = tool.display_name,
             .kind = tool.kind,
+            .acp_kind = t.acp_kind,
             .path = tool.path,
             .input = tool.input,
             .changes = t.changes.items,
@@ -239,15 +255,21 @@ fn permission(acp: *AcpSession, a: Allocator, key: []const u8, params: JsonView,
             out.cwd = c.cwd;
             out.tool_call_id = c.tool_call_id;
         },
-        .tool_call => |patch| try fromToolCall(acp, a, &out, patch),
+        .tool_call => |patch| try fromToolCall(acp, a, &out, patch, host_tool.requestMeta(acp.agent.generation, params)),
     }
     acp.rt().request(.{ .permission_request = out }, raw, native);
 }
 
 /// Fills `out` from the tool call a permission names, completed by what
-/// earlier updates said of it.
-fn fromToolCall(acp: *AcpSession, a: Allocator, out: *types.PermissionRequest, patch: model.ToolCallPatch) !void {
+/// earlier updates said of it. `meta` is the tool call's `_meta`.
+fn fromToolCall(acp: *AcpSession, a: Allocator, out: *types.PermissionRequest, patch: model.ToolCallPatch, meta: JsonView) !void {
     const known = try knownTool(acp, a, patch.tool_call_id) orelse KnownTool{};
+    if (acp.tools_listener != null) out.host_tool = host_tool.find(a, acp.cfg.tools, patch, meta, .{
+        .kind = known.acp_kind,
+        .name = known.name,
+        .title = known.display_name,
+        .input = known.input,
+    });
     out.tool_call_id = patch.tool_call_id;
     out.tool_name = switch (patch.name) {
         .set => |v| v,
@@ -261,7 +283,7 @@ fn fromToolCall(acp: *AcpSession, a: Allocator, out: *types.PermissionRequest, p
         .set => |k| switch (k) {
             .execute => .command,
             .edit, .delete, .move => .file_change,
-            .read, .search, .think, .fetch, .switch_mode, .other => .tool,
+            .read, .search, .think, .fetch, .switch_mode, .other, .unknown => .tool,
         },
         .keep, .clear => switch (known.kind) {
             .shell => .command,
@@ -321,9 +343,12 @@ pub fn respond(session: *Session, pending: *const kit.Pending, response: types.R
             if (outcome.cancel_turn and acp.beginInterrupt("").isEmpty()) acp.sendCancel();
         },
         .elicitation => |answer| {
-            var out: ObjectBuilder = .init(a);
-            try out.str("action", @tagName(answer.action));
-            if (answer.action == .accept) if (agent.json.valueOf(a, answer.content)) |content| try out.put("content", content);
+            var action: ObjectBuilder = .init(a);
+            try action.str("action", @tagName(answer.action));
+            if (answer.action == .accept) if (agent.json.valueOf(a, answer.content)) |content| try action.put("content", content);
+            const legacy = legacyElicitation(native.str("method"));
+            var out: ObjectBuilder = if (legacy) .init(a) else action;
+            if (legacy) try out.put("action", action.value());
             if (agent.json.valueOf(a, answer.mcp_meta)) |meta| try out.put("_meta", meta);
             try conn.reply(id, try out.toRaw(), diag);
         },
@@ -381,10 +406,11 @@ fn answerCancelled(acp: *AcpSession, pending: *const kit.Pending, diag: ?*Diagno
     var arena: std.heap.ArenaAllocator = .init(acp.gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const id = (try JsonView.parseBytes(a, pending.native).get("id").raw(a)) orelse RawJson.of("null");
+    const native = JsonView.parseBytes(a, pending.native);
+    const id = (try native.get("id").raw(a)) orelse RawJson.of("null");
     return switch (pending.kind) {
         .permission => conn.reply(id, .of("{\"outcome\":{\"outcome\":\"cancelled\"}}"), diag),
-        .elicitation => conn.reply(id, .of("{\"action\":\"cancel\"}"), diag),
+        .elicitation => conn.reply(id, if (legacyElicitation(native.str("method"))) .of("{\"action\":{\"action\":\"cancel\"}}") else .of("{\"action\":\"cancel\"}"), diag),
         .native, .user_input => conn.replyError(id, model.RpcError.request_cancelled_code, "Request cancelled", diag),
     };
 }

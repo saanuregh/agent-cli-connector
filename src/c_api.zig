@@ -15,16 +15,21 @@ var state: std.atomic.Value(enum(u8) { none, starting, ready }) = .init(.none);
 /// Starts the library's I/O once per process.
 fn env() agent.Env {
     if (state.cmpxchgStrong(.none, .starting, .acq_rel, .acquire) == null) {
-        environ = if (builtin.os.tag == .windows)
-            .{ .block = .global }
-        else
-            .{ .block = .{ .slice = std.mem.span(@as([*:null]const ?[*:0]const u8, @ptrCast(std.c.environ))) } };
+        environ = processEnviron();
         threaded = .init(gpa, .{ .environ = environ, .stack_size = agent.providerkit.runtime.thread_stack_size });
         addOnStack();
         state.store(.ready, .release);
     }
     while (state.load(.acquire) != .ready) std.Thread.yield() catch {};
     return .{ .io = threaded.io(), .gpa = gpa, .environ = environ };
+}
+
+/// The process environment as it is now.
+fn processEnviron() std.process.Environ {
+    return if (builtin.os.tag == .windows)
+        .{ .block = .global }
+    else
+        .{ .block = .{ .slice = std.mem.span(@as([*:null]const ?[*:0]const u8, @ptrCast(std.c.environ))) } };
 }
 
 /// The I/O implementation installs SIGIO and SIGPIPE handlers. Hosts with
@@ -103,6 +108,21 @@ export fn agent_destroy(server: ?*Server) void {
     if (server) |s| s.destroy();
 }
 
+/// The tool relay entry, called first in a host's `main`. When
+/// `AGENT_CLI_TOOLS` is set, runs the relay and returns its exit code, which
+/// the host exits with. Otherwise returns -1, after making the running
+/// executable the default relay of ACP sessions when `make_default` is not 0.
+export fn agent_tool_relay_main(make_default: c_int) c_int {
+    // Its own I/O, released before returning: the library's environment is
+    // still read at the first agent_open, so a host's setenv between this
+    // call and agent_open is seen, as before.
+    const relay_environ = processEnviron();
+    var relay_io: std.Io.Threaded = .init(gpa, .{ .environ = relay_environ, .stack_size = agent.providerkit.runtime.thread_stack_size });
+    defer relay_io.deinit();
+    addOnStack();
+    return agent.tool_relay.main(.{ .io = relay_io.io(), .gpa = gpa, .environ = relay_environ }, make_default != 0) orelse -1;
+}
+
 /// The library version, such as "0.2.0".
 export fn agent_version() [*:0]const u8 {
     return agent.rpc.library_version;
@@ -142,4 +162,17 @@ test "c abi batch receive joins queued messages" {
         lines += std.mem.count(u8, out.?[0..len], "\n") + 1;
     }
     try std.testing.expectEqual(msgs.len, lines);
+}
+
+test "c abi tool relay entry: -1 outside a relay, default only on request" {
+    // A relay run would take over the test process.
+    if (agent.providerkit.getEnv(env(), agent.tool_relay.address_env) != null) return error.SkipZigTest;
+    const relay = agent.tool_relay;
+    defer relay.setDefaultCommand(&.{});
+    relay.setDefaultCommand(&.{});
+    try std.testing.expectEqual(@as(c_int, -1), agent_tool_relay_main(0));
+    try std.testing.expectEqual(@as(usize, 0), relay.defaultCommand().len);
+    try std.testing.expectEqual(@as(c_int, -1), agent_tool_relay_main(1));
+    try std.testing.expectEqual(@as(usize, 1), relay.defaultCommand().len);
+    try std.testing.expect(std.fs.path.isAbsolute(relay.defaultCommand()[0]));
 }

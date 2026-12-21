@@ -64,7 +64,7 @@ const update_cases = [_]UpdateCase{
         .tool_call_id = "t1",
         .name = .clear,
         .title = .{ .set = "Run" },
-        .kind = .{ .set = .other },
+        .kind = .{ .set = .unknown },
         .status = .{ .set = .cancelled },
         .content = .clear,
         .locations = .{ .set = &.{} },
@@ -200,6 +200,9 @@ const update_cases = [_]UpdateCase{
     \\{"sessionUpdate":"state_update","state":"idle"}
     , .want = .{ .state = .{ .state = .idle } } },
     .{ .gen = .v2, .json =
+    \\{"sessionUpdate":"state_update","state":"idle","usage":{"inputTokens":10,"outputTokens":20,"thoughtTokens":5,"cachedReadTokens":3,"cachedWriteTokens":2,"totalTokens":40}}
+    , .want = .{ .state = .{ .state = .idle, .usage = .{ .input_tokens = 10, .output_tokens = 20, .reasoning_tokens = 5, .cache_read_tokens = 3, .cache_write_tokens = 2, .total_tokens = 40 } } } },
+    .{ .gen = .v2, .json =
     \\{"sessionUpdate":"state_update","state":"_napping"}
     , .want = .{ .state = .{ .state = .other } } },
     .{ .gen = .v2, .json =
@@ -293,6 +296,9 @@ test "decode prompt results and JSON-RPC errors" {
     const a = arena.allocator();
     const v1 = try decode.promptResult(a, .v1, JsonView.parseBytes(a, "{\"stopReason\":\"max_tokens\"}"));
     try std.testing.expectEqualDeep(model.Stop{ .reason = .max_tokens, .name = "max_tokens" }, v1.stop.?);
+    try std.testing.expect(v1.usage == null);
+    const counted = try decode.promptResult(a, .v1, JsonView.parseBytes(a, "{\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":7,\"outputTokens\":2,\"thoughtTokens\":1,\"totalTokens\":9}}"));
+    try std.testing.expectEqualDeep(agent.types.Usage{ .input_tokens = 7, .output_tokens = 2, .reasoning_tokens = 1, .total_tokens = 9 }, counted.usage.?);
     const v2 = try decode.promptResult(a, .v2, JsonView.parseBytes(a, "{\"messageId\":\"u9\"}"));
     try std.testing.expect(v2.stop == null);
     try std.testing.expectEqualStrings("u9", v2.message_id);

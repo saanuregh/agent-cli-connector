@@ -144,6 +144,8 @@ pub const Session = struct {
     /// Host tool calls running now, so interrupting can cancel them.
     tool_mutex: Io.Mutex = .init,
     tool_calls: std.ArrayList(Id) = .empty,
+    /// Set by `close`: a call arriving after its cancel would run uncanceled.
+    tools_closed: bool = false,
 
     /// The harness: "claude", "codex", "pi", or "fake".
     pub fn harness(s: *Session) []const u8 {
@@ -222,7 +224,7 @@ pub const Session = struct {
         try s.rt.ensureOpen(diag);
         if (turn_id.len > 0 and s.rt.cancelQueued(turn_id)) return;
         // Only one turn runs at a time, so running tool calls are its own.
-        s.cancelToolCalls();
+        s.cancelToolCalls(false);
         const native = s.rt.nativeTurnId(turn_id);
         return s.vtable.interrupt(s, native.slice(), diag);
     }
@@ -333,7 +335,7 @@ pub const Session = struct {
 
     /// Ends the session and stops the harness. Idempotent.
     pub fn close(s: *Session) void {
-        s.cancelToolCalls();
+        s.cancelToolCalls(true);
         s.vtable.close(s);
         s.rt.finish(null);
     }
@@ -356,14 +358,16 @@ pub const Session = struct {
     }
 
     /// Runs a host tool call through the configured handler, turning a
-    /// missing handler into an error result.
+    /// missing handler or a closing session into an error result.
     pub fn callTool(s: *Session, arena: Allocator, req: types.ToolCallRequest) types.ToolResult {
         const h = s.tool_handler orelse return types.ToolResult.err(arena, "no handler for host tools") catch .out_of_memory;
         const io = s.rt.env.io;
         const call_id: Id = .of(req.id);
         s.tool_mutex.lockUncancelable(io);
-        const tracked = if (s.tool_calls.append(s.rt.env.gpa, call_id)) true else |_| false;
+        const closed = s.tools_closed;
+        const tracked = !closed and if (s.tool_calls.append(s.rt.env.gpa, call_id)) true else |_| false;
         s.tool_mutex.unlock(io);
+        if (closed) return types.ToolResult.err(arena, "the session is closing") catch .out_of_memory;
         if (!tracked) return types.ToolResult.err(arena, "out of memory") catch .out_of_memory;
         defer {
             s.tool_mutex.lockUncancelable(io);
@@ -376,16 +380,18 @@ pub const Session = struct {
         return h.call(h.context, arena, req);
     }
 
-    /// Asks every running host tool call to stop.
-    fn cancelToolCalls(s: *Session) void {
+    /// Asks every running host tool call to stop; with `closing`, later
+    /// calls are refused.
+    fn cancelToolCalls(s: *Session, closing: bool) void {
         const h = s.tool_handler orelse return;
-        const cancel = h.cancel orelse return;
         const io = s.rt.env.io;
         var ids: [16]Id = undefined;
         s.tool_mutex.lockUncancelable(io);
+        if (closing) s.tools_closed = true;
         const n = @min(s.tool_calls.items.len, ids.len);
         @memcpy(ids[0..n], s.tool_calls.items[0..n]);
         s.tool_mutex.unlock(io);
+        const cancel = h.cancel orelse return;
         for (ids[0..n]) |*running| cancel(h.context, running.slice());
     }
 

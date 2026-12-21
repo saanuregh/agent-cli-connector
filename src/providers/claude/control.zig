@@ -344,7 +344,7 @@ fn handleMcp(claude: *ClaudeSession, a: Allocator, request: JsonView) error{ Out
     const message = (try request.get("message").raw(a)) orelse RawJson.of("{}");
     const session_id = try claude.sessionId(a);
     const read_only = eql((try claude.rt().sessionInfo(a)).permission_mode, types.permission_mode.read_only);
-    const response = (try server.handle(a, message.bytes, session_id, &claude.session, read_only)) orelse "{\"jsonrpc\":\"2.0\",\"result\":{},\"id\":0}";
+    const response = (try server.handle(a, message.bytes, "", session_id, &claude.session, read_only)) orelse "{\"jsonrpc\":\"2.0\",\"result\":{},\"id\":0}";
     return std.fmt.allocPrint(a, "{{\"mcp_response\":{s}}}", .{response});
 }
 

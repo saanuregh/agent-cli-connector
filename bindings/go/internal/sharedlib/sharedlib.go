@@ -18,13 +18,14 @@ const libraryPathVariable = "AGENT_CLI_CONNECTOR_LIB"
 // The C functions of include/agent.h, bound by Load. A connection pointer is
 // C memory, so it is held as a uintptr.
 var (
-	Open      func() uintptr
-	Send      func(conn uintptr, msg *byte, length uintptr) int32
-	RecvBatch func(conn uintptr, timeoutMS int32, out **byte, length *uintptr) int32
-	Free      func(msg *byte)
-	Close     func(conn uintptr)
-	Destroy   func(conn uintptr)
-	Version   func() string
+	Open          func() uintptr
+	Send          func(conn uintptr, msg *byte, length uintptr) int32
+	RecvBatch     func(conn uintptr, timeoutMS int32, out **byte, length *uintptr) int32
+	Free          func(msg *byte)
+	Close         func(conn uintptr)
+	Destroy       func(conn uintptr)
+	ToolRelayMain func(makeDefault int32) int32
+	Version       func() string
 )
 
 var (
@@ -70,6 +71,7 @@ func bindFunctions(handle uintptr) (err error) {
 	purego.RegisterLibFunc(&Free, handle, "agent_free")
 	purego.RegisterLibFunc(&Close, handle, "agent_close")
 	purego.RegisterLibFunc(&Destroy, handle, "agent_destroy")
+	purego.RegisterLibFunc(&ToolRelayMain, handle, "agent_tool_relay_main")
 	purego.RegisterLibFunc(&Version, handle, "agent_version")
 	return nil
 }

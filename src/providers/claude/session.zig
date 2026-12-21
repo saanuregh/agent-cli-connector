@@ -16,7 +16,7 @@ const kit = agent.providerkit;
 const eql = kit.eql;
 
 const options = @import("options.zig");
-const host_tools = @import("host_tools.zig");
+const host_tools = agent.host_tools;
 const control = @import("control.zig");
 const launch_mod = @import("launch.zig");
 const permissions = @import("permissions.zig");

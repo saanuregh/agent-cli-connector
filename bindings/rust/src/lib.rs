@@ -57,3 +57,18 @@ pub use session::{Session, Turn};
 pub use tool::{CancelToken, Tool};
 pub use transcript::{Transcript, TranscriptChange};
 pub use transport::library_version;
+
+/// Lets ACP sessions of this program serve host tools ([`Tool`]). Call it first in `main`,
+/// before any other work.
+///
+/// An ACP agent reaches host tools through a small relay program it starts as a stdio MCP
+/// server; this program is that relay. When an agent started it as one (`AGENT_CLI_TOOLS` is
+/// set), this runs the relay and exits the process with its exit code; it never returns.
+/// Otherwise it makes this executable the default relay of every ACP provider (the
+/// `tool_relay` option overrides it) and returns.
+pub fn enable_tool_relay() {
+    let code = unsafe { sys::agent_tool_relay_main(1) };
+    if code >= 0 {
+        std::process::exit(code);
+    }
+}
