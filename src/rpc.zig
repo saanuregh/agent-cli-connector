@@ -25,7 +25,7 @@ const RawJson = agent.json.RawJson;
 pub const Server = @import("rpc_server.zig").Server;
 
 pub const protocol_version = 2;
-pub const library_version = "0.7.0";
+pub const library_version = "0.8.0";
 
 pub const InitializeParams = struct {
     protocol_version: u32 = protocol_version,
